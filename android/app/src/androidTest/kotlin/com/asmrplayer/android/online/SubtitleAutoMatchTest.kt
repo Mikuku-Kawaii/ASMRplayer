@@ -98,13 +98,14 @@ class SubtitleAutoMatchTest {
         val loaded = subtitles.load(id)
         subtitles.select(loaded.preference.copy(offsetMs = 321))
         // Portable metadata requires HTTPS; loopback HTTP is only a transport test facility.
-        for (table in listOf("remote_assets", "remote_media")) db.openHelper.writableDatabase.execSQL("UPDATE $table SET origin = 'https://fixture.invalid'")
+        val originTables = listOf("catalog_metadata", "remote_assets", "remote_media")
+        for (table in originTables) db.openHelper.writableDatabase.execSQL("UPDATE $table SET origin = 'https://fixture.invalid'")
         val bytes = BackupRepository(context, db).exportBytes()
         val restored = Room.inMemoryDatabaseBuilder(context, LibraryDatabase::class.java).build()
         try {
             val backup = BackupRepository(context, restored)
             backup.apply(backup.prepare(bytes), ImportPolicy.KEEP_EXISTING)
-            for (table in listOf("remote_assets", "remote_media")) restored.openHelper.writableDatabase.execSQL("UPDATE $table SET origin = ?", arrayOf(server.base))
+            for (table in originTables) restored.openHelper.writableDatabase.execSQL("UPDATE $table SET origin = ?", arrayOf(server.base))
             val result = SubtitleRepository(context, restored, online.provider).load(id)
             assertEquals(321L, result.preference.offsetMs)
             assertEquals(12000, result.original!!.cues.size)

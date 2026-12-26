@@ -29,6 +29,7 @@ class OnlineFixtureServer(durationSeconds: Int = 3, sampleRate: Int = 48000, por
     @Volatile var documents = false
     val documentBytes = "Synthetic document for download selection.".toByteArray()
     @Volatile var secondTrack = false
+    @Volatile var nestedSecondTrack = false
     @Volatile var hideAttachments = false
     @Volatile var invalidAttachment = false
     @Volatile var requireWebMetadataRequest = false
@@ -87,7 +88,12 @@ class OnlineFixtureServer(durationSeconds: Int = 3, sampleRate: Int = 48000, por
                                 val number = treeRequests.incrementAndGet()
                                 beforeTreeResponse?.invoke()
                                 val extra = if (attachments && !hideAttachments) """,{"type":"text","title":"01.srt","hash":"fixture-subtitle","size":${subtitleBytes.size},"mediaDownloadUrl":"$base/media/subtitle?signature=$number"},{"type":"image","title":"art.png","hash":"fixture-image","size":${imageBytes.size},"mediaDownloadUrl":"$base/media/image?signature=$number"}""" else ""
-                                val second = if (secondTrack) """,{"type":"audio","title":"02.wav","hash":"fixture-02","size":${bytes.size},"mediaStreamUrl":"$base/media?signature=$number"}""" else ""
+                                val secondAudio = """{"type":"audio","title":"02.wav","hash":"fixture-02","size":${bytes.size},"mediaStreamUrl":"$base/media?signature=$number"}"""
+                                val second = when {
+                                    nestedSecondTrack -> """,{"type":"folder","title":"录像文件","children":[$secondAudio]}"""
+                                    secondTrack -> ",$secondAudio"
+                                    else -> ""
+                                }
                                 val document = if (documents) """,{"type":"text","title":"readme.txt","hash":"fixture-doc","size":${documentBytes.size},"mediaDownloadUrl":"$base/media/document"}""" else ""
                                 val original = originalArtwork?.let { """,{"type":"image","title":"cover.png","hash":"fixture-original","size":${it.size},"mediaDownloadUrl":"$base/media/original"}""" }.orEmpty()
                                 body = """[{"type":"folder","title":"WAV","children":[{"type":"audio","title":"01.wav","hash":"fixture-01","size":${bytes.size},"mediaStreamUrl":"$base/media?signature=$number","mediaDownloadUrl":"$base/media?signature=$number"}$second$extra$document$original]}]""".toByteArray()

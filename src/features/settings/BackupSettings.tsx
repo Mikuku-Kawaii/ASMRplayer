@@ -75,7 +75,8 @@ export function BackupSettings({ onRestored }: { onRestored: () => Promise<void>
     if (mounted.current) { setStatus(next); setNotice("备份策略已保存。保留策略在下一次自动备份成功后执行。"); }
   });
   return <section className="settings-card settings-group-card backup-settings" data-settings-group="backup-sync" aria-label="用户资产备份与多端加密同步">
-    <div className="storage-heading"><div className="setting-label-help"><h3><ArchiveRestore size={18} /><span className="ui-icon-label">自动备份与恢复</span></h3><HelpHint label="自动备份与恢复" text={<>备份喜欢、进度、标记、A–B 循环、元数据覆盖、音效配置及已保存的字幕文档与修正。识别/翻译模型、分析缓存、媒体文件、音频库索引、播放队列方案、快捷键及应用设置不包含在此格式中。</>} /></div><button type="button" className="btn btn-ghost btn-sm" disabled={busy} onClick={() => void run(reload)}><RefreshCw size={14} /><span className="ui-icon-label">刷新备份</span></button></div>
+    <div className="settings-group-header"><div className="setting-label-help"><h3><ArchiveRestore size={18} /><span className="ui-icon-label">自动备份与恢复</span></h3><HelpHint label="自动备份与恢复" text={<>备份喜欢、进度、标记、A–B 循环、元数据覆盖、音效配置及已保存的字幕文档与修正。识别/翻译模型、分析缓存、媒体文件、音频库索引、播放队列方案、快捷键及应用设置不包含在此格式中。</>} /></div><button type="button" className="btn btn-ghost btn-sm" disabled={busy} onClick={() => void run(reload)}><RefreshCw size={14} /><span className="ui-icon-label">刷新备份</span></button></div>
+    <div className="settings-group-body settings-data-body">
     <SettingsSaveNote busy={busy} error={error}>备份周期与保留数量自动保存；导入、导出和恢复需点击对应操作。</SettingsSaveNote>
     {status ? <>
       <div className="backup-policy">
@@ -106,6 +107,7 @@ export function BackupSettings({ onRestored }: { onRestored: () => Promise<void>
       if(mounted.current){setPreview(null);setNotice(`恢复完成：喜欢 ${result.report.favoritesRestored} 项 · 歌单 ${result.report.playlistsRestored ?? 0} 个 · 进度 ${result.report.positionsRestored} 项 · 标记 ${result.report.bookmarksRestored} 项 · 字幕 ${result.report.subtitlesRestored ?? 0} 份（跳过 ${result.report.subtitlesSkipped ?? 0} 份）。执行前副本已保留。${result.runtimeWarning ?? ""}`);}
       await reload(); await onRestored();
     })} />}
+    </div>
   </section>;
 }
 

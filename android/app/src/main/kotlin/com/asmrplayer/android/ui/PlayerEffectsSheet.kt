@@ -73,23 +73,23 @@ internal fun PlayerEffectsSheet(state:PlayerScreenState,model:PlayerViewModel) {
         item { TonePresetCards(config,enabled,::update) }
         item {
             Column(verticalArrangement=Arrangement.spacedBy(4.dp)) {
-                ToggleRow("响度均衡","减小同一音轨内的音量起伏",config.leveler&&!config.bypass,enabled){update(config.copy(leveler=it))}
+                ToggleRow("响度均衡","轻声适当提高，大声压低，正常音量尽量不变",config.leveler&&!config.bypass,enabled){update(config.copy(leveler=it))}
                 MotionReveal(config.leveler&&!config.bypass) {
                     DetailDisclosure("参数调整","目标 ${number(config.targetLufs)} LUFS") {
                         EffectSlider("目标响度",config.targetLufs,-30.0..-16.0,"LUFS",enabled){update(config.copy(targetLufs=it))}
                         EffectSlider("最大提升",config.maxBoostDb,0.0..12.0,"dB",enabled){update(config.copy(maxBoostDb=it))}
-                        Text("提高增益也可能使底噪更明显。峰值限幅保持开启。",style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("极低音量不提升。两种模式共用目标和提升上限，峰值限幅保持开启。",style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
                 HorizontalDivider(color=MaterialTheme.colorScheme.outlineVariant)
-                ToggleRow("音轨响度统一","减小切换音轨时的音量差",config.normalize&&!config.bypass,enabled){update(config.copy(normalize=it))}
+                ToggleRow("音轨响度统一","减小切歌音量差，在线音轨用前约 6 秒估算",config.normalize&&!config.bypass,enabled){update(config.copy(normalize=it))}
                 MotionReveal(config.normalize&&!config.bypass) {
                     Column(verticalArrangement=Arrangement.spacedBy(8.dp)) {
                         Text(state.loudnessStatus.ifBlank{"等待当前音轨分析"},style=MaterialTheme.typography.bodySmall)
                         if(state.loudnessBusy) {
                             LoadingRing(if (state.loudnessProgress >= 0) "${state.loudnessProgress.coerceIn(0,100)}%" else null)
                         }
-                        if(state.loudnessStatus.startsWith("整轨响度"))Text("当前补偿 ${number(state.normalizationGainDb)} dB",style=MaterialTheme.typography.labelMedium)
+                        if(state.loudnessStatus.endsWith("LUFS"))Text("音轨补偿 ${number(state.normalizationGainDb)} dB",style=MaterialTheme.typography.labelMedium)
                         DetailDisclosure("分析与参数") {
                             EffectSlider("目标响度",config.targetLufs,-30.0..-16.0,"LUFS",enabled){update(config.copy(targetLufs=it))}
                             EffectSlider("最大提升",config.maxBoostDb,0.0..12.0,"dB",enabled){update(config.copy(maxBoostDb=it))}

@@ -13,13 +13,21 @@ enum class AudioFormatPreference(val key: String, val label: String) {
     companion object { fun from(key: String?) = entries.firstOrNull { it.key == key } ?: Any }
 }
 
+enum class ContinuationMode(val key: String, val label: String) {
+    Off("off", "不持续"), Preferred("preferred", "按偏好持续"), All("all", "全部持续");
+    companion object { fun from(key: String?) = entries.firstOrNull { it.key == key } ?: Off }
+}
+
 data class FilePreferences(
     val effects: EffectPreference = EffectPreference.Any,
     val format: AudioFormatPreference = AudioFormatPreference.Any,
+    val continuation: ContinuationMode = ContinuationMode.Off,
+    val includeBonus: Boolean = false,
 ) {
     val summary: String get() = listOfNotNull(
         effects.takeUnless { it == EffectPreference.Any }?.label,
         format.takeUnless { it == AudioFormatPreference.Any }?.label,
+        continuation.takeUnless { it == ContinuationMode.Off }?.label,
     ).joinToString(" · ").ifEmpty { "不指定版本与格式" }
 }
 

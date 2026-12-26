@@ -10,7 +10,7 @@ impl RecognitionService {
         context: &str,
     ) -> AppResult<BTreeMap<usize, String>> {
         let key = self
-            .key()?
+            .key(CloudProvider::DeepSeek)?
             .ok_or_else(|| invalid("请先保存 DeepSeek API Key"))?;
         self.deepseek_batch_at(
             settings,

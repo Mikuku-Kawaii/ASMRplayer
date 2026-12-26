@@ -379,6 +379,9 @@ impl SubtitleDocument {
                 !ids.contains(id)
                     || r.attempts.is_empty()
                     || r.selected_attempt >= r.attempts.len()
+                    || r.continuation_attempt.is_some_and(|i| {
+                        i == 0 || i >= r.attempts.len() || r.attempts[i].start_ms != r.attempts[0].end_ms
+                    })
                     || r.attempts.len() > 100_000
                     || r.attempts.iter().any(|a| {
                         a.start_ms < 0 || a.end_ms <= a.start_ms || a.result.text.len() > 100_000
@@ -516,8 +519,18 @@ impl Database {
         .transpose()
     }
     pub fn save_subtitle_document(&self, document: &SubtitleDocument) -> AppResult<()> {
+        self.save_subtitle_progress(&mut document.clone(), |_| {})
+    }
+
+    /// Incorporate edits made during recognition before deciding whether two
+    /// newly recognized fragments can still be combined. Keep the check and
+    /// write under the same database lock.
+    pub(crate) fn save_subtitle_progress(
+        &self,
+        document: &mut SubtitleDocument,
+        prepare: impl FnOnce(&mut SubtitleDocument),
+    ) -> AppResult<()> {
         self.with_conn(|conn| {
-            let mut document = document.clone();
             let saved: Option<String> = conn.query_row("SELECT document_json FROM subtitle_documents WHERE version_id=?1 AND source_key=?2",params![document.version_id,document.source_key],|r|r.get(0)).optional()?;
             if let Some(raw) = saved {
                 let saved: SubtitleDocument = serde_json::from_str(&raw).map_err(|_| AppError::new(ErrorCode::DatabaseError,"保存的字幕无法读取"))?;
@@ -538,8 +551,9 @@ impl Database {
                     }
                 }
             }
+            prepare(document);
             document.prepare_dialogue_only();
-            Self::write_subtitle_document(conn, &document)
+            Self::write_subtitle_document(conn, document)
         })
     }
     pub fn clear_automatic_translations_for_version(&self, version: &str) -> AppResult<()> {

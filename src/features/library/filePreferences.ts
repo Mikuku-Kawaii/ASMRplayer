@@ -1,10 +1,19 @@
 import type { DirectoryGroupOption, TrackItemDto } from "../../lib/api";
 
-export interface FilePreferences { effects: "any" | "with" | "without"; format: "any" | "mp3" | "wav" }
+export const continuationLabels = { off: "不持续", preferred: "按偏好持续", all: "全部持续" } as const;
+export type Continuation = keyof typeof continuationLabels;
+export interface FilePreferences {
+  effects: "any" | "with" | "without";
+  format: "any" | "mp3" | "wav";
+  continuation?: Continuation;
+  includeBonus?: boolean;
+}
 export const defaultFilePreferences: FilePreferences = { effects: "any", format: "any" };
 export function normalizeFilePreferences(value?: Partial<FilePreferences> | null): FilePreferences {
   return { effects: value?.effects === "with" || value?.effects === "without" ? value.effects : "any",
-    format: value?.format === "mp3" || value?.format === "wav" ? value.format : "any" };
+    format: value?.format === "mp3" || value?.format === "wav" ? value.format : "any",
+    ...value?.continuation && { continuation: value.continuation },
+    ...value?.includeBonus != null && { includeBonus: value.includeBonus } };
 }
 
 const noEffects = /se(?:なし|無し|ナシ|無)|[无無]\s*(?:se|效果音|音效|効果音)|(?:効果音|效果音|音效)(?:なし|無し|ナシ)|(?<![a-z])(?:no|without)[\s_.-]*se(?:$|[^a-z])|なし版|無し版/;

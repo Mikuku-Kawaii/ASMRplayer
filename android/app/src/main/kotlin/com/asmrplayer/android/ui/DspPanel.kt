@@ -40,9 +40,9 @@ fun DspPanel(config: DspConfig, connected: Boolean, update: (DspConfig) -> Unit,
                 SettingsLink("耳机与我的方案","按输出设备管理"){headphones()}
             } }
             item { SettingsGroup("音量起伏") {
-                DspToggleRow("实时响度均衡","减小同一音轨内的音量起伏",config.leveler,active){update(config.copy(leveler=it))}
+                DspToggleRow("实时响度均衡","轻声适当提高，大声压低，正常音量尽量不变",config.leveler,active){update(config.copy(leveler=it))}
                 HorizontalDivider()
-                DspToggleRow("音轨响度统一","减小切换音轨时的音量差",config.normalize,active){update(config.copy(normalize=it))}
+                DspToggleRow("音轨响度统一","减小切歌音量差，在线音轨用前约 6 秒估算",config.normalize,active){update(config.copy(normalize=it))}
                 MotionTextButton({panel="loudness"}){Text("调整响度 · ${decimal(config.targetLufs)} LUFS")}
                 if(analyzing) {LoadingRing();Text("正在分析${if(progress>=0)" · $progress%" else ""}",style=MaterialTheme.typography.bodySmall)}
             } }
@@ -98,10 +98,10 @@ fun DspPanel(config: DspConfig, connected: Boolean, update: (DspConfig) -> Unit,
                         if(config.bypass)Text("正在原声对比，结束对比后可调整参数。",style=MaterialTheme.typography.bodySmall)
                         DspSlider("目标响度",config.targetLufs,-30.0..-16.0,"LUFS",active&&(config.leveler||config.normalize)){update(config.copy(targetLufs=it))}
                         DspSlider("最大提升",config.maxBoostDb,0.0..12.0,"dB",active&&(config.leveler||config.normalize)){update(config.copy(maxBoostDb=it))}
-                        Text(loudnessStatus.ifBlank{"选择本地或已下载音轨后可分析。"},style=MaterialTheme.typography.bodySmall)
+                        Text(loudnessStatus.ifBlank{"选择音轨后可分析响度。"},style=MaterialTheme.typography.bodySmall)
                         if(config.normalize)Text("当前补偿 · ${decimal(normalizationGainDb)} dB")
                         MotionOutlinedButton({analyze(analyzing)},enabled=connected&&hasTrack){Text(if(analyzing)"取消分析" else "重新分析当前音轨")}
-                        Text("在线流请先下载再分析。提高音量可能让底噪更明显。",style=MaterialTheme.typography.bodySmall)
+                        Text("在线音轨按开头估算，本地音轨分析整轨。极低音量不提升，两种模式共用目标和提升上限。",style=MaterialTheme.typography.bodySmall)
                         MotionTextButton({update(config.copy(targetLufs=-23.0,maxBoostDb=6.0))}){Text("重置响度参数")}
                     }
                     "highpass" -> {Text("频率越高，削减的低频越多。")

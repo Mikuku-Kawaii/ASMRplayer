@@ -18,38 +18,27 @@ use tokio::{
 };
 
 const SETTINGS_KEY: &str = "recognition_translation_settings";
-#[path = "whisper_assets.rs"]
-mod whisper_assets;
-#[path = "faster_whisper_assets.rs"]
-mod faster_whisper_assets;
+#[path = "python_asr_assets.rs"]
+mod python_asr_assets;
 #[path = "model_download.rs"]
 mod model_download;
-#[path = "sensevoice_fp16_assets.rs"]
-mod sensevoice_fp16_assets;
 #[path = "ollama_gguf.rs"]
 mod ollama_gguf;
 #[path = "local_translation.rs"]
 mod local_translation;
 #[path = "deepseek_translation.rs"]
 mod deepseek_translation;
+#[path = "gemini_translation.rs"]
+mod gemini_translation;
+#[path = "cloud_translation.rs"]
+mod cloud_translation;
+#[path = "openai_translation.rs"]
+mod openai_translation;
 #[path = "full_text_translation.rs"]
 pub(super) mod full_text_translation;
 #[path = "model_management.rs"]
 mod model_management;
 pub(super) use local_translation::{TranslationLine, LOCAL_BATCH_CHARS, LOCAL_BATCH_SIZE};
-const MODEL_BASE: &str = "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/2365baeacb507f821a0c8120fcee3d484dba7a07";
-const FILES: [(&str, u64, &str); 2] = [
-    (
-        "model.int8.onnx",
-        239233841,
-        "c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51",
-    ),
-    (
-        "tokens.txt",
-        315894,
-        "f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc",
-    ),
-];
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -80,6 +69,8 @@ pub struct RecognitionSettings {
     pub ollama_url: String,
     pub ollama_model: String,
     pub deepseek_model: String,
+    pub gemini_model: String,
+    pub openai_model: String,
     pub deepseek_prompt: String,
     pub full_text_review: bool,
     pub chinese_reference: bool,
@@ -96,6 +87,8 @@ impl Default for RecognitionSettings {
             ollama_url: "http://127.0.0.1:11434".into(),
             ollama_model: "qwen3:4b".into(),
             deepseek_model: String::new(),
+            gemini_model: String::new(),
+            openai_model: String::new(),
             deepseek_prompt: String::new(),
             full_text_review: false,
             chinese_reference: false,
@@ -155,21 +148,14 @@ struct JobSlot {
 pub struct RecognitionSnapshot {
     pub model_directories: std::collections::BTreeMap<String, String>,
     pub ollama_directory_hint: String,
-    pub sensevoice_fp16_installed: bool,
-    pub sensevoice_fp16_bytes: u64,
-    pub whisper_installed: bool,
-    pub whisper_bytes: u64,
-    pub faster_whisper_installed: bool,
-    pub faster_whisper_bytes: u64,
     pub kotoba_whisper_installed: bool,
     pub kotoba_whisper_bytes: u64,
-    pub runtime_installed: bool,
-    pub runtime_bytes: u64,
+    pub haas_ja_installed: bool,
+    pub haas_ja_bytes: u64,
     pub settings: RecognitionSettings,
     pub has_deepseek_key: bool,
-    pub recognition_installed: bool,
-    pub recognition_bytes: u64,
-    pub recognition_directory: String,
+    pub has_gemini_key: bool,
+    pub has_openai_key: bool,
     pub recognition_job: ModelJob,
     pub translation_job: ModelJob,
     pub ollama_install_job: ModelJob,
@@ -180,12 +166,23 @@ pub struct AvailableModel {
     pub size: Option<u64>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum CloudProvider {
+    DeepSeek,
+    Gemini,
+    OpenAI,
+}
+
 #[derive(Clone)]
 pub struct RecognitionService {
     pub(super) model_access: Arc<tokio::sync::RwLock<()>>,
     db: Database,
-    directory: PathBuf,
+    models_dir: PathBuf,
     credential_service: String,
+    #[cfg(test)]
+    pub(crate) gemini_test_endpoint: Option<String>,
+    #[cfg(test)]
+    pub(crate) openai_test_endpoint: Option<String>,
     recognition: Arc<Mutex<JobSlot>>,
     translation: Arc<Mutex<JobSlot>>,
     pub ollama_installer: super::ollama_install::OllamaInstaller,
@@ -286,7 +283,7 @@ fn validate_settings(mut settings: RecognitionSettings) -> AppResult<Recognition
     if ![10, 15, 20].contains(&settings.pre_read_seconds) {
         return Err(invalid("识别预读目标请选择 10、15 或 20 秒"));
     }
-    if !["ollama", "deepseek"].contains(&settings.translation_provider.as_str()) {
+    if !["ollama", "deepseek", "gemini", "openai"].contains(&settings.translation_provider.as_str()) {
         return Err(invalid("请选择翻译服务"));
     }
     settings.preferences.validate()?;
@@ -306,6 +303,14 @@ fn validate_settings(mut settings: RecognitionSettings) -> AppResult<Recognition
     }
     settings.ollama_model = settings.ollama_model.trim().into();
     settings.deepseek_model = settings.deepseek_model.trim().into();
+    settings.openai_model = settings.openai_model.trim().into();
+    if !settings.openai_model.is_empty() && !openai_translation::is_text_model(&settings.openai_model) {
+        return Err(invalid("请选择有效的 OpenAI 文本模型"));
+    }
+    settings.gemini_model = settings.gemini_model.trim().into();
+    if !settings.gemini_model.is_empty() && !gemini_translation::is_text_model(&settings.gemini_model) {
+        return Err(invalid("请选择有效的 Gemini 文本模型"));
+    }
     settings.deepseek_prompt = settings.deepseek_prompt.trim().into();
     if settings.deepseek_prompt.chars().count() > 4000 || settings.deepseek_prompt.contains('\0') {
         return Err(invalid("全局 Prompt 最多 4000 字，不能包含空字符"));
@@ -330,9 +335,23 @@ impl RecognitionService {
     }
     pub async fn require_translation(&self) -> AppResult<()> {
         let settings = self.settings()?;
+        if settings.translation_provider == "openai" {
+            if !openai_translation::is_text_model(&settings.openai_model) {
+                return Err(invalid("请在设置 → 字幕翻译中检测 OpenAI 连接，选择模型并保存"));
+            }
+            self.openai_key()?;
+            return Ok(());
+        }
+        if settings.translation_provider == "gemini" {
+            if !gemini_translation::is_text_model(&settings.gemini_model) {
+                return Err(invalid("请在设置 → 字幕翻译中检测 Gemini 连接，选择模型并保存"));
+            }
+            self.gemini_key()?;
+            return Ok(());
+        }
         if settings.translation_provider == "deepseek" {
             if settings.deepseek_model.is_empty() { return Err(invalid("尚未选择 DeepSeek 模型，请在识别与翻译设置中保存模型配置")); }
-            if self.key()?.is_none() { return Err(invalid("尚未保存 DeepSeek API Key，请在识别与翻译设置中配置")); }
+            if self.key(CloudProvider::DeepSeek)?.is_none() { return Err(invalid("尚未保存 DeepSeek API Key，请在字幕翻译设置中配置")); }
             return Ok(());
         }
         let models = self.check_ollama(settings.ollama_url).await?;
@@ -343,136 +362,14 @@ impl RecognitionService {
             Err(invalid(&format!("Ollama 已连接，但当前保存的翻译模型「{}」未安装。请在设置中选择已安装模型并保存，或手动下载该模型", settings.ollama_model)))
         }
     }
-    pub fn model_directory(&self) -> PathBuf {
-        self.directory.clone()
-    }
-    pub fn runtime_directory(&self) -> PathBuf {
-        self.db.data_dir.join("speech-runtime-1.12.20")
-    }
     pub fn require_engine(&self) -> AppResult<()> {
         self.require_engine_for(&self.settings()?.preferences.recognition_engine)
     }
     pub fn require_engine_for(&self, engine: &str) -> AppResult<()> {
-        if ["faster_whisper","kotoba_whisper"].contains(&engine) {
-            return if self.ct2_installed(engine) { Ok(()) } else { Err(invalid("所选 Whisper 模型未安装完整，请在识别与翻译设置中下载模型与运行库")) };
+        let name = super::subtitle_preferences::engine_name(engine)?;
+        if !self.python_model_installed(engine) {
+            return Err(invalid(&format!("{name} 未安装完整，请在设置 → 字幕识别中下载模型与运行库")));
         }
-        if !["sensevoice", "sensevoice_fp16", "whisper"].contains(&engine) { return Err(invalid("未知识别引擎")); }
-        if engine == "sensevoice_fp16" {
-            return if self.sensevoice_fp16_installed() { Ok(()) } else {
-                Err(invalid("SenseVoiceSmall FP16 与 GPU 运行库未安装，请在设置 → 识别与翻译中手动下载"))
-            };
-        }
-        if engine == "whisper" {
-            return if self.whisper_installed() { Ok(()) } else {
-                Err(invalid("Whisper 尚未安装，请到设置 → 识别与翻译手动下载模型与运行库"))
-            };
-        }
-        if !FILES.iter().all(|(name, size, _)| {
-            self.directory
-                .join(name)
-                .metadata()
-                .map(|m| m.len() == *size)
-                .unwrap_or(false)
-        }) {
-            return Err(invalid(
-                "识别模型未安装，请到设置 → 识别与翻译手动下载或导入",
-            ));
-        }
-        if !self
-            .runtime_directory()
-            .join("sherpa-onnx-c-api.dll")
-            .is_file()
-        {
-            return Err(invalid(
-                "识别运行库未安装，请到设置 → 识别与翻译点击下载运行库",
-            ));
-        }
-        Ok(())
-    }
-    pub fn start_runtime(&self) -> AppResult<()> {
-        let mut cancel = Self::begin(&self.recognition, "下载识别运行库…".into())?;
-        let service = self.clone();
-        tokio::spawn(async move {
-            let staging = service.runtime_directory().with_extension("part");
-            let result = tokio::select! {
-                biased;
-                result = service.install_runtime(&staging) => Some(result),
-                _ = cancel.changed() => None,
-            };
-            let _ = tokio::fs::remove_dir_all(staging).await;
-            Self::finish(&service.recognition, result);
-        });
-        Ok(())
-    }
-    async fn install_runtime(&self, staging: &Path) -> AppResult<()> {
-        if self.runtime_directory().exists() {
-            return Err(invalid("识别运行库已安装"));
-        }
-        tokio::fs::create_dir_all(staging).await.map_err(io_error)?;
-        let archive = staging.join("runtime.tar.bz2");
-        let mut file = tokio::fs::File::create(&archive).await.map_err(io_error)?;
-        let response = Self::checked(Self::download_client(false)?.get("https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.12.20/sherpa-onnx-v1.12.20-win-x64-shared-no-tts.tar.bz2").send().await.map_err(network_error)?).await?;
-        let mut stream = response.bytes_stream();
-        let mut hash = Sha256::new();
-        let mut size = 0;
-        self.recognition.lock().job.total = Some(23161059);
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(network_error)?;
-            size += chunk.len() as u64;
-            if size > 23161059 {
-                return Err(invalid("运行库大小校验失败"));
-            }
-            hash.update(&chunk);
-            file.write_all(&chunk).await.map_err(io_error)?;
-            self.recognition.lock().job.completed = size;
-        }
-        verify_file(
-            size,
-            &hex::encode(hash.finalize()),
-            23161059,
-            "c10a095df39d10d48d97e22d9297ebd3bc12cca80ec3be70eb71f7a5b4a2f6c3",
-        )?;
-        file.sync_all().await.map_err(io_error)?;
-        drop(file);
-        self.recognition.lock().job.label = "解压识别运行库…".into();
-        let tar =
-            PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()))
-                .join("System32/tar.exe");
-        let mut command = tokio::process::Command::new(tar);
-        command
-            .args(["-xf"])
-            .arg(&archive)
-            .arg("-C")
-            .arg(staging)
-            .kill_on_drop(true);
-        #[cfg(windows)]
-        command.creation_flags(0x08000000);
-        let result = command.output().await.map_err(io_error)?;
-        if !result.status.success() {
-            return Err(invalid("识别运行库解压失败，请检查 Windows tar 与剩余空间"));
-        }
-        let lib = staging.join("sherpa-onnx-v1.12.20-win-x64-shared-no-tts/lib");
-        let ready = staging.join("ready");
-        tokio::fs::create_dir_all(&ready).await.map_err(io_error)?;
-        for name in [
-            "sherpa-onnx-c-api.dll",
-            "onnxruntime.dll",
-            "onnxruntime_providers_shared.dll",
-            "cargs.dll",
-        ] {
-            tokio::fs::copy(lib.join(name), ready.join(name))
-                .await
-                .map_err(io_error)?;
-        }
-        tokio::fs::write(
-            ready.join("LICENSE"),
-            include_str!("../../native/sherpa/LICENSE"),
-        )
-        .await
-        .map_err(io_error)?;
-        tokio::fs::rename(ready, self.runtime_directory())
-            .await
-            .map_err(io_error)?;
         Ok(())
     }
     pub async fn translate_sentence(
@@ -482,6 +379,11 @@ impl RecognitionService {
         context: &str,
     ) -> AppResult<String> {
         let settings = validate_settings(settings.clone())?;
+        if settings.structured_cloud() {
+            let line = TranslationLine { id: 0, text: text.into() };
+            return self.translate_structured_batch(&settings, &[line], context).await?
+                .remove(&0).ok_or_else(|| invalid("译文未通过完整性检查，请核对原文"));
+        }
         let system = settings.preferences.translation_instruction();
         let glossary: Vec<_> = settings
             .preferences
@@ -497,7 +399,7 @@ impl RecognitionService {
                 ));
             }
             let key = self
-                .key()?
+                .key(CloudProvider::DeepSeek)?
                 .ok_or_else(|| invalid("请先保存 DeepSeek API Key"))?;
             let client = reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
@@ -531,18 +433,38 @@ impl RecognitionService {
         Self {
             model_access: Default::default(),
             db,
-            directory: data_dir.join("models").join("sensevoice-small-int8"),
+            models_dir: data_dir.join("models"),
             credential_service: format!("{identifier}.translation"),
+            #[cfg(test)]
+            gemini_test_endpoint: None,
+            #[cfg(test)]
+            openai_test_endpoint: None,
             recognition: Default::default(),
             translation: Default::default(),
             ollama_installer: super::ollama_install::OllamaInstaller::new(data_dir.join("installers/ollama")),
         }
     }
     pub fn settings(&self) -> AppResult<RecognitionSettings> {
-        self.db
-            .get_setting(SETTINGS_KEY)?
-            .map(|raw| serde_json::from_str(&raw).map_err(|_| invalid("识别与翻译设置无法读取")))
-            .unwrap_or_else(|| Ok(RecognitionSettings::default()))
+        let Some(raw) = self.db.get_setting(SETTINGS_KEY)? else {
+            return Ok(RecognitionSettings::default());
+        };
+        let mut settings: RecognitionSettings = serde_json::from_str(&raw)
+            .map_err(|_| invalid("识别与翻译设置无法读取"))?;
+        // Only migrate persisted choices. Incoming saves must pass strict validation.
+        let prefs = &mut settings.preferences;
+        if super::subtitle_preferences::engine_name(&prefs.recognition_engine).is_err() {
+            prefs.recognition_engine = if !self.python_model_installed("haas_ja")
+                && self.python_model_installed("kotoba_whisper")
+            {
+                "kotoba_whisper".into()
+            } else {
+                "haas_ja".into()
+            };
+        }
+        if prefs.recognition_engine != "kotoba_whisper" || prefs.language != "auto" {
+            prefs.language = "ja".into();
+        }
+        Ok(settings)
     }
     pub fn save_settings(&self, settings: RecognitionSettings) -> AppResult<RecognitionSettings> {
         let settings = validate_settings(settings)?;
@@ -552,27 +474,32 @@ impl RecognitionService {
         )?;
         Ok(settings)
     }
-    fn credential(&self) -> AppResult<keyring::Entry> {
-        keyring::Entry::new(&self.credential_service, "deepseek-api-key").map_err(credential_error)
+    fn credential(&self, provider: CloudProvider) -> AppResult<keyring::Entry> {
+        let account = match provider {
+            CloudProvider::DeepSeek => "deepseek-api-key",
+            CloudProvider::Gemini => "gemini-api-key",
+            CloudProvider::OpenAI => "openai-api-key",
+        };
+        keyring::Entry::new(&self.credential_service, account).map_err(credential_error)
     }
-    fn key(&self) -> AppResult<Option<String>> {
-        match self.credential()?.get_password() {
+    fn key(&self, provider: CloudProvider) -> AppResult<Option<String>> {
+        match self.credential(provider)?.get_password() {
             Ok(key) => Ok(Some(key)),
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(e) => Err(credential_error(e)),
         }
     }
-    pub fn save_key(&self, key: String) -> AppResult<()> {
+    pub(crate) fn save_key(&self, provider: CloudProvider, key: String) -> AppResult<()> {
         let key = key.trim();
-        if key.is_empty() || key.len() > 1024 || key.chars().any(char::is_whitespace) {
+        if key.is_empty() || key.len() > 1024 || !key.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(invalid("请输入有效的 API Key"));
         }
-        self.credential()?
+        self.credential(provider)?
             .set_password(key)
             .map_err(credential_error)
     }
-    pub fn clear_key(&self) -> AppResult<()> {
-        match self.credential()?.delete_credential() {
+    pub(crate) fn clear_key(&self, provider: CloudProvider) -> AppResult<()> {
+        match self.credential(provider)?.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(e) => Err(credential_error(e)),
         }
@@ -581,30 +508,14 @@ impl RecognitionService {
         Ok(RecognitionSnapshot {
             model_directories: self.model_directories(),
             ollama_directory_hint: Self::ollama_directory_hint(),
-            sensevoice_fp16_installed: self.sensevoice_fp16_installed(),
-            sensevoice_fp16_bytes: self.sensevoice_fp16_bytes(),
-            whisper_installed: self.whisper_installed(),
-            whisper_bytes: whisper_assets::MODEL_BYTES + whisper_assets::RUNTIME_BYTES,
-            faster_whisper_installed: self.ct2_installed("faster_whisper"),
-            faster_whisper_bytes: self.ct2_bytes("faster_whisper"),
-            kotoba_whisper_installed: self.ct2_installed("kotoba_whisper"),
-            kotoba_whisper_bytes: self.ct2_bytes("kotoba_whisper"),
-            runtime_installed: self
-                .runtime_directory()
-                .join("sherpa-onnx-c-api.dll")
-                .is_file(),
-            runtime_bytes: 23161059,
+            kotoba_whisper_installed: self.python_model_installed("kotoba_whisper"),
+            kotoba_whisper_bytes: self.python_model_bytes("kotoba_whisper"),
+            haas_ja_installed: self.python_model_installed("haas_ja"),
+            haas_ja_bytes: self.python_model_bytes("haas_ja"),
             settings: self.settings()?,
-            has_deepseek_key: self.key()?.is_some(),
-            recognition_installed: FILES.iter().all(|(name, size, _)| {
-                self.directory
-                    .join(name)
-                    .metadata()
-                    .map(|m| m.is_file() && m.len() == *size)
-                    .unwrap_or(false)
-            }),
-            recognition_bytes: FILES.iter().map(|(_, size, _)| size).sum(),
-            recognition_directory: self.directory.to_string_lossy().into(),
+            has_deepseek_key: self.key(CloudProvider::DeepSeek)?.is_some(),
+            has_gemini_key: self.key(CloudProvider::Gemini)?.is_some(),
+            has_openai_key: self.key(CloudProvider::OpenAI)?.is_some(),
             recognition_job: self.recognition.lock().job.clone(),
             translation_job: self.translation.lock().job.clone(),
             ollama_install_job: self.ollama_installer.snapshot(),
@@ -675,7 +586,7 @@ impl RecognitionService {
     }
     pub async fn check_deepseek(&self) -> AppResult<Vec<AvailableModel>> {
         let key = self
-            .key()?
+            .key(CloudProvider::DeepSeek)?
             .ok_or_else(|| AppError::new(ErrorCode::AuthRequired, "请先保存 DeepSeek API Key"))?;
         let response = Self::checked(
             reqwest::Client::builder()
@@ -756,86 +667,6 @@ impl RecognitionService {
             }
         }
         slot.cancel = None;
-    }
-    pub fn start_recognition(&self, import_directory: Option<PathBuf>) -> AppResult<()> {
-        let mut cancel = Self::begin(&self.recognition, "准备识别模型…".into())?;
-        let service = self.clone();
-        tokio::spawn(async move {
-            let staging = service.directory.with_extension("part");
-            let result = tokio::select! {
-                biased;
-                result = service.install_recognition(&staging, import_directory) => Some(result),
-                _ = cancel.changed() => None,
-            };
-            // Only this service's staging directory is removed; imported originals remain intact.
-            let _ = tokio::fs::remove_dir_all(&staging).await;
-            Self::finish(&service.recognition, result);
-        });
-        Ok(())
-    }
-    async fn install_recognition(&self, staging: &Path, source: Option<PathBuf>) -> AppResult<()> {
-        if self.directory.exists() {
-            return Err(invalid("识别模型目录已存在；请使用已有模型"));
-        }
-        tokio::fs::create_dir_all(staging).await.map_err(io_error)?;
-        let total: u64 = FILES.iter().map(|(_, size, _)| size).sum();
-        self.recognition.lock().job.total = Some(total);
-        let client = Self::download_client(false)?;
-        for (name, size, expected) in FILES {
-            self.recognition.lock().job.label =
-                format!("{} {name}", if source.is_some() { "导入" } else { "下载" });
-            let mut output = tokio::fs::File::create(staging.join(name))
-                .await
-                .map_err(io_error)?;
-            let mut hash = Sha256::new();
-            let mut written = 0;
-            if let Some(ref source) = source {
-                let mut input = tokio::fs::File::open(source.join(name))
-                    .await
-                    .map_err(io_error)?;
-                let mut buffer = vec![0u8; 128 * 1024];
-                loop {
-                    let count = input.read(&mut buffer).await.map_err(io_error)?;
-                    if count == 0 {
-                        break;
-                    }
-                    written += count as u64;
-                    if written > size {
-                        return Err(invalid("导入文件与 SenseVoiceSmall INT8 版本不匹配"));
-                    }
-                    hash.update(&buffer[..count]);
-                    output.write_all(&buffer[..count]).await.map_err(io_error)?;
-                    self.recognition.lock().job.completed += count as u64;
-                }
-            } else {
-                let response = Self::checked(
-                    client
-                        .get(format!("{MODEL_BASE}/{name}"))
-                        .send()
-                        .await
-                        .map_err(network_error)?,
-                )
-                .await?;
-                let mut stream = response.bytes_stream();
-                while let Some(chunk) = stream.next().await {
-                    let chunk = chunk.map_err(network_error)?;
-                    written += chunk.len() as u64;
-                    if written > size {
-                        return Err(invalid("模型文件大小与发布版本不匹配"));
-                    }
-                    hash.update(&chunk);
-                    output.write_all(&chunk).await.map_err(io_error)?;
-                    self.recognition.lock().job.completed += chunk.len() as u64;
-                }
-            }
-            self.recognition.lock().job.label = "校验模型文件…".into();
-            verify_file(written, &hex::encode(hash.finalize()), size, expected)?;
-            output.sync_all().await.map_err(io_error)?;
-        }
-        tokio::fs::rename(staging, &self.directory)
-            .await
-            .map_err(io_error)?;
-        Ok(())
     }
     pub fn start_translation(&self) -> AppResult<()> {
         let settings = validate_settings(self.settings()?)?;
@@ -1173,7 +1004,7 @@ mod tests {
     fn t1513_defaults_do_not_install_or_start_models_and_settings_survive_reopen() {
         let (root, service) = service();
         assert_eq!(service.settings().unwrap(), RecognitionSettings::default());
-        assert!(!service.directory.exists());
+        assert!(!service.models_dir.exists());
         assert!(service.recognition.lock().cancel.is_none());
         assert!(service.translation.lock().cancel.is_none());
         let mut settings = RecognitionSettings {
@@ -1196,7 +1027,33 @@ mod tests {
             .unwrap();
         let next = RecognitionService::new(db, root.path().join("data"), "test-recognition");
         assert_eq!(next.settings().unwrap(), settings);
-        assert!(!next.directory.exists());
+        assert!(!next.models_dir.exists());
+    }
+    #[test]
+    fn retired_engines_migrate_on_read_but_are_rejected_on_save() {
+        let (_root, svc) = service();
+        for engine in ["sensevoice", "sensevoice_fp16", "whisper", "faster_whisper"] {
+            let mut old = RecognitionSettings::default();
+            old.preferences.recognition_engine = engine.into();
+            old.preferences.language = "zh".into();
+            old.preferences.translation_style = "soft".into();
+            old.ollama_model = "preserved".into();
+            svc.db.set_setting(SETTINGS_KEY, &serde_json::to_string(&old).unwrap()).unwrap();
+            assert!(svc.save_settings(old.clone()).is_err());
+            assert!(svc.require_engine_for(engine).is_err());
+            assert!(svc.start_python_model(engine.into()).is_err());
+            assert!(svc.delete_recognition_model(engine).is_err());
+            old.preferences.recognition_engine = "haas_ja".into();
+            old.preferences.language = "ja".into();
+            assert_eq!(svc.settings().unwrap(), old);
+        }
+        assert!(!svc.models_dir.exists());
+        assert_eq!(svc.model_directories().keys().cloned().collect::<Vec<_>>(), ["haas_ja", "kotoba_whisper"]);
+        let mut saved = RecognitionSettings::default();
+        saved.preferences.recognition_engine = "kotoba_whisper".into();
+        saved.preferences.language = "auto".into();
+        svc.save_settings(saved.clone()).unwrap();
+        assert_eq!(svc.settings().unwrap(), saved);
     }
     #[test]
     fn t1513_old_settings_and_documents_default_to_original_preferences() {
@@ -1247,28 +1104,6 @@ mod tests {
         assert!(verify_file(7, &hash, 7, &hash).is_ok());
         assert!(verify_file(6, &hash, 7, &hash).is_err());
         assert!(verify_file(7, "different", 7, &hash).is_err());
-    }
-    #[tokio::test]
-    async fn t1513_bad_import_never_installs_or_changes_originals_and_can_retry() {
-        let (root, service) = service();
-        let source = root.path().join("originals");
-        tokio::fs::create_dir(&source).await.unwrap();
-        tokio::fs::write(source.join("model.int8.onnx"), b"not a model")
-            .await
-            .unwrap();
-        service.start_recognition(Some(source.clone())).unwrap();
-        assert!(service.start_recognition(Some(source.clone())).is_err());
-        assert_eq!(wait_done(&service.recognition).await.state, "failed");
-        assert!(!service.directory.exists());
-        assert!(!service.directory.with_extension("part").exists());
-        assert_eq!(
-            tokio::fs::read(source.join("model.int8.onnx"))
-                .await
-                .unwrap(),
-            b"not a model"
-        );
-        service.start_recognition(Some(source)).unwrap();
-        assert_eq!(wait_done(&service.recognition).await.state, "failed");
     }
     #[tokio::test]
     async fn t1513_ollama_pull_requires_explicit_start_and_verified_listed_model() {

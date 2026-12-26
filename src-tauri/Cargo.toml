@@ -1,13 +1,12 @@
 [package]
 name = "asmr-player"
-version = "26.11.23"
+version = "26.12.26"
 description = "Windows ASMR Desktop Player for local audio libraries and asmr.one works"
 authors = ["ASMR Player Contributors"]
 license = "MIT"
 edition = "2021"
 
 [build-dependencies]
-cc = "1"
 tauri-build = { version = "2.0", features = [] }
 
 [dependencies]
@@ -29,6 +28,7 @@ tempfile = "3.14"
 sha2 = "0.10"
 hex = "0.4"
 lofty = "0.21"
+regex = "1"
 walkdir = "2.5"
 url = "2.5"
 urlencoding = "2.1"

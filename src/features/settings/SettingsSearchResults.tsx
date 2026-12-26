@@ -20,16 +20,16 @@ export function SettingsSearchResults({ root, categories, query, onSelect }: {
     return () => { cancelAnimationFrame(frame); observer.disconnect(); };
   }, [root, categories]);
   const matches = matchSettings(entries, query);
-  return <section className="settings-search-results" aria-label="设置搜索结果" onKeyDown={event => {
+  return <section id="settings-results" className="settings-search-results" aria-label="设置搜索结果" onKeyDown={event => {
     if (event.nativeEvent.isComposing || event.keyCode === 229) return;
     const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>(".settings-search-result"));
     const index = buttons.indexOf(event.target as HTMLButtonElement);
-    if (index < 0) return;
+    if (index < 0 || (index === 0 && event.key === "ArrowUp")) return;
     const next = event.key === "ArrowDown" ? Math.min(buttons.length - 1, index + 1)
       : event.key === "ArrowUp" ? Math.max(0, index - 1) : event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1 : -1;
     if (next >= 0) { event.preventDefault(); event.stopPropagation(); buttons[next]?.focus(); }
   }}>
-    <p role="status" className="settings-field-hint">{matches.length ? `找到 ${matches.length} 项设置 · 选择后定位到对应控件` : "没有找到相关设置，试试“字幕”“音频”或“网络”。"}</p>
+    <p role="status" className="settings-field-hint">{matches.length ? `找到 ${matches.length} 项设置` : "没有找到相关设置，试试“字幕”或“代理”。"}</p>
     {matches.map(entry => <button type="button" key={entry.key} className="settings-search-result" onClick={() => onSelect(entry)}>
       <strong>{entry.label}</strong><span>{entry.path}</span>
     </button>)}

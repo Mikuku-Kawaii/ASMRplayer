@@ -1,4 +1,4 @@
-//! Bounded local translation requests. Cue IDs are preserved; timestamps never leave the host.
+//! Bounded structured translation requests for Ollama and cloud models. Timing stays on the host.
 use super::{invalid, network_error, validate_settings, RecognitionService, RecognitionSettings};
 use crate::domain::AppResult;
 use serde::Serialize;
@@ -14,7 +14,7 @@ pub(crate) struct TranslationLine {
 }
 
 impl RecognitionService {
-    pub(crate) async fn translate_local_batch(
+    pub(crate) async fn translate_structured_batch(
         &self,
         settings: &RecognitionSettings,
         sentences: &[TranslationLine],
@@ -25,11 +25,11 @@ impl RecognitionService {
             .try_read()
             .map_err(|_| invalid("正在删除模型，请稍后翻译"))?;
         let settings = validate_settings(settings.clone())?;
-        if settings.translation_provider != "ollama"
+        if !matches!(settings.translation_provider.as_str(), "ollama" | "gemini" | "openai")
             || sentences.is_empty()
             || sentences.len() > LOCAL_BATCH_SIZE
         {
-            return Err(invalid("本地翻译批次无效"));
+            return Err(invalid("翻译批次无效"));
         }
         let mut accepted = BTreeMap::new();
         let mut last_error = None;
@@ -65,6 +65,12 @@ impl RecognitionService {
                     instruction.push_str("上次结果仍含未翻译的日语或格式不完整。本次只重译当前句：忠于原文，用上下文消歧，拟声词译为中文拟声词。检查 translation 是简体中文，不得返回日语原句；按原 id 返回。");
                 }
                 let payload: Vec<_> = sentences.iter().map(|line| serde_json::json!({"id":line.id,"text":line.text,"sourceParts":super::deepseek_translation::source_parts(&line.text)})).collect();
+                let user = serde_json::json!({"preferences":settings.deepseek_prompt,"context":context,"sentences":payload,"glossary":glossary}).to_string();
+                if settings.structured_cloud() {
+                    // Never fan a refused or incomplete cloud request out into per-line retries.
+                    let content = self.generate_structured_cloud(&settings, &instruction, &user, &schema).await?;
+                    return Ok(super::deepseek_translation::covered_translations(&content, sentences, &settings));
+                }
                 // Chat only uses installed models. There is deliberately no pull/download fallback.
                 let response = async {
                     let value: serde_json::Value = Self::checked(Self::client(true)?
@@ -74,7 +80,7 @@ impl RecognitionService {
                 "model":settings.ollama_model, "stream":false, "think":settings.translation_options.ollama_think(), "format":schema,
                 "messages":[
                     {"role":"system","content":instruction},
-                    {"role":"user","content":serde_json::json!({"preferences":settings.deepseek_prompt,"context":context,"sentences":payload,"glossary":glossary}).to_string()}
+                    {"role":"user","content":user}
                 ],
                 "options":{"temperature":settings.translation_options.temperature,"num_predict":settings.translation_options.max_tokens}
             })).send().await.map_err(network_error)?).await?
@@ -197,7 +203,7 @@ mod tests {
             ResponseTemplate::new(200).set_body_json(serde_json::json!({"message":{"content":output.to_string()}}))
         }).expect(2).mount(&server).await;
         let settings = RecognitionSettings { ollama_url:server.uri(), ..Default::default() };
-        let result = service.translate_local_batch(&settings, &[
+        let result = service.translate_structured_batch(&settings, &[
             TranslationLine { id:7,text:"けたりはしない".into() },
             TranslationLine { id:9,text:"また明日".into() },
         ],"audioContext：未确认的音频候选").await.unwrap();
@@ -246,7 +252,7 @@ mod tests {
             context: "相关语境候选".into(),
         }];
         let result = svc
-            .translate_local_batch(
+            .translate_structured_batch(
                 &settings,
                 &[
                     TranslationLine {

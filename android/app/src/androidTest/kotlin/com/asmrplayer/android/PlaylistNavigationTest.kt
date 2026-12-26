@@ -1,5 +1,6 @@
 package com.asmrplayer.android
 
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.media3.common.util.UnstableApi
@@ -36,7 +37,16 @@ class PlaylistNavigationTest {
             ui.onNode(hasText("歌单") and isSelectable()).performClick()
             ui.onNodeWithText("当前队列",substring=true).assertExists()
             ui.onNodeWithText("音轨歌单").performClick()
+            ui.onNodeWithContentDescription("新建音轨歌单").assertHasClickAction()
+            ui.onNode(hasScrollToIndexAction() and SemanticsMatcher.keyIsDefined(SemanticsProperties.VerticalScrollAxisRange))
+                .performScrollToKey(legacy)
             ui.onNodeWithText("测试旧歌单").performClick()
+            ui.onNodeWithText("播放全部").assertHasClickAction()
+            ui.onNodeWithText("加入队列").assertHasClickAction()
+            ui.onNodeWithContentDescription("添加音轨").assertHasClickAction()
+            ui.onNodeWithContentDescription("编辑").performClick()
+            ui.onAllNodesWithContentDescription("按住拖动调整顺序").assertCountEquals(2)
+            ui.onNodeWithText("完成").performClick()
             ui.onNodeWithContentDescription("歌单操作").performClick()
             ui.onNodeWithText("整理为作品集").performClick()
             ui.onNodeWithText("已收 2 / 2 轨").assertExists()

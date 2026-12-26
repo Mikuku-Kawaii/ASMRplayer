@@ -7,7 +7,7 @@ const statusText = { ready: "将修改", unchanged: "无需修改", failed: "未
 function describe(action: BulkAction) {
   switch (action.kind) {
     case "collected": return action.value ? "移到我的音频库" : "移出我的音频库（保留文件）";
-    case "favorite": return action.value ? "加入喜欢" : "取消喜欢";
+    case "favorite": return action.value ? "加入我的喜欢" : "取消喜欢";
     case "listened": return action.value ? "标为听过" : "标为未听";
     case "addTags": return `添加标签：${action.tags.join("、")}`;
     case "removeTags": return `移除标签：${action.tags.join("、")}`;
@@ -111,7 +111,7 @@ export function BulkOrganizer({ context, onClose, children, selecting, onSelecti
       {item("返回操作菜单", () => setPage("actions"))}
       <div className="m3-menu-divider" />
       {item("我的音频库", () => preview({ kind: "collected", value: true }), !selectedIds.length)}
-      {item("喜欢", () => preview({ kind: "favorite", value: true }), !selectedIds.length)}
+      {item("我的喜欢", () => preview({ kind: "favorite", value: true }), !selectedIds.length)}
     </>}
     {page === "tags" && <>
       {item("返回操作菜单", () => setPage("actions"))}

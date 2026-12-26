@@ -4,10 +4,12 @@ export interface RecognitionSettingsDto {
   autoRecognition: AutoRecognitionMode;
   autoTranslation: boolean;
   preReadSeconds: number;
-  translationProvider: "ollama" | "deepseek";
+  translationProvider: "ollama" | "deepseek" | "gemini" | "openai";
   ollamaUrl: string;
   ollamaModel: string;
   deepseekModel: string;
+  geminiModel?: string;
+  openaiModel?: string;
   deepseekPrompt?: string;
   fullTextReview?: boolean;
   chineseReference?: boolean;
@@ -23,7 +25,7 @@ export const defaultTranslationOptions: TranslationOptions = { ollamaThinking: "
 export interface SubtitleTerm { source: string; target: string; misrecognitions?: string[]; context?: string }
 export interface SubtitleWorkContext { versionId: string; workId: string; title: string }
 export interface SubtitlePreferencesDto {
-  recognitionEngine: "sensevoice" | "sensevoice_fp16" | "whisper" | "faster_whisper" | "kotoba_whisper";
+  recognitionEngine: "haas_ja" | "kotoba_whisper";
   recognitionContext: boolean;
   rerecognitionContext?: "standard" | "extended";
   language: string;
@@ -35,7 +37,7 @@ export interface SubtitlePreferencesDto {
   corrections: SubtitleTerm[];
 }
 export const defaultSubtitlePreferences: SubtitlePreferencesDto = {
-  recognitionEngine: "sensevoice", recognitionContext: true, rerecognitionContext: "standard",
+  recognitionEngine: "haas_ja", recognitionContext: true, rerecognitionContext: "standard",
   language: "ja", translationStyle: "faithful", translationPunctuation: "standard",
   glossary: [], workGlossaries: {}, correctionsEnabled: false, corrections: [],
 };
@@ -51,21 +53,14 @@ export interface ModelJobDto {
 export interface RecognitionSnapshotDto {
   modelDirectories?: Record<string, string>;
   ollamaDirectoryHint?: string;
-  sensevoiceFp16Installed?: boolean;
-  sensevoiceFp16Bytes?: number;
-  whisperInstalled?: boolean;
-  whisperBytes?: number;
-  fasterWhisperInstalled?: boolean;
-  fasterWhisperBytes?: number;
   kotobaWhisperInstalled?: boolean;
   kotobaWhisperBytes?: number;
+  haasJaInstalled?: boolean;
+  haasJaBytes?: number;
   settings: RecognitionSettingsDto;
   hasDeepseekKey: boolean;
-  recognitionInstalled: boolean;
-  runtimeInstalled: boolean;
-  runtimeBytes: number;
-  recognitionBytes: number;
-  recognitionDirectory: string;
+  hasGeminiKey?: boolean;
+  hasOpenaiKey?: boolean;
   recognitionJob: ModelJobDto;
   translationJob: ModelJobDto;
   ollamaInstallJob?: ModelJobDto;
@@ -73,6 +68,7 @@ export interface RecognitionSnapshotDto {
 export interface AvailableModelDto { name: string; size: number | null }
 
 export interface SubtitleTaskDto {
+  recognitionElapsedMs?: number;
   trackTitle?: string | null;
   workTitle?: string | null;
   automatic?: boolean;

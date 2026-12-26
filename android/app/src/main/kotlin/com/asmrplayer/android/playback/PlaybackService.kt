@@ -37,6 +37,7 @@ class PlaybackService : MediaSessionService() {
     private lateinit var headphones: HeadphonePreferences
     private lateinit var output: OutputRouteMonitor
     private lateinit var artwork: SessionArtwork
+    private lateinit var floatingSubtitles: FloatingSubtitleController
 
     private var revision = 0L
     private fun changed(kind: String) {
@@ -104,6 +105,7 @@ class PlaybackService : MediaSessionService() {
             .setChannelId(MEDIA_CHANNEL).setChannelName(R.string.media_channel_name).build().apply { setSmallIcon(R.drawable.ic_media_notification) })
         artwork = SessionArtwork(this, player, { privateMetadata }, ::metadata)
         librarySession = LibrarySessionCoordinator(player, AndroidBackend.get(this), titles, ::metadata, getSharedPreferences("sleep", MODE_PRIVATE)) { changed("session") }
+        floatingSubtitles = FloatingSubtitleController(this, player, AndroidBackend.get(this))
         player.addListener(object : Player.Listener {
             private var bufferingSince: Long? = null
             override fun onPlaybackStateChanged(playbackState: Int) {
@@ -119,7 +121,7 @@ class PlaybackService : MediaSessionService() {
             }
         })
         com.asmrplayer.android.widget.PlaybackWidget.publish(this, player)
-        loudness = LoudnessSession(this, player, config, normalization)
+        loudness = LoudnessSession(this, player, config, normalization, librarySession::stopsBeforeNext)
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = session
@@ -228,6 +230,7 @@ class PlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        floatingSubtitles.close()
         loudness?.close()
         librarySession.close()
         artwork.close()

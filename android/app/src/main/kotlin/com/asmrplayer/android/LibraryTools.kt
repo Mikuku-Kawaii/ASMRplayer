@@ -44,7 +44,6 @@ class LibraryTools(context: Context, private val scope: CoroutineScope) {
     private var previewJob: Job? = null
     private var previewGeneration = 0L
     private var versionJob: Job? = null
-    private val reload = MutableStateFlow(0)
     private val subtitleWrites = Mutex()
 
     init {
@@ -145,44 +144,18 @@ class LibraryTools(context: Context, private val scope: CoroutineScope) {
                     mutable.update { it.copy(assets = list.filter { a -> a.format in LibraryIndex.subtitleExtensions }) }
                 }
             }
-            val attachments = if (workId == null) flowOf(Unit) else combine(backend.library.assets(workId).distinctUntilChanged(), backend.online.assets(workId).distinctUntilChanged()) { _, _ -> Unit }
-            reload.collectLatest {
-                combine(backend.subtitles.sources(versionId).distinctUntilChanged(), backend.subtitles.preference(versionId).distinctUntilChanged(), attachments) { sources, pref, _ ->
-                    sources to (pref ?: SubtitlePreference(versionId))
-                }.catch { mutable.update { it.copy(subtitleError = "字幕列表无法读取，请重试。", subtitleBusy = false) } }
-                    .collectLatest { (sources, pref) ->
-                        mutable.update { it.copy(sources = sources, preference = pref, subtitleBusy = true, subtitleError = null, subtitles = null) }
-                        try {
-                            val loaded = backend.subtitles.load(versionId, allowPartial = true)
-                            ensureActive()
-                            if (mutable.value.versionId == versionId) mutable.update { it.copy(subtitles = loaded, preference = loaded.preference) }
-                        } catch (e: CancellationException) { throw e }
-                        catch (_: Exception) {
-                            if (mutable.value.versionId == versionId) mutable.update { it.copy(subtitleError = "字幕无法读取，请检查授权、文件编码和格式，或重新选择字幕。") }
-                        } finally {
-                            if (mutable.value.versionId == versionId) mutable.update { it.copy(subtitleBusy = false) }
-                        }
-                    }
+            backend.playbackSubtitles.observe(versionId, workId).collect { text ->
+                mutable.update {
+                    if (it.versionId != versionId) it else it.copy(sources = text.sources, preference = text.preference,
+                        subtitles = text.subtitles, subtitleBusy = text.loading, subtitleError = text.error)
+                }
             }
         }
     }
 
-    fun retrySubtitles() { reload.value++ }
+    fun retrySubtitles() { state.value.versionId?.let { backend.playbackSubtitles.retry(it) } }
     fun retrySubtitle(translation: Boolean) {
-        val current = mutable.value
-        val previous = current.subtitles ?: return retrySubtitles()
-        val owner = versionJob ?: return
-        if (current.subtitleBusy) return
-        mutable.update { it.copy(subtitleBusy = true) }
-        scope.launch(owner) {
-            try {
-                val next = backend.subtitles.retryRole(previous, translation)
-                mutable.update { if (it.subtitles === previous) it.copy(subtitles = next, preference = next.preference, subtitleBusy = false) else it }
-            } catch (e: CancellationException) { throw e }
-            catch (_: Exception) {
-                mutable.update { if (it.subtitles === previous) it.copy(subtitleBusy = false) else it }
-            }
-        }
+        state.value.versionId?.let { backend.playbackSubtitles.retry(it, translation) }
     }
     fun chooseSubtitle(version: String, translation: Boolean, id: String?) = writeSubtitle(version) { pref ->
         backend.subtitles.select(if (translation) pref.copy(translationId = id) else pref.copy(originalId = id))

@@ -11,9 +11,18 @@ pub enum Effects { #[default] Any, With, Without }
 #[serde(rename_all = "lowercase")]
 pub enum Format { #[default] Any, Mp3, Wav }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Continuation { #[default] Off, Preferred, All }
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct FilePreferences { pub effects: Effects, pub format: Format }
+#[serde(default, rename_all = "camelCase")]
+pub struct FilePreferences {
+    pub effects: Effects,
+    pub format: Format,
+    pub continuation: Continuation,
+    pub include_bonus: bool,
+}
 
 pub fn read(db: &Database) -> AppResult<FilePreferences> {
     match db.get_setting(KEY)? {
@@ -37,7 +46,10 @@ mod tests {
         let data = dir.path().join("data"); let cache = dir.path().join("cache");
         let db = Database::open_and_migrate(&data, &cache).unwrap();
         assert_eq!(read(&db).unwrap(), FilePreferences::default());
-        let selected = FilePreferences { effects: Effects::Without, format: Format::Mp3 };
+        let selected = FilePreferences { effects: Effects::Without, format: Format::Mp3, continuation: Continuation::Preferred, include_bonus: true };
+        let old: FilePreferences = serde_json::from_str(r#"{"format":"wav","effects":"with"}"#).unwrap();
+        assert_eq!(old.continuation, Continuation::Off);
+        assert!(!old.include_bonus);
         save(&db, selected.clone()).unwrap();
         drop(db);
         let db = Database::open_and_migrate(&data, &cache).unwrap();

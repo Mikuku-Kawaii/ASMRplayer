@@ -57,8 +57,7 @@ class DspEngine(val sampleRate: Int, val channels: Int, initial: DspConfig = Dsp
             val target = if (config.normalize && !config.bypass) normalizationTargetDb.coerceAtMost(config.maxBoostDb) else 0.0
             normalizationDb += (target-normalizationDb)*normalizationSmoothing
             for (ch in 0 until channels) leveler.detect(input[offset+ch].toDouble(), ch)
-            val requestedGain = leveler.frame(config, normalizationDb) *
-                if (config.normalize && !config.bypass) 10.0.pow(normalizationDb/20) else 1.0
+            val requestedGain = leveler.frame(config, normalizationDb)
             val blend = if (transition > 0) 1.0 - transition / 256.0 else 1.0
             val loudnessGain = transitionLoudnessGain*(1-blend) + requestedGain*blend
             lastLoudnessGain = loudnessGain

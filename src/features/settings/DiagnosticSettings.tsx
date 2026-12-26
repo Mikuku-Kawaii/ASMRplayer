@@ -47,6 +47,7 @@ export function DiagnosticSettings() {
       <button type="button" className="btn btn-secondary btn-sm" disabled={busy} onClick={() => void generate()}>{busy && !preview ? "正在生成…" : "预览诊断包"}</button>
     </div>
     <div className="settings-group-body diagnostic-settings-body">
+      <p className="settings-field-hint">导出前可预览收集范围和脱敏后的内容。</p>
     {error && !preview && <ErrorNotice message={error} />}
     {notice && <p className="settings-field-hint" role="status">{notice}</p>}
     </div>

@@ -30,6 +30,9 @@ import com.asmrplayer.android.online.versionId
 import com.asmrplayer.android.data.PlaybackPosition
 import com.asmrplayer.android.data.preferredDirectory
 import com.asmrplayer.android.data.preferredDirectoryOrder
+import com.asmrplayer.android.data.ContinuationMode
+import com.asmrplayer.android.data.FolderSequence
+import com.asmrplayer.android.data.VersionDetail
 import com.asmrplayer.android.online.BrowseFilters
 
 @OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
@@ -76,6 +79,18 @@ internal fun WorkDetailPage(state:PlayerScreenState,model:PlayerViewModel,workId
     }
     var group by rememberSaveable(workId, state.filePreferences){mutableStateOf("")}
     var format by rememberSaveable(workId, state.filePreferences){mutableStateOf("")}
+    var order by remember(workId) { mutableStateOf(model.workOrders.read(workId)) }
+    var ordering by rememberSaveable(workId) { mutableStateOf(false) }
+    val mode = order.mode ?: state.filePreferences.continuation
+    val allTracks = remember(workId, remote, localTracks) {
+        remote?.files?.filter { it.kind == "audio" }?.map { file ->
+            val id = file.versionId(workId)
+            VersionDetail(id, id, workId, file.title, file.path.substringBeforeLast('/', ""), file.format, true, file.durationMs)
+        } ?: localTracks
+    }
+    val remotePaths = remember(workId, remote) {
+        remote?.files.orEmpty().associate { it.versionId(workId) to it.path }
+    }
     LaunchedEffect(detailState.notice) { detailState.notice?.let { model.feedback(it); model.details.clearNotice() } }
     val positions = remember(detailState.positions) { detailState.positions.associateBy { it.versionId } }
     val groupsByVersion = remember(remote != null, audioGroups, localGroups, workId) {
@@ -108,31 +123,45 @@ internal fun WorkDetailPage(state:PlayerScreenState,model:PlayerViewModel,workId
     var binding by remember {mutableStateOf<WorkAsset?>(null)}
     val available=versions.filter{it.available}.map{it.id}
     val groupVersions=if(remote!=null) files.map { it.versionId(workId) } else available
-    val latest=groupVersions.mapNotNull(positions::get).latestUnfinished()
+    val chosenGroup = if (format.isNotEmpty()) groupVersions.firstOrNull() else null
+    val planned = remember(allTracks, order, state.filePreferences, chosenGroup) {
+        if (mode == ContinuationMode.Off) null else FolderSequence.plan(allTracks, state.filePreferences, order, chosenGroup)
+    }
+    val queueIds = planned?.ids ?: groupVersions
+    val latest = (if (chosenGroup != null) groupVersions else queueIds).mapNotNull(positions::get).latestUnfinished()
     val current=state.queue.getOrNull(state.index)?.id
     val busy=detailState.busy||online.working
     val attachments = remember(workId, detailState.assets, remote?.files, detailState.remoteAssets) {
         detailAttachments(workId, detailState.assets, remote?.files.orEmpty(), detailState.remoteAssets)
     }
     val tasksByAsset = remember(online.tasks) { online.tasks.filter { it.assetId != null }.associateBy { it.assetId } }
-    val playable = state.connected && !busy && groupVersions.isNotEmpty()
+    val playable = state.connected && !busy && queueIds.isNotEmpty()
+    fun playTracks(restart: Boolean = false, clicked: String? = null) {
+        val ids = if (clicked != null && planned != null)
+            FolderSequence.plan(allTracks, state.filePreferences, order, clicked).ids else queueIds
+        val start = clicked ?: latest?.versionId?.takeUnless { restart }
+            ?: chosenGroup?.let { ids.firstOrNull { id -> groupsByVersion[id] == selected } }
+        if (remote != null) {
+            model.online.act(if (restart) "restart" else "play", ids.map(remotePaths::getValue),
+                startPath = start?.let(remotePaths::get)) { open("player") }
+        } else {
+            model.playGroup(ids, fromStart = restart, startVersion = start)
+            open("player")
+        }
+    }
     fun download(ids: Set<String>? = null, paths: Set<String>? = null) {
         model.downloadPlan.open(workId, origin ?: detailState.remoteOrigin, sourceId ?: detailState.remoteId,
             initialIds = ids, initialPaths = paths)
     }
     fun act(action:String,ids:List<String> = available,paths:List<String> = files.map{it.path}) {
         if(remote!=null) {
-            val startPath=if(action=="play") files.firstOrNull { it.versionId(workId)==latest?.versionId }?.path else null
-            model.online.act(action,paths,startPath,completed=if(action in setOf("play","restart")) {{open("player")}} else null)
+            model.online.act(action,paths)
             return
         }
         else when(action) {
-            "play" -> model.playGroup(ids,startVersion=latest?.versionId)
-            "restart" -> model.playGroup(ids,true)
             "playlist" -> model.choosePlaylist(ids)
             "enqueue","next" -> model.enqueue(ids,action=="next")
         }
-        if(action in setOf("play","restart"))open("player")
     }
     val voices=presentedWork?.voices?:meta?.voices().orEmpty()
     val tags=presentedWork?.tags?:meta?.tags().orEmpty()
@@ -141,13 +170,14 @@ internal fun WorkDetailPage(state:PlayerScreenState,model:PlayerViewModel,workId
         model.online.search("",conditions=BrowseFilters(tags=listOfNotNull(tag),voices=listOfNotNull(voice)));open("discover")
     }
     val workActions: CardMenu = {close->
-        DropdownMenuItem(text={Text("从头播放")},enabled=playable,onClick={close();act("restart")})
+        DropdownMenuItem(text={Text("从头播放")},enabled=playable,onClick={close();playTracks(restart = true)})
         CardAction("加入作品集", close, !busy && (presentedWork != null || local != null)) {
             if (presentedWork != null && origin != null) model.online.chooseWork(presentedWork,origin,selected?.first,selected?.second)
             else model.chooseWork(workId,selected?.first,selected?.second)
         }
         if(remote!=null||detailState.remoteId!=null) DropdownMenuItem(text={Text("下载作品")},enabled=!busy,onClick={close();download()})
-        DropdownMenuItem(text={Text("加入队列")},enabled=!busy && !waitingForTracks,onClick={close();act("enqueue")})
+        DropdownMenuItem(text={Text("加入队列")},enabled=!busy && !waitingForTracks && queueIds.isNotEmpty(),
+            onClick={close();act("enqueue", ids=queueIds, paths=queueIds.mapNotNull(remotePaths::get))})
         if(remote!=null)DropdownMenuItem(text={Text(if(local?.inLibrary!=true)"加入音频库" else "刷新作品信息")},onClick={close();if(local?.inLibrary==true&&origin!=null)model.details.refresh(remote.work.sourceId,origin) { model.online.loadDetail(origin, remote.work.sourceId) } else model.online.act("save")})
         else if(detailState.remoteId!=null&&detailState.remoteOrigin!=null)DropdownMenuItem(text={Text("刷新作品信息")},onClick={close();model.details.refresh(detailState.remoteId!!,detailState.remoteOrigin!!)})
         else if (!isOnline && local != null) CardAction("同步元数据", close, !busy) {
@@ -194,7 +224,7 @@ internal fun WorkDetailPage(state:PlayerScreenState,model:PlayerViewModel,workId
                     liked = local?.favorite == true,
                     playEnabled = playable && (detailState.ready || detailState.error != null),
                     actionsEnabled = !busy,
-                    onPlay = { act("play") },
+                    onPlay = { playTracks() },
                     onCollect = { if (local != null) model.toggleLibraryMembership(workId) else model.online.act("save") },
                     onLike = { if (local != null) model.toggleFavorite(workId) else model.online.act("favorite") },
                 )
@@ -231,7 +261,12 @@ internal fun WorkDetailPage(state:PlayerScreenState,model:PlayerViewModel,workId
                 if (groups.isNotEmpty()) item {
                     Column {
                         GroupPicker(groups,selected){group=it.first;format=it.second}
-                        MotionTextButton({pickingTracks=true}, enabled=!busy && groupVersions.isNotEmpty()){ Text("选择音轨") }
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            MotionTextButton({ ordering = true }, enabled = !busy) {
+                                Text("播放顺序 · ${mode.label}")
+                            }
+                            MotionTextButton({pickingTracks=true}, enabled=!busy && groupVersions.isNotEmpty()){ Text("选择音轨") }
+                        }
                     }
                 }
                 if(remote!=null) itemsIndexed(files,key={_,it->it.path}) {index,file ->
@@ -240,7 +275,7 @@ internal fun WorkDetailPage(state:PlayerScreenState,model:PlayerViewModel,workId
                     val task = version?.let { tasksByVersion[it.id] }
                     val liked = id in favoriteIds
                     DetailTrackRow(file.title,listOfNotNull(trackProgress(positions[id], file.durationMs),task?.let{downloadLabel(it.state)}).joinToString(" · "),
-                        { model.online.act("play", files.map { it.path }, startPath = file.path) { open("player") } },!busy,index,version!=null && version.id==current,liked,
+                        { playTracks(clicked = id) },!busy,index,version!=null && version.id==current,liked,
                         {if(version!=null)model.collections.favorite(version.id,!liked) else act("favorite-track",paths=listOf(file.path))}) { close ->
                         DropdownMenuItem(text={Text("下一首播放")},onClick={close();act("next",paths=listOf(file.path))})
                         DropdownMenuItem(text={Text("加入队列")},onClick={close();act("enqueue",paths=listOf(file.path))})
@@ -253,7 +288,7 @@ internal fun WorkDetailPage(state:PlayerScreenState,model:PlayerViewModel,workId
                     val task = tasksByVersion[version.id]
                     val favorite = version.id in favoriteIds
                     DetailTrackRow(version.title,listOfNotNull(trackProgress(p, p?.durationMs),if(!version.available)"文件不可用" else task?.let{downloadLabel(it.state)}).joinToString(" · "),
-                        { model.playGroup(available, startVersion = version.id); open("player") },version.available,index,version.id==current,favorite,{model.collections.favorite(version.id,!favorite)}) { close ->
+                        { playTracks(clicked = version.id) },version.available,index,version.id==current,favorite,{model.collections.favorite(version.id,!favorite)}) { close ->
                         DropdownMenuItem(text={Text("下一首播放")},enabled=version.available,onClick={close();model.enqueue(listOf(version.id),true)})
                         DropdownMenuItem(text={Text("加入队列")},enabled=version.available,onClick={close();model.enqueue(listOf(version.id))})
                         DropdownMenuItem(text={Text("加入音轨歌单")},onClick={close();model.choosePlaylist(listOf(version.id))})
@@ -326,6 +361,13 @@ internal fun WorkDetailPage(state:PlayerScreenState,model:PlayerViewModel,workId
             }
         }
         image?.let { uri -> FullscreenArtwork(uri, label = "附件图片") { image = null } }
+        if (ordering) FolderOrderSheet(allTracks, state.filePreferences, order, close = { ordering = false }) {
+            model.workOrders.save(workId, it)
+            order = it
+            group = ""
+            format = ""
+            ordering = false
+        }
         if(pickingTracks) PlayerSheet("选择音轨",{pickingTracks=false},contentScrolls=true) {
             val choices = if(remote != null) files.map { PlaylistChoice(it.path,it.title,it.format.uppercase()) }
                 else versions.filter { it.available }.map { PlaylistChoice(it.id,it.title,it.format.uppercase()) }

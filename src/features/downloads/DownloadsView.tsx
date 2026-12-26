@@ -63,15 +63,6 @@ export const DownloadsView: React.FC<DownloadsViewProps> = ({
       const list = await callCommand<DownloadTaskDto[]>("list_download_tasks");
       if (!mounted.current || id !== request.current) return;
       setTasks(list);
-      const firstFailed = list.find((t) => t.status === "failed" && !t.nextRetryAt && t.errorMessage);
-      if (firstFailed && firstFailed.errorMessage) {
-        onError({
-          code: firstFailed.errorCode ?? "DOWNLOAD_FAILED",
-          message: `《${firstFailed.trackTitle}》下载失败：${firstFailed.errorMessage}`,
-          retryable: true,
-          hint: `已重试 ${firstFailed.retryCount} 次，可点击「续传」继续下载`,
-        });
-      }
     } catch (e) {
       if (mounted.current && id === request.current) {
         const error = normalizeAppError(e);
@@ -255,9 +246,7 @@ export const DownloadsView: React.FC<DownloadsViewProps> = ({
           <thead>
             <tr>
               <th>音轨 / 所属作品</th>
-              <th>保存相对路径</th>
-              <th>状态与校验方式</th>
-              <th>优先级</th>
+              <th>状态</th>
               <th>进度 / 速度</th>
               <th>操作</th>
             </tr>
@@ -272,7 +261,7 @@ export const DownloadsView: React.FC<DownloadsViewProps> = ({
                     )
                   : null;
               return (
-                <tr key={task.id} className="track-row">
+                <tr key={task.id} className="track-row" data-status={task.status}>
                   <td>
                     <div className="track-title-cell">
                       <span className="track-main-name">{task.trackTitle}</span>
@@ -283,62 +272,41 @@ export const DownloadsView: React.FC<DownloadsViewProps> = ({
                       >
                         {task.workTitle}
                       </button>
+                      <details className="download-details">
+                        <summary>文件与优先级</summary>
+                        <div>
+                          <span>下载优先级</span>
+                          <Select size="compact" aria-label={`${task.trackTitle} 下载优先级`} value={String(task.priority ?? 0)}
+                            disabled={bulkPending !== null || pending.includes(task.id) || ["completed", "canceled"].includes(task.status)}
+                            options={[{value:"1",label:"优先"},{value:"0",label:"普通"},{value:"-1",label:"稍后"}]}
+                            onValueChange={value => void mutate("set_download_priority", task.id, {priority:Number(value)})} />
+                        </div>
+                        <div><ShieldCheck size={13} aria-hidden="true" />
+                          {task.integrityMode === "remote_sha256" ? "远端 SHA-256 校验" : "长度与媒体头校验"}
+                        </div>
+                        <code className="code-inline">{task.targetRelativePath}</code>
+                      </details>
                     </div>
                   </td>
                   <td>
-                    <code className="code-inline">{task.targetRelativePath}</code>
-                  </td>
-                  <td>
                     <div className="work-badges">
-                      <span
-                        className={`badge status-${task.status}`}
-                        style={
-                          task.status === "failed" && task.errorMessage
-                            ? { cursor: "pointer" }
-                            : undefined
-                        }
-                        title={
-                          task.status === "failed" && task.errorMessage
-                            ? `点击查看错误详情：[${task.errorCode ?? "ERROR"}] ${
-                                task.errorMessage
-                              }`
-                            : undefined
-                        }
-                        onClick={() => {
-                          if (task.status === "failed" && task.errorMessage) {
-                            onError({
-                              code: task.errorCode ?? "DOWNLOAD_FAILED",
-                              message: `《${task.trackTitle}》下载失败：${task.errorMessage}`,
-                              retryable: true,
-                              hint: `已重试 ${task.retryCount} 次，可点击「续传」继续下载`,
-                            });
-                          }
-                        }}
-                      >
+                      <span className={`badge status-${task.status}`}>
                         {task.status === "completed" && <CheckCircle2 size={11} />}
                         {task.status === "failed" && <AlertTriangle size={11} />}
                         <span>{task.status === "failed" && task.nextRetryAt ? "等待网络重试" : statusLabel(task.status)}</span>
                       </span>
-                      {task.nextRetryAt && <span className="download-retry-hint" title={task.errorMessage ?? undefined}>网络重试最早时间：{new Date(task.nextRetryAt).toLocaleTimeString()}；是否自动继续取决于策略</span>}
-                      <span
-                        className="badge badge-local"
-                        title={
-                          task.integrityMode === "remote_sha256"
-                            ? "已通过远端 SHA-256 摘要验证"
-                            : "远端未提供内容哈希，已执行字节长度与非 HTML 媒体头完整性验证"
-                        }
-                      >
-                        <ShieldCheck size={11} />
-                        <span>
-                          {task.integrityMode === "remote_sha256"
-                            ? "远端哈希校验"
-                            : "长度+媒体头校验"}
-                        </span>
-                      </span>
+                      {task.status === "failed" && task.errorMessage && <details className="download-details download-error">
+                        <summary>失败原因</summary>
+                        <p>{task.errorMessage}</p>
+                        {task.errorCode && <code>{task.errorCode}</code>}
+                        <p>已重试 {task.retryCount} 次，可点击「继续」重试。</p>
+                      </details>}
+                      {task.nextRetryAt && <span className="download-retry-hint" title={task.errorMessage ?? undefined}>最早重试时间 {new Date(task.nextRetryAt).toLocaleTimeString()}，是否自动继续取决于策略</span>}
                     </div>
                   </td>
-                  <td><Select size="compact" aria-label={`${task.trackTitle} 下载优先级`} value={String(task.priority ?? 0)} disabled={bulkPending!==null || pending.includes(task.id)||["completed","canceled"].includes(task.status)} options={[{value:"1",label:"优先"},{value:"0",label:"普通"},{value:"-1",label:"稍后"}]} onValueChange={value=>void mutate("set_download_priority",task.id,{priority:Number(value)})}/></td>
                   <td>
+                    {pct !== null && <progress className="download-progress" max={100} value={pct}
+                      aria-label={`${task.trackTitle} 下载进度`} />}
                     <div className="tabular-nums">
                       {formatBytes(task.downloadedBytes)} /{" "}
                       {task.totalBytes

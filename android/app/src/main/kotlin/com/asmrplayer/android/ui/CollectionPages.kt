@@ -202,8 +202,7 @@ internal fun CollectionPage(favorites: Boolean, state: PlayerScreenState, model:
                         work.id == LibraryIndex.id("asmr_one", it.origin, it.sourceId) }
                     CardActions(work.title, menu = { close ->
                         val online by model.online.state.collectAsStateWithLifecycle()
-                        val first = versions.firstOrNull { it.available }
-                        val ids = versions.filter { it.available && it.groupPath == first?.groupPath && it.format == first?.format }.map { it.id }
+                        val ids = model.workQueue(versions)
                         val canLoad = remote != null && remote.origin == online.account.apiBase && remote.sourceId !in online.savingWorks
                         val playable = state.connected && (ids.isNotEmpty() || canLoad)
                         fun withTracks(action: OnlineTools.CardAction, localAction: () -> Unit) {

@@ -2,7 +2,8 @@ import { useId, useState, type ReactNode } from "react";
 import { ChevronDown } from "lucide-react";
 
 /** Keep editors mounted so folding a group never discards an unfinished draft. */
-export function SettingsDisclosure({ title, description, summary, defaultOpen = false, expanded: controlledExpanded, onExpandedChange, children }: {
+export function SettingsDisclosure({ id: triggerId, title, description, summary, defaultOpen = false, expanded: controlledExpanded, onExpandedChange, children }: {
+  id?: string;
   title: string;
   description?: string;
   summary?: ReactNode;
@@ -19,7 +20,7 @@ export function SettingsDisclosure({ title, description, summary, defaultOpen = 
     onExpandedChange?.(!expanded);
   };
   return <section className="settings-disclosure" aria-labelledby={`${id}-title`}>
-    <button type="button" className="settings-disclosure-trigger" aria-expanded={expanded} aria-controls={`${id}-content`} onClick={toggle}>
+    <button id={triggerId} type="button" className="settings-disclosure-trigger" aria-expanded={expanded} aria-controls={`${id}-content`} onClick={toggle}>
       <span className="settings-label-block"><span id={`${id}-title`} className="settings-disclosure-title">{title}</span>{description && <span className="settings-field-hint">{description}</span>}</span>
       <span className="settings-disclosure-state">{summary && <span>{summary}</span>}<ChevronDown size={18} aria-hidden="true" /></span>
     </button>

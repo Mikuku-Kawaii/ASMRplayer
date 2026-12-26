@@ -86,15 +86,23 @@ internal fun <T> routeSnapshot(value: T): T {
 }
 
 @Composable
-internal fun Modifier.sharedWorkArtwork(workId: String?, hero: Boolean = false): Modifier {
+internal fun Modifier.sharedWorkArtwork(workId: String?, hero: Boolean = false): Modifier =
+    if (workId == null) this else sharedArtwork("work-cover:$workId", hero, 16.dp, 20.dp)
+
+@Composable
+internal fun Modifier.sharedPlaylistArtwork(id: String, hero: Boolean = false): Modifier =
+    sharedArtwork("playlist-cover:$id", hero, 14.dp, 14.dp)
+
+@Composable
+private fun Modifier.sharedArtwork(key: String, hero: Boolean, tileRadius: Dp, heroRadius: Dp): Modifier {
     val shared = LocalSharedScope.current
     val page = LocalPageScope.current
-    if (workId == null || shared == null || page == null || !LocalUiMotion.current || !LocalSharedArtworkEnabled.current) return this
+    if (shared == null || page == null || !LocalUiMotion.current || !LocalSharedArtworkEnabled.current) return this
     val radius = page.transition.animateDp(transitionSpec = { tween(340, easing = MotionEase) }, label = "cover corners") {
-        if ((it == EnterExitState.Visible) == hero) 20.dp else 16.dp
+        if ((it == EnterExitState.Visible) == hero) heroRadius else tileRadius
     }
     return with(shared) {
-        sharedBounds(rememberSharedContentState("work-cover:$workId"), page,
+        sharedBounds(rememberSharedContentState(key), page,
             boundsTransform = { _, _ -> tween(340, easing = MotionEase) },
             enter = fadeIn(tween(180)), exit = fadeOut(tween(180)),
             clipInOverlayDuringTransition = OverlayClip(RoundedCornerShape(radius.value)))

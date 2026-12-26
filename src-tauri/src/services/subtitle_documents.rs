@@ -58,6 +58,7 @@ impl From<&SubtitleDocument> for EditableDocument {
                     raw_original: doc
                         .asr_records
                         .get(&cue.index)
+                        .filter(|r| r.continuation_attempt.is_none())
                         .and_then(|r| r.attempts.first())
                         .map(|a| a.result.text.clone())
                         .unwrap_or_else(|| cue.text.clone()),

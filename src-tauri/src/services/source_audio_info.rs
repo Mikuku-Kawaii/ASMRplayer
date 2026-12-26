@@ -64,7 +64,7 @@ fn le16(bytes: &[u8], offset: usize) -> Option<u16> {
     ))
 }
 
-fn header_bit_depth(bytes: &[u8]) -> Option<u16> {
+pub(super) fn header_bit_depth(bytes: &[u8]) -> Option<u16> {
     // FLAC STREAMINFO carries the original bits-per-sample even when decoded as s32.
     if bytes.starts_with(b"fLaC") {
         if bytes.get(4)? & 0x7f != 0 || bytes.get(5..8)? != [0, 0, 34] {

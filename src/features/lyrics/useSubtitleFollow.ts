@@ -31,8 +31,8 @@ export function useSubtitleFollow(activeIndex: number, versionId: string | null 
     if (!view || !line) return;
     // Space at both ends allows even the first and last cue to reach the center.
     view.style.setProperty("--subtitle-follow-padding", `${view.clientHeight / 2}px`);
-    // Use the cue geometry for centering; activation does not change typography.
-    const target = () => line.offsetTop - (view.clientHeight - line.offsetHeight) / 2;
+    // Center ordinary cues, but start at the first line of a long paragraph.
+    const target = () => line.offsetTop - Math.max(0, (view.clientHeight - line.offsetHeight) / 2);
     const instant = initialPosition.current || window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
     initialPosition.current = false;
     if (instant) {

@@ -4,7 +4,7 @@ import { ErrorNotice } from "../../components/ErrorNotice";
 import { Settings } from "lucide-react";
 import { callCommand } from "../../lib/api";
 import type { EditableSubtitleDocument } from "../../lib/recognition";
-import { subtitleResultCounts, subtitleTaskStatus, subtitleTaskUnit } from "./subtitleTaskPresentation";
+import { recognitionTime, subtitleResultCounts, subtitleTaskStatus, subtitleTaskUnit } from "./subtitleTaskPresentation";
 
 export function SubtitleTaskPanel({ versionId, trackTitle, onOpenSettings, onReviewCue }: {
   versionId?: string | null; trackTitle?: string | null; onOpenSettings?: () => void;
@@ -42,6 +42,7 @@ export function SubtitleTaskPanel({ versionId, trackTitle, onOpenSettings, onRev
       {(task.tracksTotal ?? 0) > 1 && <p className="settings-field-hint">音轨已完成 {task.tracksCompleted ?? 0} / {task.tracksTotal}</p>}
       <p role="status">{subtitleTaskStatus(task)}</p>
       <p className="subtitle-task-phase">{task.phase}</p>
+      {task.recognitionElapsedMs != null && <p className="subtitle-task-count">{recognitionTime(task)}</p>}
       {task.total > 0 && <p className="subtitle-task-count">已处理 {task.completed} / {task.total} {subtitleTaskUnit(task.phase)}</p>}
       {running && <progress aria-label={`${task.phase}进度（${subtitleTaskUnit(task.phase)}）`} max={task.total || 1} value={task.total ? task.completed : undefined} />}
       {settled && !result && !resultError && <p className="settings-field-hint">正在读取保存结果…</p>}

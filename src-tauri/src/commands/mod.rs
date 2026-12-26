@@ -6,6 +6,7 @@ use crate::providers::{AsmrOneProvider, OnlineFilter, ProviderTag, ProviderWork}
 use crate::services::download::DownloadService;
 use crate::services::library::LibraryService;
 use crate::services::playback::PlaybackService;
+use crate::services::playback::external_lyrics::LyricsSyncStatus;
 use crate::services::session::SessionService;
 use crate::services::updater::{UpdateService, UpdateSnapshot};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -387,11 +388,11 @@ pub async fn play_directory_group(
     work_id: String,
     group_path: String,
     start_version_id: Option<String>,
+    from_start: Option<bool>,
 ) -> AppResult<PlaybackSnapshot> {
-    state
-        .playback
-        .play_directory_group(&work_id, &group_path, start_version_id)
-        .await
+    state.playback.play_directory_group(
+        &work_id, &group_path, start_version_id, from_start.unwrap_or(false),
+    ).await
 }
 
 #[tauri::command]
@@ -935,6 +936,16 @@ pub async fn decide_asmr_one_library(
 }
 
 #[tauri::command]
+pub async fn work_playback_order(
+    state: State<'_, AppState>,
+    work_id: String,
+    edits: Option<crate::services::work_order::WorkOrder>,
+    save: Option<bool>,
+) -> AppResult<crate::services::work_order::Preview> {
+    crate::services::work_order::preview(&state.db, &work_id, edits, save.unwrap_or(false))
+}
+
+#[tauri::command]
 pub fn get_file_preferences(state: State<'_, AppState>) -> AppResult<crate::services::file_preferences::FilePreferences> {
     crate::services::file_preferences::read(&state.db)
 }
@@ -1221,6 +1232,13 @@ pub async fn set_loudness_normalization(
 }
 
 #[tauri::command]
+pub async fn set_track_normalization(
+    state: State<'_, AppState>, enabled: bool,
+) -> AppResult<PlaybackSnapshot> {
+    state.playback.set_track_normalization(enabled).await
+}
+
+#[tauri::command]
 pub async fn import_autoeq_text(
     state: State<'_, AppState>,
     text: String,
@@ -1310,28 +1328,14 @@ pub fn window_set_mini_mode(
     state: State<'_, AppState>,
     mini_mode: bool,
     expanded_height: Option<bool>,
+    always_on_top: Option<bool>,
 ) -> AppResult<bool> {
-    use tauri::{LogicalSize, Size};
-    if mini_mode {
-        capture_and_save_window_placement(&window, &state.db);
-        state.window_placement.set_mini_mode(true);
-        let _ = window.unmaximize();
-        let h = if expanded_height.unwrap_or(false) {
-            210.0
-        } else {
-            88.0
-        };
-        let _ = window.set_min_size(Some(Size::Logical(LogicalSize::new(320.0, 84.0))));
-        let _ = window.set_size(Size::Logical(LogicalSize::new(340.0, h)));
-        let _ = window.set_always_on_top(true);
-    } else {
-        let _ = window.set_min_size(Some(Size::Logical(LogicalSize::new(960.0, 640.0))));
-        let _ = window.set_always_on_top(false);
-        state.window_placement.set_mini_mode(false);
-        if !state.window_placement.restore(&window) {
-            let _ = window.set_size(Size::Logical(LogicalSize::new(1280.0, 820.0)));
-        }
-    }
+    state.window_placement.switch_mini_window(
+        &window,
+        mini_mode,
+        expanded_height.unwrap_or(false),
+        always_on_top.unwrap_or(mini_mode),
+    ).map_err(|e| AppError::new(ErrorCode::InternalError, format!("切换迷你播放器失败：{e}")))?;
     Ok(mini_mode)
 }
 
@@ -1359,7 +1363,8 @@ pub fn window_set_always_on_top(
     window: tauri::WebviewWindow,
     always_on_top: bool,
 ) -> AppResult<bool> {
-    let _ = window.set_always_on_top(always_on_top);
+    window.set_always_on_top(always_on_top)
+        .map_err(|e| AppError::new(ErrorCode::InternalError, format!("设置窗口置顶失败：{e}")))?;
     Ok(always_on_top)
 }
 
@@ -1568,7 +1573,32 @@ pub fn get_desktop_lyrics_settings(state: State<'_, AppState>) -> AppResult<crat
 #[tauri::command]
 pub async fn update_desktop_lyrics_settings(state: State<'_, AppState>, patch: crate::services::desktop_lyrics::LyricsPatch) -> AppResult<crate::services::desktop_lyrics::LyricsSettings> {
     let svc=state.desktop_lyrics.clone();
-    tokio::task::spawn_blocking(move || svc.update(patch)).await.map_err(|e| AppError::new(ErrorCode::InternalError,e.to_string()))?
+    let playback = state.playback.clone();
+    tokio::task::spawn_blocking(move || {
+        let language_changed = patch.language_mode.is_some() || patch.show_translation.is_some();
+        let settings = svc.update(patch)?;
+        if language_changed { playback.refresh_lyrics_language(); }
+        Ok(settings)
+    }).await.map_err(|e| AppError::new(ErrorCode::InternalError,e.to_string()))?
+}
+
+#[tauri::command]
+pub fn get_lyrics_sync_status(state: State<'_, AppState>) -> LyricsSyncStatus {
+    state.playback.lyrics_sync_status()
+}
+
+#[tauri::command]
+pub async fn set_lyrics_sync(state: State<'_, AppState>, enabled: bool) -> AppResult<LyricsSyncStatus> {
+    let playback = state.playback.clone();
+    tokio::task::spawn_blocking(move || playback.set_lyrics_sync(enabled)).await
+        .map_err(|e| AppError::new(ErrorCode::InternalError,e.to_string()))?
+}
+
+#[tauri::command]
+pub async fn add_lyrics_to_brim_deck(state: State<'_, AppState>) -> AppResult<LyricsSyncStatus> {
+    let playback = state.playback.clone();
+    tokio::task::spawn_blocking(move || playback.add_lyrics_to_brim_deck()).await
+        .map_err(|e| AppError::new(ErrorCode::InternalError,e.to_string()))?
 }
 #[tauri::command]
 pub async fn desktop_lyrics_ready(state: State<'_, AppState>) -> AppResult<()> {

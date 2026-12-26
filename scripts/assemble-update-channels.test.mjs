@@ -13,19 +13,52 @@ function fixture(version, platforms) {
 const win = ["windows-x86_64", "windows-x86_64-nsis", "windows-x86_64-msi"];
 const android = ["android-universal"];
 
-test("bridge remains unchanged while the other platform retains its own version", async () => {
+async function prepare(t, current, previous = {}) {
   const dir = await mkdtemp(path.join(os.tmpdir(), "asmr-channels-"));
-  const originalFetch = globalThis.fetch;
-  try {
-    const bridge = JSON.stringify(fixture("26.11.12", [...win, ...android]));
-    const previous = JSON.stringify(fixture("26.11.15", win));
-    await writeFile(path.join(dir, "latest.json"), JSON.stringify(fixture("26.11.16", android)));
-    globalThis.fetch = async url => ({ ok: true, text: async () => url.includes("/v26.11.12/") ? bridge : previous });
-    await assemble(dir);
-    assert.equal(await readFile(path.join(dir, "latest.json"), "utf8"), bridge);
-    assert.equal(JSON.parse(await readFile(path.join(dir, "latest-windows.json"))).version, "26.11.15");
-    assert.equal(JSON.parse(await readFile(path.join(dir, "latest-android.json"))).version, "26.11.16");
-  } finally { globalThis.fetch = originalFetch; await rm(dir, { recursive: true, force: true }); }
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(path.join(dir, "latest.json"), JSON.stringify(current));
+  t.mock.method(globalThis, "fetch", async url => {
+    const name = url.split("/").at(-1);
+    assert.equal(url, `https://github.com/Mikuku-Kawaii/ASMRplayer/releases/latest/download/${name}`);
+    return { ok: !!previous[name], status: 404, text: async () => JSON.stringify(previous[name]) };
+  });
+  await assemble(dir);
+  const read = async name => JSON.parse(await readFile(path.join(dir, name), "utf8"));
+  return { shared: await read("latest.json"), windows: await read("latest-windows.json"), android: await read("latest-android.json") };
+}
+
+test("a joint release updates all three manifests offline and preserves package metadata", async t => {
+  const current = { ...fixture("26.12.26", [...win, ...android]), notes: "New features", pub_date: "2026-12-26T08:00:00Z" };
+  current.platforms["android-universal"].versionCode = 261226;
+  const result = await prepare(t, current);
+  assert.deepEqual(result.shared, current);
+  assert.deepEqual(result.windows, channel(current, "windows"));
+  assert.deepEqual(result.android, channel(current, "android"));
+});
+
+for (const platform of ["windows", "android"]) {
+  test(`a ${platform}-only release preserves the last joint release and the other channel`, async t => {
+    const shared = fixture("26.12.26", [...win, ...android]);
+    const windows = fixture(platform === "windows" ? "26.12.28" : "26.12.27", win);
+    const mobile = fixture(platform === "android" ? "26.12.28" : "26.12.27", android);
+    const result = await prepare(t, platform === "windows" ? windows : mobile, {
+      "latest.json": shared,
+      [platform === "windows" ? "latest-android.json" : "latest-windows.json"]: platform === "windows" ? mobile : windows,
+    });
+    assert.deepEqual(result, { shared, windows, android: mobile });
+  });
+}
+
+test("when both channels reach the same version the shared manifest catches up", async t => {
+  const result = await prepare(t, fixture("26.12.27", android), { "latest-windows.json": fixture("26.12.27", win) });
+  assert.deepEqual(result.shared, fixture("26.12.27", [...win, ...android]));
+});
+
+test("a single-platform release fails if the previous shared manifest is incomplete", async t => {
+  await assert.rejects(prepare(t, fixture("26.12.28", android), {
+    "latest.json": fixture("26.12.26", win),
+    "latest-windows.json": fixture("26.12.27", win),
+  }), /Invalid android-universal/);
 });
 
 test("rejects a manifest which presents a different signed version", () => {
@@ -33,19 +66,4 @@ test("rejects a manifest which presents a different signed version", () => {
   data.version = "26.11.12";
   for (const value of Object.values(data.platforms)) value.url = value.url.replace("v26.11.11", "v26.11.12");
   assert.throws(() => channel(data, "windows"), /Signed version mismatch/);
-});
-
-test("a Windows-only release retains the previous Android channel", async () => {
-  const dir = await mkdtemp(path.join(os.tmpdir(), "asmr-channels-"));
-  const originalFetch = globalThis.fetch;
-  try {
-    const bridge = JSON.stringify(fixture("26.11.12", [...win, ...android]));
-    const previous = JSON.stringify(fixture("26.11.14", android));
-    await writeFile(path.join(dir, "latest.json"), JSON.stringify(fixture("26.11.17", win)));
-    globalThis.fetch = async url => ({ ok: true, text: async () => url.includes("/v26.11.12/") ? bridge : previous });
-    await assemble(dir);
-    assert.equal(await readFile(path.join(dir, "latest.json"), "utf8"), bridge);
-    assert.equal(JSON.parse(await readFile(path.join(dir, "latest-windows.json"))).version, "26.11.17");
-    assert.equal(JSON.parse(await readFile(path.join(dir, "latest-android.json"))).version, "26.11.14");
-  } finally { globalThis.fetch = originalFetch; await rm(dir, { recursive: true, force: true }); }
 });

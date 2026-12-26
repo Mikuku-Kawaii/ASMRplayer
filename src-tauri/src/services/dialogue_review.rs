@@ -41,7 +41,9 @@ pub fn owned_cue(cue: &SubtitleCueDto, record: &AsrRecord) -> SubtitleCueDto {
     let mut owned = cue.clone();
     if let Some(initial) = record.attempts.first() {
         owned.start_ms = owned.start_ms.max(initial.start_ms);
-        owned.end_ms = owned.end_ms.min(initial.end_ms);
+        let last = record.continuation_attempt.and_then(|i| record.attempts.get(i))
+            .filter(|next| next.start_ms == initial.end_ms).unwrap_or(initial);
+        owned.end_ms = owned.end_ms.min(last.end_ms);
     }
     owned
 }
@@ -837,6 +839,7 @@ pub(crate) mod tests {
                 repetition_ratio: None,
             }],
             selected_attempt: 0,
+            continuation_attempt: None,
             pending_audio_review: false,
             confirmed_no_speech: false,
             human_confirmed: false,
@@ -1703,19 +1706,13 @@ pub(crate) mod tests {
         // The connection stays in the temporary directory; only model lookup uses the authorized root.
         db.data_dir = model_root.clone();
         let service = RecognitionService::new(db, model_root, "test");
-        let primary_name = std::env::var("ASMR_REVIEW_PRIMARY").unwrap_or("faster_whisper".into());
+        let primary_name = std::env::var("ASMR_REVIEW_PRIMARY").unwrap_or("haas_ja".into());
         service.require_engine_for(&primary_name).unwrap();
         let cancel = AtomicBool::new(false);
-        let mut fast = if primary_name.contains("whisper") {
-            Some(super::super::faster_whisper::FasterWhisper::new(
-                &service.ct2_directory(&primary_name).unwrap(),
-                &service.sensevoice_fp16_directory(), "ja", "", &cancel).unwrap())
-        } else { None };
-        let mut gpu = if primary_name == "sensevoice_fp16" {
-            Some(super::super::sensevoice_gpu::GpuRecognizer::for_local_test(
-                std::path::Path::new(&std::env::var("ASMR_REVIEW_WORKER").expect("headless GPU worker")),
-                &service.sensevoice_fp16_directory(), "ja", &cancel).unwrap())
-        } else { None };
+        let mut engine = super::super::python_asr::PythonRecognizer::new(
+            &primary_name, &service.python_model_directory(&primary_name).unwrap(),
+            "ja", "", &cancel,
+        ).unwrap();
         let padding = std::env::var("ASMR_REVIEW_CONTEXT_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(2000);
         let mut reviewer = Reviewer::new(padding);
         let mut results = vec![];
@@ -1734,8 +1731,7 @@ pub(crate) mod tests {
                     case.offset_ms,
                     &primary_name,
                     &cancel,
-                    |audio| if let Some(engine) = fast.as_mut() { engine.transcribe_comparison(audio, &cancel, true) }
-                        else { gpu.as_mut().expect("explicit test engine").transcribe(audio, &cancel) },
+                    |audio| engine.transcribe_comparison(audio, &cancel, true),
                 )
                 .unwrap();
             assert_ne!(result.decision, DialogueDecision::Unavailable);

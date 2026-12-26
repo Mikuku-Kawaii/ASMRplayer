@@ -70,10 +70,9 @@ dependencies = [
 
 [[package]]
 name = "asmr-player"
-version = "26.11.23"
+version = "26.12.26"
 dependencies = [
  "base64 0.22.1",
- "cc",
  "chrono",
  "encoding_rs",
  "futures-util",
@@ -81,6 +80,7 @@ dependencies = [
  "keyring",
  "lofty",
  "parking_lot",
+ "regex",
  "reqwest 0.12.28",
  "ring",
  "rusqlite",

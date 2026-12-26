@@ -205,6 +205,10 @@ impl RecognitionService {
         if targets.is_empty() || targets.len() > LOCAL_BATCH_SIZE {
             return Err(invalid("全文校对批次无效"));
         }
+        if settings.structured_cloud() {
+            // A second request would resend the same transcript, even for a single target.
+            return self.review_request(&settings, transcript, targets).await;
+        }
         let mut accepted = BTreeMap::new();
         let mut failure = None;
         for attempt in 0..2 {
@@ -264,14 +268,18 @@ impl RecognitionService {
         let user=serde_json::json!({"preferences":settings.deepseek_prompt,"transcript":window,"targets":targets,"glossary":glossary,"scope":scope}).to_string();
         let messages = serde_json::json!([{"role":"system","content":instruction},{"role":"user","content":user}]);
         let schema = serde_json::json!({"type":"object","additionalProperties":false,"required":["subtitles"],"properties":{"subtitles":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id","original","parts","uncertain","note","phoneticReason","contextReason"],"properties":{"id":{"type":"integer","enum":targets},"original":{"type":"string"},"parts":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["source","translation"],"properties":{"source":{"type":"string"},"translation":{"type":"string"}}}},"uncertain":{"type":"boolean"},"note":{"type":"string"},"phoneticReason":{"type":"string"},"contextReason":{"type":"string"}}}}}});
-        let client = Self::client(settings.translation_provider == "ollama")?;
-        let value: serde_json::Value = if settings.translation_provider == "ollama" {
+        let content = if settings.structured_cloud() {
+            self.generate_structured_cloud(settings, &instruction, &user, &schema).await?
+        } else if settings.translation_provider == "ollama" {
+            let client = Self::client(true)?;
             Self::checked(client.post(format!("{}/api/chat",settings.ollama_url)).timeout(Duration::from_secs(300))
                 .json(&serde_json::json!({"model":settings.ollama_model,"stream":false,"think":settings.translation_options.ollama_think(),"format":schema,"messages":messages,"options":{"num_ctx":32768,"num_predict":settings.translation_options.max_tokens,"temperature":settings.translation_options.temperature}}))
-                .send().await.map_err(network_error)?).await?.json().await.map_err(network_error)?
+                .send().await.map_err(network_error)?).await?.json::<serde_json::Value>().await.map_err(network_error)?
+                ["message"]["content"].as_str().ok_or_else(|| invalid("校对未返回正文"))?.to_owned()
         } else {
+            let client = Self::client(false)?;
             let key = self
-                .key()?
+                .key(CloudProvider::DeepSeek)?
                 .ok_or_else(|| invalid("请先保存 DeepSeek API Key"))?;
             Self::checked(
                 client
@@ -288,18 +296,13 @@ impl RecognitionService {
                     .map_err(network_error)?,
             )
             .await?
-            .json()
+            .json::<serde_json::Value>()
             .await
             .map_err(network_error)?
+            ["choices"][0]["message"]["content"].as_str().ok_or_else(|| invalid("校对未返回正文"))?.to_owned()
         };
-        let content = if settings.translation_provider == "ollama" {
-            value["message"]["content"].as_str()
-        } else {
-            value["choices"][0]["message"]["content"].as_str()
-        }
-        .ok_or_else(|| invalid("校对未返回正文"))?;
         // Even a length-limited response can contain complete valid entries; parse each ID.
-        let mut reviewed = parse_review(content, &inputs, settings)?;
+        let mut reviewed = parse_review(&content, &inputs, settings)?;
         reviewed.retain(|_, line| {
             !super::local_translation::is_untranslated_copy(
                 &line.original,

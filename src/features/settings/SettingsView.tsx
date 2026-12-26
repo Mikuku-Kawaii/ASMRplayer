@@ -1,6 +1,7 @@
 import { settingsSections, resolveSettingsSection } from "./settingsCategories";
 import { notifyTimelineMarksChanged } from "../player/timelineMarks";
-import { SettingsSearchResults } from "./SettingsSearchResults";
+import { SettingsNavigation } from "./SettingsNavigation";
+import { PreferenceGroup, SettingLabel, SettingChoices } from "./PreferenceGroup";
 import { indexSettings, revealSetting, type SettingsSearchEntry } from "./settingsSearch";
 import { ErrorNotice } from "../../components/ErrorNotice";
 import { SettingsDisclosure } from "./SettingsDisclosure";
@@ -8,7 +9,9 @@ import { AsmrOneAccountSettings, asmrOneMirrors } from "./AsmrOneAccountSettings
 import { DownloadPolicyPanel } from "../downloads/DownloadPolicyPanel";
 import { HelpHint } from "../../components/HelpHint";
 import { DesktopLyricsSettings } from "./DesktopLyricsSettings";
+import { ExternalLyricsSettings } from "./ExternalLyricsSettings";
 import { usePageScroll } from "../../app/usePageScroll";
+import { usePanelMotion } from "../../components/useSurfaceMotion";
 import { InterfaceScaleSettings } from "./InterfaceScaleSettings";
 import { ThemeSettings } from "./ThemeSettings";
 import { FilePreferencesSettings } from "./FilePreferencesSettings";
@@ -20,23 +23,17 @@ import { RemoveLibraryRootButton } from "./RemoveLibraryRootButton";
 import React, { useEffect, useState, useCallback, useRef } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
-  Search,
+  CheckCheck,
+  ChevronRight,
   FolderOpen,
-  HardDrive,
   RefreshCw,
   Terminal,
   CheckCircle2,
   AlertTriangle,
   Cpu,
-  Palette,
   Globe,
   ShieldAlert,
-  EyeOff,
-  Eye,
   AppWindow,
-  Magnet,
-  Pin,
-  Volume2,
 } from "lucide-react";
 import {
   AppSettingsDto,
@@ -57,6 +54,21 @@ import { DeviceSyncSettings } from "./DeviceSyncSettings";
 import { DiagnosticSettings } from "./DiagnosticSettings";
 import { RecognitionSettings } from "./RecognitionSettings";
 
+const related: Record<string, { label: string; hint: string; page: string; field?: string }[]> = {
+  library: [
+    { label: "远程目录", hint: "连接 WebDAV 或 NAS。", page: "network", field: "setting-webdav" },
+    { label: "离线下载", hint: "更改保存位置、限速和下载时段。", page: "downloads" },
+    { label: "存储与缓存", hint: "查看离线文件和本机缓存。", page: "storage" },
+  ],
+  downloads: [{ label: "管理离线副本", hint: "查看已下载文件并按需释放空间。", page: "storage" }],
+  privacy: [
+    { label: "桌面显示", hint: "调整灵动岛、桌面歌词和外部歌词。", page: "desktop" },
+    { label: "诊断日志", hint: "查看已脱敏的运行记录。", page: "maintenance", field: "recent-logs" },
+  ],
+  storage: [{ label: "同步与备份", hint: "清理前可先创建本机备份。", page: "sync" }],
+  maintenance: [{ label: "播放引擎", hint: "检查 libmpv 状态和定期重启设置。", page: "playback", field: "engine-maintenance" }],
+};
+
 interface SettingsViewProps {
   onError: (err: AppError) => void;
   initialSection?: string;
@@ -75,28 +87,31 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onError, initialSect
   const search = searchQuery ?? localSearch;
   const setSearch = onSearchQueryChange ?? setLocalSearch;
   const query = search.trim().toLowerCase();
-  const visible = (id: string) => settingsSections.some(x => x.members.includes(id) && section === x.id);
+  const current = settingsSections.find(item => item.id === section)!;
+  const visible = (id: string) => current.members.includes(id);
   const recognitionVisible = section === "recognition" || section === "translation";
   const [recognitionVisited, setRecognitionVisited] = useState(recognitionVisible);
-  const [downloadPolicyVisited, setDownloadPolicyVisited] = useState(section === "library");
+  const [downloadPolicyVisited, setDownloadPolicyVisited] = useState(section === "downloads");
   useEffect(() => {
-    if (section === "library" || query) setDownloadPolicyVisited(true);
+    if (section === "downloads" || query) setDownloadPolicyVisited(true);
   }, [section, query]);
   useEffect(() => {
     if (recognitionVisible || query) setRecognitionVisited(true);
   }, [recognitionVisible, query]);
   const contentRef = useRef<HTMLDivElement>(null);
   const panelsRef = useRef<HTMLDivElement>(null);
+  usePanelMotion(panelsRef, section);
   const [located, setLocated] = useState<SettingsSearchEntry | null>(null);
-  usePageScroll(contentRef, query ? "settings:search" : located ? `settings:target:${located.key}` : `settings:${section}`);
+  usePageScroll(contentRef, located ? null : `settings:${section}`);
   useEffect(() => {
     if (!located) return;
     located.element.classList.add("settings-search-hit");
     const frame = revealSetting(located);
-    return () => { cancelAnimationFrame(frame); located.element.classList.remove("settings-search-hit"); };
+    const timer = window.setTimeout(() => located.element.classList.remove("settings-search-hit"), 2100);
+    return () => { clearTimeout(timer); cancelAnimationFrame(frame); located.element.classList.remove("settings-search-hit"); };
   }, [located]);
   const [targetField, setTargetField] = useState<string | null>(initialField ?? (initialSection === "download-policy" ? "download-concurrency" : null));
-  const navigate = (id: string, field?: string) => { setLocated(null); setTargetField(field ?? null); setSection(resolveSettingsSection(id)); setSearch(""); };
+  const navigate = (id: string, field?: string) => { setLocated(null); if (saveState === "saved") setSaveState("idle"); setTargetField(field ?? null); setSection(resolveSettingsSection(id)); setSearch(""); };
   useEffect(() => {
     if (!targetField || !panelsRef.current) return;
     const find = () => {
@@ -266,10 +281,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onError, initialSect
         overrides?.islandToastDurationSec ?? islandToastDurationSec;
       const nextIslandPrivacyMode =
         overrides?.islandPrivacyMode ?? islandPrivacyMode;
-      const nextAuthToken =
-        overrides?.authToken !== undefined
-          ? overrides.authToken
-          : authTokenInput.trim() || null;
+      // A pending/failed token edit belongs only to the address it was typed for.
+      const nextAuthToken = nextApiBaseUrl.replace(/\/+$/, "") === settings.apiBaseUrl
+        ? (overrides.authToken !== undefined ? overrides.authToken : authTokenInput.trim() || null)
+        : null;
 
       try {
         const save = saveQueueRef.current.then(() => callCommand<AppSettingsDto>("update_app_settings", {
@@ -437,33 +452,21 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onError, initialSect
   };
 
   return (
-    <div className="page-container settings-page-container">
-      <header className="settings-page-header">
-        <div className="settings-heading"><h2>设置</h2>{saveState !== "idle" && <span className="settings-save-indicator" role="status">
-          {saveState === "dirty" ? "等待保存…" : saveState === "saving" ? "正在保存…" : saveState === "saved" ? "已保存" : saveState === "error" ? "保存失败" : ""}
-        </span>}</div>
-        <label className="settings-search"><Search size={18} aria-hidden="true" /><input type="search" value={search} onChange={e => { setSearch(e.target.value); }} placeholder="搜索字段、模型、提示词…" aria-label="搜索设置" onKeyDown={e => {
-          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-          if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); setSearch(""); }
-          if (query && (e.key === "ArrowDown" || e.key === "Enter")) {
-            e.preventDefault();
-            const first = contentRef.current?.querySelector<HTMLButtonElement>(".settings-search-result");
-            if (e.key === "Enter") first?.click(); else first?.focus();
-          }
-        }} />{query && <button className="btn btn-ghost btn-sm" type="button" onClick={() => setSearch("")} aria-label="清除设置搜索">清除</button>}</label>
-      </header>
-      <div className="settings-category-compact"><label htmlFor="settings-category">设置分类</label><Select id="settings-category" value={section} options={settingsSections.map(item => ({ value: item.id, label: item.title }))} onValueChange={navigate} /></div>
+    <div className="settings-page-container">
       <div className="settings-workspace">
-        <nav className="settings-category-nav" aria-label="设置分类">
-          {["使用偏好", "资源与系统"].map(group => <div className="settings-nav-group" key={group}>
-            <p className="settings-nav-group-label">{group}</p>
-            {settingsSections.filter(item => item.group === group).map(({id,title,icon:Icon}) => <button key={id} type="button" aria-current={!query && section === id ? "page" : undefined} onClick={() => navigate(id)}><Icon size={20} aria-hidden="true" /><strong>{title}</strong></button>)}
-          </div>)}
-        </nav>
+        <SettingsNavigation section={section} search={search} setSearch={setSearch} navigate={navigate} panels={panelsRef}
+          onResult={entry => { navigate(entry.category); setLocated(entry); }} />
         <div className="settings-content" ref={contentRef} role="region" aria-label="设置内容" tabIndex={0}>
-      {savedNotice && <Toast key={savedNotice.id} message={savedNotice.message} onClose={() => setSavedNotice(null)} />}
-      {query && <SettingsSearchResults root={panelsRef} categories={settingsSections} query={query} onSelect={entry => { setSection(entry.category); setSearch(""); setLocated(entry); }} />}
-      <div className="settings-panels" ref={panelsRef} hidden={!!query}>
+          <div className="settings-section-title">
+            <h2 key={section}>{current.title}</h2>
+            {(current.note || saveState !== "idle") && <span className="settings-save-indicator" role="status" data-save={saveState}>
+              {saveState === "dirty" ? "等待保存…" : saveState === "saving" ? "正在保存…" : saveState === "error" ? "保存失败" :
+                <><CheckCheck size={16} aria-hidden="true" />{saveState === "saved" ? "已保存" : current.note}</>}
+            </span>}
+          </div>
+          {savedNotice && <Toast key={savedNotice.id} message={savedNotice.message} onClose={() => setSavedNotice(null)} />}
+          {saveState === "error" && <ErrorNotice message={saveError}><button type="button" className="btn btn-secondary btn-sm" onClick={() => void persistSettings()}>重试保存</button></ErrorNotice>}
+      <div className="settings-panels" ref={panelsRef}>
       {loadError && <ErrorNotice message={loadError}><button type="button" className="btn btn-secondary" onClick={() => void loadAll()}>重新读取通用设置</button></ErrorNotice>}
       {!settings && !loadError && <p role="status">正在读取通用设置…</p>}
 
@@ -486,36 +489,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onError, initialSect
           void persistSettings();
         }}
         className="settings-modular-stack"
-        hidden={!settings || !["appearance","privacy","desktop-island","audio-engine","network-online","storage-library","desktop-lyrics"].some(visible)}
+        hidden={!settings || !["appearance", "privacy", "desktop-island", "audio-engine", "network-online", "storage-library", "download-directory"].some(visible)}
       >
-        {saveState === "error" && <ErrorNotice message={saveError}><button type="button" className="btn btn-secondary btn-sm" onClick={() => void persistSettings()}>重试保存</button></ErrorNotice>}
-        {/* 分组 1：通用 */}
-        <section
-          className="settings-card settings-group-card"
-          data-settings-group="appearance" hidden={!visible("appearance")}
-          aria-label="通用"
-        >
-          <div className="settings-group-header">
-            <div className="settings-group-title-wrap">
-              <span className="settings-group-icon">
-                <Palette size={16} />
-              </span>
-              <div className="setting-label-help"><h3>通用</h3><HelpHint label={"通用"} text={<>
-                  设置主题、字体、界面缩放与关闭窗口后的行为
-                </>} /></div>
-            </div>
-
-          </div>
-
-          <div className="settings-group-body">
-            <ThemeSettings />
+        <div className="settings-stack" data-settings-group="appearance" hidden={!visible("appearance")}>
+          <ThemeSettings />
+          <PreferenceGroup title="字体与缩放">
             <TypographySettings />
             <InterfaceScaleSettings />
-
+          </PreferenceGroup>
+          <PreferenceGroup title="窗口行为">
             <div className="settings-row">
-              <span className="setting-label-help"><label htmlFor="setting-close">点击窗口关闭按钮时</label><HelpHint label={"点击窗口关闭按钮时"} text={<>
-                  选择点击右上角关闭按钮时最小化到托盘继续播放，或彻底退出进程
-                </>} /></span>
+              <SettingLabel htmlFor="setting-close" title="点击关闭按钮时" hint="选择是否在后台继续播放。" keywords="关闭窗口 托盘 退出" />
               <Select
                 id="setting-close"
                 className="settings-control-wide"
@@ -526,136 +510,59 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onError, initialSect
                   void persistSettings({ closeBehavior: nextVal });
                 }}
                 options={[
-                  { value: "minimize_to_tray", label: "隐藏到系统托盘并保持后台播放" },
-                  { value: "quit", label: "保存播放状态并退出应用" },
+                  { value: "minimize_to_tray", label: "隐藏到系统托盘" },
+                  { value: "quit", label: "保存播放状态并退出" },
                 ]}
               />
             </div>
-          </div>
-        </section>
+          </PreferenceGroup>
+        </div>
 
         <section className="settings-card settings-group-card" data-settings-group="privacy" hidden={!visible("privacy")} aria-label="内容与隐私">
           <div className="settings-group-header">
             <div className="settings-group-title-wrap">
               <span className="settings-group-icon"><ShieldAlert size={16} aria-hidden="true" /></span>
-              <div className="setting-label-help"><h3>内容与隐私</h3><HelpHint label="内容与隐私" text="管理成人向内容显示、系统媒体信息与灵动岛封面和标题隐私" /></div>
+              <div className="setting-label-help"><h3>内容显示</h3><HelpHint label="内容与隐私" text="管理成人向内容显示、系统媒体信息与灵动岛封面和标题隐私" /></div>
             </div>
           </div>
           <div className="settings-group-body">
             <div className="settings-row">
-              <span className="setting-label-help"><label>成人向内容</label><HelpHint label={"NSFW 敏感/成人向内容显示开关（默认关闭）"} text={<>
-                  默认关闭以自动过滤在线浏览、搜索与列表中的 R18 / NSFW 敏感作品；开启后展示全部内容
-                </>} /></span>
+              <SettingLabel title="成人向内容" hint="开启后，在线浏览和搜索结果会显示成人向作品。" htmlFor="switch-nsfwEnabled" />
               <div>
-                <button
-                  type="button"
-                  className={`dsp-scope-toggle-btn ${
-                    nsfwEnabled ? "is-lit" : "is-dim"
-                  }`}
-                  aria-label="切换 NSFW 敏感内容显示"
-                  aria-pressed={nsfwEnabled}
+                <button id="switch-nsfwEnabled" type="button" className="settings-switch" role="switch" aria-checked={nsfwEnabled}
                   onClick={() => {
                     const nextVal = !nsfwEnabled;
                     setNsfwEnabled(nextVal);
                     void persistSettings({ nsfwEnabled: nextVal });
-                  }}
-                >
-                  {nsfwEnabled ? <Eye size={14} /> : <EyeOff size={14} />}
-                  <span>
-                    {nsfwEnabled
-                      ? "显示成人向内容"
-                      : "隐藏成人向内容"}
-                  </span>
-                </button>
+                  }}><span /></button>
               </div>
             </div>
+          </div>
+        </section>
+        <div data-settings-group="privacy" hidden={!visible("privacy")}>
+          <PreferenceGroup title="系统媒体信息">
+            <SettingChoices<typeof smtcMode> id="smtc-mode" title="Windows 媒体浮层" keywords="SMTC 多媒体键 隐私脱敏"
+              hint="隐私模式会隐藏作品信息，关闭后系统媒体键将不可用。"
+              options={[["full", "完整展示"], ["privacy", "隐私模式"], ["disabled", "关闭"]]}
+              value={smtcMode} onChange={mode => {
+                setSmtcMode(mode);
+                void callCommand("set_smtc_mode", { mode }).catch(() => {});
+                void persistSettings({ smtcMode: mode });
+              }} />
             <div className="settings-row">
-              <span className="setting-label-help"><label>
-                  系统媒体信息
-                </label><HelpHint label={"Windows SMTC 系统媒体浮层与隐私脱敏模式（键盘多媒体键控制）"} text={<>
-                  控制 Windows 11 快捷媒体卡片、桌面音量浮窗与锁屏界面是否暴露真实封面与作品名
-                </>} /></span>
-              <div className="track-actions">
-                <button
-                  type="button"
-                  className={`dsp-scope-toggle-btn ${
-                    smtcMode === "full" ? "is-lit" : "is-dim"
-                  }`}
-                  aria-pressed={smtcMode === "full"}
-                  onClick={() => {
-                    setSmtcMode("full");
-                    void callCommand("set_smtc_mode", { mode: "full" }).catch(
-                      () => {}
-                    );
-                    void persistSettings({ smtcMode: "full" });
-                  }}
-                >
-                  <span>完整展示</span>
-                </button>
-                <button
-                  type="button"
-                  className={`dsp-scope-toggle-btn ${
-                    smtcMode === "privacy" ? "is-lit" : "is-dim"
-                  }`}
-                  aria-pressed={smtcMode === "privacy"}
-                  onClick={() => {
-                    setSmtcMode("privacy");
-                    void callCommand("set_smtc_mode", {
-                      mode: "privacy",
-                    }).catch(() => {});
-                    void persistSettings({ smtcMode: "privacy" });
-                  }}
-                >
-                  <span>隐私模式</span>
-                </button>
-                <button
-                  type="button"
-                  className={`dsp-scope-toggle-btn ${
-                    smtcMode === "disabled" ? "is-lit" : "is-dim"
-                  }`}
-                  aria-pressed={smtcMode === "disabled"}
-                  onClick={() => {
-                    setSmtcMode("disabled");
-                    void callCommand("set_smtc_mode", {
-                      mode: "disabled",
-                    }).catch(() => {});
-                    void persistSettings({ smtcMode: "disabled" });
-                  }}
-                >
-                  <span>关闭</span>
-                </button>
-              </div>
-            </div>
-            <div className="settings-row">
-              <span className="setting-label-help"><label>隐藏封面与标题</label><HelpHint label={"灵动岛防社死隐私脱敏模式"} text={<>
-                  隐藏敏感同人插画封面，将曲目名称统一显示为中性占位文本 "ASMR Audio Track"
-                </>} /></span>
+              <SettingLabel title="灵动岛隐藏封面与标题" hint="不影响主窗口的作品信息。" htmlFor="island-privacy-toggle" />
               <div>
-                <button
-                  type="button"
-                  className={`dsp-scope-toggle-btn ${
-                    islandPrivacyMode ? "is-lit" : "is-dim"
-                  }`}
-                  aria-pressed={islandPrivacyMode}
-                  id="island-privacy-toggle" aria-label="切换灵动岛隐私脱敏模式"
+                <button id="island-privacy-toggle" type="button" className="settings-switch" role="switch" aria-checked={islandPrivacyMode}
                   onClick={() => {
                     const nextVal = !islandPrivacyMode;
                     setIslandPrivacyMode(nextVal);
                     void callCommand("island_set_privacy_mode", { enabled: nextVal }).catch(() => {});
                     void persistSettings({ islandPrivacyMode: nextVal });
-                  }}
-                >
-                  {islandPrivacyMode ? <EyeOff size={14} /> : <Eye size={14} />}
-                  <span>
-                    {islandPrivacyMode
-                      ? "已开启隐私模式"
-                      : "显示封面与标题"}
-                  </span>
-                </button>
+                  }}><span /></button>
               </div>
             </div>
-          </div>
-        </section>
+          </PreferenceGroup>
+        </div>
         {/* 桌面组件 */}
         <section
           className="settings-card settings-group-card"
@@ -667,141 +574,78 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onError, initialSect
               <span className="settings-group-icon">
                 <AppWindow size={16} />
               </span>
-              <div className="setting-label-help"><h3>桌面灵动岛偏好设置</h3><HelpHint label={"桌面灵动岛偏好设置"} text={<>
+              <div className="setting-label-help"><h3>桌面灵动岛</h3><HelpHint label={"桌面灵动岛偏好设置"} text={<>
                   调整显示屏幕、大小与播放交互
                 </>} /></div>
             </div>
           </div>
 
           <div className="settings-group-body">
-            {/* 1. 全屏独占避让开关 */}
+
             <IslandDisplaySettings />
             <div className="settings-row">
-              <span className="setting-label-help"><label>全屏时自动隐藏</label><HelpHint label={"全屏独占避让（全屏视频与游戏时自动淡出隐藏）"} text={<>
-                  当检测到其他软件（全屏游戏、全屏看剧）进入全屏独占时，灵动岛自动平滑淡出隐藏，退出全屏后恢复显示
-                </>} /></span>
+              <SettingLabel title="全屏时自动隐藏" hint="看视频和玩游戏时避让全屏窗口。" htmlFor="switch-islandFullscreenAvoidance" />
               <div>
-                <button
-                  type="button"
-                  className={`dsp-scope-toggle-btn ${
-                    islandFullscreenAvoidance ? "is-lit" : "is-dim"
-                  }`}
-                  aria-pressed={islandFullscreenAvoidance}
-                  aria-label="切换灵动岛全屏避让"
+                <button id="switch-islandFullscreenAvoidance" type="button" className="settings-switch" role="switch" aria-checked={islandFullscreenAvoidance}
                   onClick={() => {
                     const nextVal = !islandFullscreenAvoidance;
                     setIslandFullscreenAvoidance(nextVal);
                     void persistSettings({ islandFullscreenAvoidance: nextVal });
-                  }}
-                >
-                  <span>
-                    {islandFullscreenAvoidance
-                      ? "已开启自动避让"
-                      : "始终显示"}
-                  </span>
-                </button>
+                  }}><span /></button>
               </div>
             </div>
 
-            {/* 2. 边缘弹性磁吸开关 */}
+            <SettingsDisclosure title="位置、音量与通知" description="吸附、置顶、滚轮和提示">
             <div className="settings-row">
-              <span className="setting-label-help"><label>贴近屏幕顶部时吸附</label><HelpHint label={"边缘弹性磁吸（靠近屏幕顶部 30px 自动贴边）"} text={<>
-                  拖拽常态胶囊松开时，若光标距离屏幕或副屏顶部小于 30px，自动弹性吸附贴边并持久化记忆坐标
-                </>} /></span>
+              <SettingLabel title="贴近屏幕顶部时吸附" hint="拖到距屏幕顶部 30 像素以内时自动吸附。" htmlFor="switch-islandEdgeSnap" />
               <div>
-                <button
-                  type="button"
-                  className={`dsp-scope-toggle-btn ${
-                    islandEdgeSnap ? "is-lit" : "is-dim"
-                  }`}
-                  aria-pressed={islandEdgeSnap}
-                  aria-label="切换灵动岛边缘弹性磁吸"
+                <button id="switch-islandEdgeSnap" type="button" className="settings-switch" role="switch" aria-checked={islandEdgeSnap}
                   onClick={() => {
                     const nextVal = !islandEdgeSnap;
                     setIslandEdgeSnap(nextVal);
                     void persistSettings({ islandEdgeSnap: nextVal });
-                  }}
-                >
-                  <Magnet size={14} />
-                  <span>
-                    {islandEdgeSnap
-                      ? "已开启边缘吸附"
-                      : "自由停靠"}
-                  </span>
-                </button>
+                  }}><span /></button>
               </div>
             </div>
 
             {/* 3. 灵动岛默认置顶开关 */}
             <div className="settings-row">
-              <span className="setting-label-help"><label>窗口置顶</label><HelpHint label={"灵动岛窗口置顶（Always on Top）"} text={<>
-                  保持桌面灵动岛始终浮于常规桌面窗口之上，方便随时查看同步台词与快速播控
-                </>} /></span>
+              <SettingLabel title="窗口置顶" hint="让灵动岛显示在其他窗口上方。" htmlFor="switch-islandAlwaysOnTop" />
               <div>
-                <button
-                  type="button"
-                  className={`dsp-scope-toggle-btn ${
-                    islandAlwaysOnTop ? "is-lit" : "is-dim"
-                  }`}
-                  aria-pressed={islandAlwaysOnTop}
-                  aria-label="切换灵动岛窗口置顶"
+                <button id="switch-islandAlwaysOnTop" type="button" className="settings-switch" role="switch" aria-checked={islandAlwaysOnTop}
                   onClick={() => {
                     const nextVal = !islandAlwaysOnTop;
                     setIslandAlwaysOnTop(nextVal);
                     void callCommand("island_set_always_on_top", { alwaysOnTop: nextVal }).catch(() => {});
                     void persistSettings({ islandAlwaysOnTop: nextVal });
-                  }}
-                >
-                  <Pin size={14} />
-                  <span>
-                    {islandAlwaysOnTop
-                      ? "已开启置顶"
-                      : "已关闭置顶"}
-                  </span>
-                </button>
+                  }}><span /></button>
               </div>
             </div>
 
             {/* 4. 紧凑态滚轮调音开关 */}
             <div className="settings-row">
-              <span className="setting-label-help"><label>滚轮调节音量</label><HelpHint label={"常态胶囊滚轮调音（无需展开控制舱）"} text={<>
-                  鼠标悬停在常态紧凑胶囊上直接滚动鼠标滚轮即可按步进快速微调播放音量并弹出数值反馈
-                </>} /></span>
+              <SettingLabel title="滚轮调节音量" hint="在灵动岛上滚动鼠标滚轮即可调节音量。" htmlFor="switch-islandScrollVolume" />
               <div>
-                <button
-                  type="button"
-                  className={`dsp-scope-toggle-btn ${
-                    islandScrollVolume ? "is-lit" : "is-dim"
-                  }`}
-                  aria-pressed={islandScrollVolume}
-                  aria-label="切换灵动岛滚轮调音"
+                <button id="switch-islandScrollVolume" type="button" className="settings-switch" role="switch" aria-checked={islandScrollVolume}
                   onClick={() => {
                     const nextVal = !islandScrollVolume;
                     setIslandScrollVolume(nextVal);
                     void persistSettings({ islandScrollVolume: nextVal });
-                  }}
-                >
-                  <Volume2 size={14} />
-                  <span>
-                    {islandScrollVolume
-                      ? "已开启滚轮调音"
-                      : "已关闭滚轮调音"}
-                  </span>
-                </button>
+                  }}><span /></button>
               </div>
             </div>
 
             <IslandToastSettings enabled={islandToastEnabled} duration={islandToastDurationSec}
               onToggle={enabled => { setIslandToastEnabled(enabled); void persistSettings({ islandToastEnabled: enabled }); }}
               onDurationCommit={seconds => { setIslandToastDurationSec(seconds); void persistSettings({ islandToastDurationSec: seconds }); }} />
-
+            </SettingsDisclosure>
             <button type="button" className="btn btn-ghost settings-related-link" onClick={() => navigate("privacy", "island-privacy-toggle")}>设置封面与标题隐私</button>
 
           </div>
         </section>
 
-        {/* 分组 2：音频输出 */}
-        <div data-settings-group="desktop-lyrics" hidden={!visible("desktop-lyrics")}><DesktopLyricsSettings /></div>
+          <div data-settings-group="desktop-lyrics" hidden={!visible("desktop-lyrics")}><DesktopLyricsSettings /></div>
+        <div data-settings-group="external-lyrics" hidden={!visible("external-lyrics")}><ExternalLyricsSettings /></div>
         <section
           className="settings-card settings-group-card"
           data-settings-group="audio-engine" hidden={!visible("audio-engine")}
@@ -816,111 +660,71 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onError, initialSect
                   查看播放引擎状态，配置独占输出与媒体解码选项
                 </>} /></div>
             </div>
-            <span className="badge badge-tech">高保真声学核心</span>
           </div>
-
           <div className="settings-group-body">
-            <p className="settings-save-note">自动保存 · 独占输出立即切换；硬件加速在下次引擎启动时使用。</p>
 
             <div className="settings-row">
-              <span className="setting-label-help"><label>WASAPI 独占输出</label><HelpHint label={"WASAPI 独占直通模式（绕过系统混音器重采样）"} text={<>
-                  直接接管声卡/DAC 按原采样率（如 96kHz/24bit）输出；也可在底栏「控制与音效」中热切换
-                </>} /></span>
+              <SettingLabel title="WASAPI 独占输出" hint="开启后，其他应用可能暂时无法使用该设备。" htmlFor="switch-audioExclusive" />
               <div>
-                <button
-                  type="button"
-                  className={`dsp-scope-toggle-btn ${
-                    audioExclusive ? "is-lit" : "is-dim"
-                  }`}
-                  aria-pressed={audioExclusive}
+                <button id="switch-audioExclusive" type="button" className="settings-switch" role="switch" aria-checked={audioExclusive}
                   onClick={() => {
                     const nextVal = !audioExclusive;
                     setAudioExclusive(nextVal);
                     void persistSettings({ audioExclusive: nextVal });
-                  }}
-                >
-                  <span>
-                    {audioExclusive
-                      ? "独占输出已开启"
-                      : "使用共享输出"}
-                  </span>
-                </button>
+                  }}><span /></button>
               </div>
             </div>
 
             <div className="settings-row">
-              <span className="setting-label-help"><label>硬件加速</label><HelpHint label={"硬件加速生效范围"} text={<>
-                  保存播放器解码配置，在下一次引擎创建时使用；不会立即重启引擎，也不改变界面渲染设置。实际效果取决于媒体格式与硬件。
-                </>} /></span>
+              <SettingLabel title="硬件加速" hint="下次启动播放引擎时生效。" htmlFor="switch-hardwareAcceleration" />
               <div>
-                <button
-                  type="button"
-                  className={`dsp-scope-toggle-btn ${
-                    hardwareAcceleration ? "is-lit" : "is-dim"
-                  }`}
-                  aria-pressed={hardwareAcceleration}
+                <button id="switch-hardwareAcceleration" type="button" className="settings-switch" role="switch" aria-checked={hardwareAcceleration}
                   onClick={() => {
                     const nextVal = !hardwareAcceleration;
                     setHardwareAcceleration(nextVal);
                     void persistSettings({ hardwareAcceleration: nextVal });
-                  }}
-                >
-                  <Cpu size={14} />
-                  <span>
-                    {hardwareAcceleration
-                      ? "已开启硬件加速"
-                      : "使用软件模式"}
-                  </span>
-                </button>
+                  }}><span /></button>
               </div>
             </div>
+
+            <SettingsDisclosure id="engine-maintenance" title="播放引擎" description="libmpv · 定期重启需单独保存" summary={settings?.mpvAvailable ? "引擎就绪" : "引擎不可用"}>
+              <div className="settings-row">
+                <span className="setting-label-help"><label>libmpv 进程内引擎状态 (mpv-2.dll)</label><HelpHint label={"libmpv 进程内引擎状态 (mpv-2.dll)"} text={<>
+                    通过主进程内 FFI 原生调用 libmpv C-API 驱动无损解码、200% 音量上限与 8 级 lavfi 音效链路（无独立子进程）
+                  </>} /></span>
+                <div>
+                  {settings?.mpvAvailable ? (
+                    <span className="badge badge-downloaded">
+                      <CheckCircle2 size={12} />
+                      <span>引擎就绪 ({settings.mpvPath})</span>
+                    </span>
+                  ) : (
+                    <span className="badge badge-warn">
+                      <AlertTriangle size={12} />
+                      <span>未检测到 libmpv 动态库 (mpv-2.dll)</span>
+                    </span>
+                  )}
+                </div>
+              </div>
+              <h4>定期重启引擎</h4><EngineMaintenanceSettings />
+            </SettingsDisclosure>
           </div>
         </section>
 
-        <section data-settings-group="audio-engine" className="settings-card settings-group-card" hidden={!visible("audio-engine")} aria-label="引擎定期维护">
-          <div className="settings-group-header"><div className="settings-group-title-wrap">
-            <span className="settings-group-icon"><RefreshCw size={16} aria-hidden="true" /></span>
-            <h3>引擎状态与定期维护</h3>
-          </div></div>
-          <div className="settings-group-body">
-            <div className="settings-row">
-              <span className="setting-label-help"><label>libmpv 进程内引擎状态 (mpv-2.dll)</label><HelpHint label={"libmpv 进程内引擎状态 (mpv-2.dll)"} text={<>
-                  通过主进程内 FFI 原生调用 libmpv C-API 驱动无损解码、200% 音量上限与 8 级 lavfi 音效链路（无独立子进程）
-                </>} /></span>
-              <div>
-                {settings?.mpvAvailable ? (
-                  <span className="badge badge-downloaded">
-                    <CheckCircle2 size={12} />
-                    <span>引擎就绪 ({settings.mpvPath})</span>
-                  </span>
-                ) : (
-                  <span className="badge badge-warn">
-                    <AlertTriangle size={12} />
-                    <span>未检测到 libmpv 动态库 (mpv-2.dll)</span>
-                  </span>
-                )}
-              </div>
-            </div>
-            <h4>定期重启引擎</h4><EngineMaintenanceSettings />
-          </div>
-        </section>
-
-        {/* 分组 3：网络与账户 */}
-        <section
+          <section
           className="settings-card settings-group-card"
           data-settings-group="network-online" hidden={!visible("network-online")}
-          aria-label="网络与账户"
+          aria-label="网络与账号"
         >
           <div className="settings-group-header">
             <div className="settings-group-title-wrap">
               <span className="settings-group-icon">
                 <Globe size={16} />
               </span>
-              <div className="setting-label-help"><h3>网络与账户</h3><HelpHint label={"网络与账户"} text={<>
+              <div className="setting-label-help"><h3>网络连接</h3><HelpHint label={"网络与账号"} text={<>
                   独立配置 asmr.one 镜像节点、HTTP/SOCKS5 网络代理、站点访问凭据及局域网 WebDAV/NAS 流式地址
                 </>} /></div>
             </div>
-            <span className="badge badge-tech">网络与在线连接</span>
           </div>
 
           <div className="settings-group-body">
@@ -937,7 +741,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onError, initialSect
                   onChange={(e) => {
                     const nextVal = e.target.value;
                     setApiBaseUrl(nextVal);
-                    scheduleTextAutoSave({ apiBaseUrl: nextVal });
+                    setAuthTokenInput("");
+                    scheduleTextAutoSave({ apiBaseUrl: nextVal, authToken: null });
                   }}
                   onBlur={() => void persistSettings({ apiBaseUrl })}
                 />
@@ -949,7 +754,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onError, initialSect
                     if (value) {
                       const nextVal = value;
                       setApiBaseUrl(nextVal);
-                      void persistSettings({ apiBaseUrl: nextVal });
+                      setAuthTokenInput("");
+                      void persistSettings({ apiBaseUrl: nextVal, authToken: null });
                     }
                   }}
                   options={[
@@ -986,12 +792,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onError, initialSect
               <span className="setting-label-help"><label htmlFor="setting-token">
                   站点访问令牌
                 </label><HelpHint label={"站点 Bearer 凭据 (存于 Windows 系统凭据管理器)"} text={<>
-                  使用与 asmr.one 官网相同账号的令牌即可查看个人推荐。令牌保存在 Windows 凭据管理器中。
+                  令牌保存在 Windows 凭据管理器中。官方镜像共用新保存的令牌，自定义地址单独保存。
                 </>} /></span>
               <div className="input-with-btn">
                 <input
                   id="setting-token"
                   type="password"
+                  disabled={apiBaseUrl.trim().replace(/\/+$/, "") !== settings?.apiBaseUrl}
                   className="input-text"
                   placeholder={
                     settings?.hasAuthToken
@@ -1017,6 +824,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onError, initialSect
                     type="button"
                     className="btn btn-ghost btn-sm"
                     onClick={() => void handleClearAuthToken()}
+                    disabled={apiBaseUrl.trim().replace(/\/+$/, "") !== settings?.apiBaseUrl}
                   >
                     清除已存凭据
                   </button>
@@ -1048,26 +856,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onError, initialSect
           </div>
         </section>
 
-        {/* 分组 4：媒体库与下载 */}
-        <section
-          className="settings-card settings-group-card"
-          data-settings-group="storage-library" hidden={!visible("storage-library")}
-          aria-label="媒体库与下载"
-        >
-          <div className="settings-group-header">
-            <div className="settings-group-title-wrap">
-              <span className="settings-group-icon">
-                <HardDrive size={16} />
-              </span>
-              <div className="setting-label-help"><h3>媒体库与下载</h3><HelpHint label={"媒体库与下载"} text={<>
-                  统一管理离线下载存放目录、后台目录指纹增量监听以及外接硬盘盘符变更后的无损重定位
-                </>} /></div>
-            </div>
-            <span className="badge badge-tech">本地磁盘与目录树</span>
-          </div>
-
-          <div className="settings-group-body">
-            <button type="button" className="btn btn-ghost settings-related-link" onClick={() => navigate("network", "setting-webdav")}>设置远程挂载连接</button>
+        <div data-settings-group="download-directory" hidden={!visible("download-directory")}>
+          <PreferenceGroup title="保存位置">
             <div className="settings-row">
               <span className="setting-label-help"><label htmlFor="setting-dl-dir">离线下载根目录</label><HelpHint label={"离线下载根目录"} text={<>
                   在线作品下载完成后的本地存放根目录（下载中自动隔离为 .part 临时文件）
@@ -1095,30 +885,21 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onError, initialSect
                 </button>
               </div>
             </div>
-
+          </PreferenceGroup>
+        </div>
+        <section className="settings-card settings-group-card" data-settings-group="storage-library"
+          hidden={!visible("storage-library")} aria-label="音频库目录与同步">
+          <div className="settings-group-header"><h3>目录同步</h3><small>{roots.length} 个目录</small></div>
+          <div className="settings-group-body">
             <div className="settings-row">
-              <span className="setting-label-help"><label>自动同步音频库</label><HelpHint label={"目录实时文件监听与无感增量同步"} text={<>
-                  后台自动比对已导入根目录指纹，仅在新增或变更作品时触发秒级无感增量入库
-                </>} /></span>
+              <SettingLabel title="自动同步音频库" hint="监听已导入目录的变化，只扫描有变动的文件。" htmlFor="switch-realtimeWatchEnabled" />
               <div className="track-actions">
-                <button
-                  type="button"
-                  className={`dsp-scope-toggle-btn ${
-                    realtimeWatchEnabled ? "is-lit" : "is-dim"
-                  }`}
-                  aria-pressed={realtimeWatchEnabled}
+                <button id="switch-realtimeWatchEnabled" type="button" className="settings-switch" role="switch" aria-checked={realtimeWatchEnabled}
                   onClick={() => {
                     const nextVal = !realtimeWatchEnabled;
                     setRealtimeWatchEnabled(nextVal);
                     void persistSettings({ realtimeWatchEnabled: nextVal });
-                  }}
-                >
-                  <span>
-                    {realtimeWatchEnabled
-                      ? "已开启自动同步"
-                      : "已暂停自动同步"}
-                  </span>
-                </button>
+                  }}><span /></button>
                 <button
                   type="button"
                   className="btn btn-secondary btn-sm"
@@ -1241,18 +1022,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onError, initialSect
             </SettingsDisclosure>
           </div>
         </section>
-        <div data-settings-group="download-policy" hidden={!visible("download-policy")}>
-          {(downloadPolicyVisited || section === "library") && <DownloadPolicyPanel />}
-        </div>
       </form>
+      <div data-settings-group="download-policy" hidden={!visible("download-policy")}>
+        {(downloadPolicyVisited || section === "downloads") && <DownloadPolicyPanel />}
+      </div>
 
-      <div hidden={section !== "library" && section !== "maintenance"}><StorageSettings page={section === "maintenance" ? "maintenance" : "media"} /></div>
+      <div className="settings-stack" hidden={section !== "storage"}><StorageSettings /></div>
       <div data-settings-group="updates" hidden={!visible("updates")}><UpdateSettings onError={onError} /></div>
-      <div data-settings-group="backup-sync" hidden={!visible("backup-sync")}><BackupSettings onRestored={reloadRestoredData} /></div>
       <div data-settings-group="device-sync" hidden={!visible("device-sync")}><DeviceSyncSettings active={visible("device-sync")} onSynced={reloadRestoredData} /></div>
+      <div data-settings-group="backup-sync" hidden={!visible("backup-sync")}><BackupSettings onRestored={reloadRestoredData} /></div>
       <div data-settings-group="cache-diagnostics" hidden={!visible("cache-diagnostics")}><DiagnosticSettings /></div>
 
-      {/* 分组 6：脱敏诊断日志 */}
       <section
         className="settings-card settings-group-card"
         data-settings-group="cache-diagnostics" hidden={!visible("cache-diagnostics")}
@@ -1278,7 +1058,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onError, initialSect
             </button>
           </div>
         </div>
-        <div className="settings-group-body"><SettingsDisclosure title="最近运行日志" description="查看已脱敏的日志内容" summary={`${logs.length} 条记录`}>
+        <div className="settings-group-body"><SettingsDisclosure id="recent-logs" title="最近运行日志" description="查看已脱敏的日志内容" summary={`${logs.length} 条记录`}>
         <div className="log-box">
           <div className="log-header">
             <Terminal size={14} />
@@ -1292,6 +1072,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onError, initialSect
       </section>
 
       <div data-settings-group="shortcuts" hidden={!visible("shortcuts")}><ShortcutSettings smtcMode={settings?.smtcMode} /></div>
+      {related[section] && <PreferenceGroup title="相关设置">
+        {related[section].map(({ label, hint, page, field }) => <button key={label} type="button" className="settings-jump"
+          onClick={() => navigate(page, field)}>
+          <span className="preference-label">{label}<small className="settings-field-hint">{hint}</small></span>
+          <ChevronRight size={18} aria-hidden="true" />
+        </button>)}
+      </PreferenceGroup>}
         </div>
         </div>
       </div>

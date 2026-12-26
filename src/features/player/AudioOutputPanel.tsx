@@ -72,8 +72,8 @@ export function AudioOutputPanel({ snapshot, onSnapshotChange, onError }: Props)
         <span className="audio-output-mode-name">{snapshot.audioExclusive ? "WASAPI 独占模式" : "WASAPI 共享模式"}</span>
         <span id={modeDescriptionId} className="audio-output-mode-description">
           {snapshot.audioExclusive
-            ? "播放器正在独占所选耳机或音箱，其他应用可能暂时无法通过它发声。如果还想听到浏览器、游戏或系统提示音，点击这里切回共享模式。"
-            : "当前与其他应用共用所选耳机或音箱，可以同时听到播放器、浏览器和系统提示音。想让播放器单独使用这个设备时，点击这里开启独占；开启后，其他应用可能暂时无法通过它发声。"}
+            ? "独占时，其他应用可能暂时无声。点击切回共享模式。"
+            : "当前可同时听到其他应用。开启独占后，其他应用可能暂时无声。"}
         </span>
       </button>
     </section>

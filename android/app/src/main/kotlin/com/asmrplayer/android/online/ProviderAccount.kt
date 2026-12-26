@@ -1,6 +1,7 @@
 package com.asmrplayer.android.online
 
 import android.content.Context
+import androidx.core.content.edit
 import com.asmrplayer.android.security.TokenCipher
 import com.asmrplayer.android.BuildConfig
 import kotlinx.coroutines.CancellationException
@@ -18,13 +19,37 @@ class ProviderAccount(context: Context, private val transport: HttpTransport) {
     private val prefs = context.getSharedPreferences("online-account", Context.MODE_PRIVATE)
     private val mutable = MutableStateFlow(ProviderAccountState(prefs.getString("base", DEFAULT_BASE)!!, false))
     val state = mutable.asStateFlow()
-    init { mutable.value = accountState(mutable.value.apiBase) }
+    init {
+        val base = mutable.value.apiBase
+        adoptExistingLogin(base)
+        mutable.value = accountState(base)
+    }
+
+    // Point all official mirrors at one existing Keystore audience. No password,
+    // plaintext token, or duplicate ciphertext is needed to switch hosts.
+    private fun credentialOrigin(base: String): String {
+        if (base !in OFFICIAL_BASES) return base
+        return prefs.getString(OFFICIAL_LOGIN, null)?.takeIf { it in OFFICIAL_BASES } ?: base
+    }
+
+    private fun adoptExistingLogin(base: String) {
+        if (base !in OFFICIAL_BASES || prefs.getString(OFFICIAL_LOGIN, null) in OFFICIAL_BASES) return
+        fun named(origin: String) = prefs.contains(tokenKey(origin)) &&
+            !prefs.getString("name:" + tokenKey(origin), null).isNullOrBlank()
+        val origin = when {
+            named(base) -> base
+            prefs.contains(tokenKey(base)) -> return // Legacy, manually entered token.
+            else -> OFFICIAL_BASES.singleOrNull(::named) ?: return
+        }
+        prefs.edit { putString(OFFICIAL_LOGIN, origin) }
+    }
     suspend fun setApiBase(value: String) = withContext(Dispatchers.IO) {
         val uri = transport.validate(value.trim().trimEnd('/'))
         require(uri.path.isNullOrEmpty() && uri.query == null)
         val base = uri.toString()
         synchronized(prefs) {
             check(prefs.edit().putString("base", base).commit())
+            adoptExistingLogin(base)
             mutable.value = accountState(base)
         }
     }
@@ -60,15 +85,18 @@ class ProviderAccount(context: Context, private val transport: HttpTransport) {
         val token = value?.trim()?.takeIf { it.isNotEmpty() }
         require(token == null || (token.length <= 16_384 && token.none { it == '\r' || it == '\n' }))
         synchronized(prefs) {
-            if (mutable.value != expected) throw OnlineException(OnlineError.SOURCE_CHANGED, "站点或账号已切换，请重试。")
-            val key = tokenKey(base)
+            if (mutable.value !== expected) throw OnlineException(OnlineError.SOURCE_CHANGED, "站点或账号已切换，请重试。")
+            val origin = credentialOrigin(base)
+            val key = tokenKey(origin)
             val editor = prefs.edit().putString("name:$key", name)
-            if (token == null) editor.remove(key) else editor.putString(key, cipher.encrypt(token, base))
+            // Keep this selection on logout so stale per-mirror logins stay inactive.
+            if (base in OFFICIAL_BASES && token != null) editor.putString(OFFICIAL_LOGIN, origin)
+            if (token == null) editor.remove(key) else editor.putString(key, cipher.encrypt(token, origin))
             check(editor.putString("scope:$key", java.util.UUID.randomUUID().toString()).commit())
             mutable.value = accountState(base)
         }
     }
-    internal fun cacheScope(base: String): String = prefs.getString("scope:" + tokenKey(base), "").orEmpty()
+    internal fun cacheScope(base: String): String = prefs.getString("scope:" + tokenKey(credentialOrigin(base)), "").orEmpty()
     internal suspend fun guestRecommenderUuid(base: String): String = withContext(Dispatchers.IO) {
         val key = "guest-recommender:$base"
         synchronized(prefs) {
@@ -78,12 +106,16 @@ class ProviderAccount(context: Context, private val transport: HttpTransport) {
         }
     }
 
-    private fun accountState(base: String) = ProviderAccountState(base, prefs.contains(tokenKey(base)), cacheScope(base), prefs.getString("name:" + tokenKey(base), null))
+    private fun accountState(base: String): ProviderAccountState {
+        val key = tokenKey(credentialOrigin(base))
+        return ProviderAccountState(base, prefs.contains(key), cacheScope(base), prefs.getString("name:$key", null))
+    }
 
     internal fun headers(base: String): Map<String, String> {
-        val text = prefs.getString(tokenKey(base), null) ?: return emptyMap()
+        val origin = credentialOrigin(base)
+        val text = prefs.getString(tokenKey(origin), null) ?: return emptyMap()
         try {
-            return mapOf("Authorization" to "Bearer ${cipher.decrypt(text, base)}")
+            return mapOf("Authorization" to "Bearer ${cipher.decrypt(text, origin)}")
         } catch (_: Exception) { throw OnlineException(OnlineError.AUTH_REQUIRED, "凭据无法读取，请重新设置 Token") }
     }
     private fun tokenKey(base: String) = "token:" + com.asmrplayer.android.library.LibraryIndex.id(base)
@@ -92,6 +124,7 @@ class ProviderAccount(context: Context, private val transport: HttpTransport) {
         val OFFICIAL_BASES=listOf(DEFAULT_BASE,"https://api.asmr.one","https://api.asmr-300.com","https://api.asmr-100.com")
         fun allowsLogin(base: String) = base in OFFICIAL_BASES || (BuildConfig.DEBUG && BuildConfig.APPLICATION_ID.endsWith(".uitest") &&
             base.matches(Regex("http://127\\.0\\.0\\.1:[0-9]+")))
+        private const val OFFICIAL_LOGIN = "official-login-origin"
         private const val KEY_ALIAS = "asmr-online-token-v1"
     }
 }

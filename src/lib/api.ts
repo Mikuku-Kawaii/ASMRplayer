@@ -406,6 +406,7 @@ export interface PeqBandDto {
 export interface DspConfigDto {
   masterBypass: boolean;
   loudnessNormalization?: boolean;
+  trackNormalization?: boolean;
   userPreampDb: number;
   autoeqPreampDb: number;
   hpfEnabled: boolean;
@@ -788,6 +789,7 @@ export function formatBytes(bytes?: number | null): string {
 export const defaultDspConfig: DspConfigDto = {
   masterBypass: false,
   loudnessNormalization: false,
+  trackNormalization: false,
   userPreampDb: 0,
   autoeqPreampDb: 0,
   hpfEnabled: true,
@@ -1086,6 +1088,19 @@ export interface MediaAffinity {
 export async function subscribeLibraryAffinity(handler: (workId: string) => void): Promise<UnlistenFn> {
   if (!isTauriRuntime()) return () => {};
   return listen<string>("library:affinity", e => handler(e.payload));
+}
+export interface LyricsSyncStatus {
+  enabled: boolean;
+  directory: string;
+  textFile: string;
+  localUrl: string | null;
+  state: "idle" | "noSubtitles" | "published" | "private" | "error";
+  canAddToBrimDeck: boolean;
+  revision: number;
+}
+export async function subscribeLyricsSync(handler: (s: LyricsSyncStatus) => void): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<LyricsSyncStatus>("lyrics-sync:status", e => handler(e.payload));
 }
 export interface DesktopLyricsSettingsDto {
   enabled: boolean; locked: boolean; fontSize: number; color: "lavender" | "white" | "amber";

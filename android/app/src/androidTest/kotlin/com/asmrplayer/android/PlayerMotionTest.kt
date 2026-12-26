@@ -246,7 +246,7 @@ class PlayerMotionTest {
                 val version = runBlocking {
                     backend.online.account.setApiBase(server.base)
                     val version = backend.online.importWork("123456").versionIds.single()
-                    script.writeText("[00:00.00]测试台本")
+                    script.writeText("[00:00.00]测试首句\n[01:00.00]测试后句")
                     backend.database.library().putSubtitle(com.asmrplayer.android.data.SubtitleSource(sourceId, version, null,
                         script.name, android.net.Uri.fromFile(script).toString(), script.name, "lrc"))
                     backend.database.library().putSubtitlePreference(com.asmrplayer.android.data.SubtitlePreference(version, sourceId, null))
@@ -257,6 +257,14 @@ class PlayerMotionTest {
                 ui.runOnUiThread { model.togglePlayback() }
                 ui.waitUntil(5000) { !model.screenState.value.playRequested }
                 assertReversibleTransport()
+                ui.onNodeWithContentDescription("点击封面展开台本").performClick()
+                val first = ui.onNodeWithText("测试首句")
+                val next = ui.onNodeWithText("测试后句")
+                first.assertIsSelected()
+                next.assertIsNotSelected().performClick()
+                ui.waitUntil(5000) { model.positionMs.value >= 60_000L }
+                next.assertIsSelected()
+                first.assertIsNotSelected()
             } finally {
                 ui.runOnUiThread { model.stop() }
                 runBlocking { backend.online.account.setApiBase(oldBase) }

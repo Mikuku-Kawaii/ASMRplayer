@@ -48,6 +48,7 @@ pub enum ErrorCode {
     NetworkUnavailable,
     AuthRequired,
     RateLimited,
+    TranslationBlocked,
     SourceNotFound,
     SourceChanged,
     ProviderSchemaChanged,
@@ -510,6 +511,11 @@ pub struct DspConfigDto {
     pub master_bypass: bool,
     #[serde(default)]
     pub loudness_normalization: bool,
+    #[serde(default)]
+    pub track_normalization: bool,
+    // Only the playback service can supply a measurement for the selected source.
+    #[serde(skip)]
+    pub track_gain_db: Option<f64>,
     // Stage 1: Preamp & Headroom Compensation (-15.0 ~ +6.0 dB)
     pub user_preamp_db: f64,
     pub autoeq_preamp_db: f64,
@@ -548,6 +554,8 @@ impl Default for DspConfigDto {
         Self {
             master_bypass: false,
             loudness_normalization: false,
+            track_normalization: false,
+            track_gain_db: None,
             user_preamp_db: 0.0,
             autoeq_preamp_db: 0.0,
             hpf_enabled: true,
@@ -1001,6 +1009,38 @@ pub fn compute_effective_preamp_db(cfg: &DspConfigDto) -> f64 {
     (autoeq_pre - air_headroom + cfg.user_preamp_db).clamp(-24.0, 12.0)
 }
 
+/// Stereo-linked short-time power without mixing the audible channels.
+/// Each aeval channel evaluates the same envelope, then scales its own sample.
+/// Registers 0/1 accumulate energy/frames, 2 is the raw block level, 6 the
+/// matched level, 7 the combined dB request. 3/4 are desired/current linear
+/// gain minus one (zero-initialized means unity), 5 is the smoothing factor.
+fn listening_filter(cfg: &DspConfigDto) -> String {
+    let track = if cfg.track_normalization {
+        let min_db = if cfg.loudness_normalization { -3.0 } else { -6.0 };
+        cfg.track_gain_db.filter(|v| v.is_finite()).unwrap_or(0.0).clamp(min_db, 3.0)
+    } else { 0.0 };
+    // Keep -26 .. -17 unchanged. Limit the net lift to 6 dB, tapering to
+    // zero between -40 and -50 on the original signal, even in track mode.
+    let live = if cfg.loudness_normalization {
+        "clip((-26-ld(6))*0.6,0,6)-clip((ld(6)+17)*0.75,0,12)"
+    } else { "0" };
+    format!(concat!(
+        "aeval=exprs='",
+        "st(0,ld(0)+val(0)*val(0)+if(gt(nb_in_channels,1),val(1)*val(1),0));",
+        "st(1,ld(1)+1);",
+        "if(gte(ld(1)*100,s),",
+        "st(2,4.34294482*log(max(ld(0)/ld(1),1e-20)));",
+        "st(6,ld(2)+{track:.3});",
+        "st(7,{track:.3}+{live});",
+        "st(3,pow(10,if(gt(ld(7),0),min(6,ld(7))*clip((ld(2)+50)/10,0,1),ld(7))/20)-1);",
+        // 6 ms attack, 55 ms recovery, 120 ms lift. No hard-coded resampling.
+        "st(5,if(lt(ld(3),ld(4)),166.667,if(lt(ld(4),0),18.182,8.333))/s);",
+        "st(0,0);st(1,0));",
+        "st(4,ld(4)+ld(5)*(ld(3)-ld(4)));",
+        "val(ch)*(1+ld(4))':c=same"
+    ), track = track, live = live)
+}
+
 /// Builds the deterministic 8-stage `mpv` `lavfi=[...]` audio filter graph string (T802, T803, T804, T805).
 /// Returns `""` when `master_bypass == true` or no DSP stage is active (100% Bit-Perfect passthrough).
 pub fn build_lavfi_graph(cfg: &DspConfigDto) -> String {
@@ -1011,9 +1051,8 @@ pub fn build_lavfi_graph(cfg: &DspConfigDto) -> String {
     let mut stages: Vec<String> = Vec::new();
 
     // Explicit opt-in: measure decoded audio, never the legacy estimated LUFS cache.
-    // Shared-channel R128 gain precedes tone controls; the final limiter stays last.
-    if cfg.loudness_normalization {
-        stages.push("loudnorm=I=-23:LRA=20:TP=-2:linear=false,aresample=48000".into());
+    if cfg.loudness_normalization || (cfg.track_normalization && cfg.track_gain_db.unwrap_or(0.0) != 0.0) {
+        stages.push(listening_filter(cfg));
     }
 
     // Stage 1: Preamp & Headroom Compensation
@@ -1095,7 +1134,7 @@ pub fn build_lavfi_graph(cfg: &DspConfigDto) -> String {
     }
 
     // Stage 7: Anti-Ear-Blast Lookahead Soft Peak Limiter (stereo-linked, auto-level=0)
-    if cfg.limiter_enabled {
+    if cfg.limiter_enabled || cfg.loudness_normalization || cfg.track_normalization {
         let thresh_db = cfg.limiter_threshold_db.clamp(-12.0, -0.5);
         let limit_linear = 10.0_f64.powf(thresh_db / 20.0).clamp(0.0625, 1.0);
         let attack_ms = cfg.limiter_lookahead_ms.clamp(3.0, 5.0);
@@ -1120,7 +1159,13 @@ pub fn summarize_dsp_chain(cfg: &DspConfigDto) -> String {
     }
     let mut parts = Vec::new();
     if cfg.loudness_normalization {
-        parts.push("响度均衡 -23 LUFS".into());
+        parts.push("响度均衡".into());
+    }
+    if cfg.track_normalization {
+        parts.push(match cfg.track_gain_db {
+            Some(db) => format!("音轨响度统一 {:+.1} dB", if cfg.loudness_normalization { db.max(-3.0) } else { db }),
+            None => "音轨响度统一 · 暂无估算".into(),
+        });
     }
     if cfg.hpf_enabled {
         parts.push(format!("HPF {:.0}Hz", cfg.hpf_cutoff_hz));
@@ -1162,7 +1207,7 @@ pub fn summarize_dsp_chain(cfg: &DspConfigDto) -> String {
             parts.push(format!("右偏 +{:.1}dB", cfg.balance_db));
         }
     }
-    if cfg.limiter_enabled {
+    if cfg.limiter_enabled || cfg.loudness_normalization || cfg.track_normalization {
         parts.push(format!("防炸耳 {:.1}dBFS", cfg.limiter_threshold_db));
     }
 
@@ -1952,6 +1997,8 @@ mod tests {
         let mut full_cfg = DspConfigDto {
             master_bypass: false,
             loudness_normalization: false,
+            track_normalization: false,
+            track_gain_db: None,
             user_preamp_db: 0.0,
             autoeq_preamp_db: preamp,
             hpf_enabled: true,
@@ -2003,10 +2050,12 @@ mod tests {
         assert!(!serde_json::from_value::<DspConfigDto>(legacy).unwrap().loudness_normalization);
         cfg.loudness_normalization = true;
         let graph = build_lavfi_graph(&cfg);
-        assert!(graph.starts_with("lavfi=[loudnorm=I=-23:LRA=20:TP=-2:linear=false,aresample=48000,"));
-        assert!(graph.find("loudnorm").unwrap() < graph.find("alimiter").unwrap());
+        assert!(graph.starts_with("lavfi=[aeval="));
+        assert!(!graph.contains("loudnorm") && !graph.contains("aresample"));
+        assert!(graph.find("aeval").unwrap() < graph.find("alimiter").unwrap());
+        assert!(graph.contains("val(ch)*(1+ld(4))':c=same"));
         assert!(graph.contains("level=0"));
-        assert!(summarize_dsp_chain(&cfg).contains("响度均衡 -23 LUFS"));
+        assert!(summarize_dsp_chain(&cfg).contains("响度均衡"));
         assert!(serde_json::from_str::<DspConfigDto>(&serde_json::to_string(&cfg).unwrap()).unwrap().loudness_normalization);
         cfg.master_bypass = true;
         assert_eq!(build_lavfi_graph(&cfg), "");

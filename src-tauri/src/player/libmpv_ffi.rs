@@ -104,6 +104,7 @@ pub struct LibMpvApi {
     pub mpv_free: unsafe extern "C" fn(*mut c_void),
     pub mpv_create: unsafe extern "C" fn() -> *mut mpv_handle,
     pub mpv_initialize: unsafe extern "C" fn(*mut mpv_handle) -> c_int,
+    pub(super) mpv_stream_cb_add_ro: Option<super::stream_cache::Register>,
     pub mpv_terminate_destroy: unsafe extern "C" fn(*mut mpv_handle),
     pub mpv_set_option_string:
         unsafe extern "C" fn(*mut mpv_handle, *const c_char, *const c_char) -> c_int,
@@ -229,6 +230,7 @@ unsafe fn load_libmpv_api_once() -> Result<LibMpvApi, String> {
         mpv_free: sym(module, b"mpv_free\0")?,
         mpv_create: sym(module, b"mpv_create\0")?,
         mpv_initialize: sym(module, b"mpv_initialize\0")?,
+        mpv_stream_cb_add_ro: sym(module, b"mpv_stream_cb_add_ro\0").ok(),
         mpv_terminate_destroy: sym(module, b"mpv_terminate_destroy\0")?,
         mpv_set_option_string: sym(module, b"mpv_set_option_string\0")?,
         mpv_command: sym(module, b"mpv_command\0")?,

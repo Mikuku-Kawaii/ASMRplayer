@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 
 // Multiple providers can open the same native credential store during a restart.
 static SITE_KEYRING: parking_lot::Mutex<()> = parking_lot::const_mutex(());
+const OFFICIAL_LOGIN: &str = "asmr_one_official_login_origin";
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct SiteCredential {
@@ -25,6 +26,8 @@ pub(super) struct SiteAccount {
     pub(super) base: String,
     pub(super) credential: Option<SiteCredential>,
     pub(super) revision: u64,
+    db: Database,
+    official_login: Option<String>,
     legacy_base: String,
     service: String,
 }
@@ -52,11 +55,51 @@ impl SiteAccount {
             base,
             credential: None,
             revision: 0,
+            db: db.clone(),
+            official_login: db.get_setting(OFFICIAL_LOGIN).ok().flatten()
+                .filter(|origin| OFFICIAL_API_BASES.contains(&origin.as_str())),
             legacy_base,
             service,
         };
-        state.credential = state.read(&state.base);
+        state.reload();
         state
+    }
+
+    // The persisted origin identifies a single native credential slot. It never
+    // changes the request URL or relaxes token_for_url's same-origin check.
+    fn credential_origin(&self) -> &str {
+        if OFFICIAL_API_BASES.contains(&self.base.as_str()) {
+            self.official_login.as_deref().unwrap_or(&self.base)
+        } else {
+            &self.base
+        }
+    }
+
+    fn reload(&mut self) {
+        self.credential = self.read(self.credential_origin());
+        if self.official_login.is_some() || !OFFICIAL_API_BASES.contains(&self.base.as_str()) {
+            return;
+        }
+        // Upgrade a named login in place, without copying tokens. An old raw
+        // token stays local to its origin. Do not guess between old accounts.
+        let origin = match &self.credential {
+            Some(c) if c.name.is_some() => self.base.clone(),
+            Some(_) => return,
+            None => {
+                let mut candidates = OFFICIAL_API_BASES.into_iter()
+                    .filter(|base| *base != self.base)
+                    .filter_map(|base| Some((base, self.read(base).filter(|c| c.name.is_some())?)));
+                let Some((base, credential)) = candidates.next() else { return };
+                if candidates.next().is_some() { return; }
+                self.credential = Some(credential);
+                base.to_owned()
+            }
+        };
+        if self.db.set_setting(OFFICIAL_LOGIN, &origin).is_ok() {
+            self.official_login = Some(origin);
+        } else {
+            self.credential = self.read(&self.base);
+        }
     }
 
     fn entry(&self, base: &str) -> AppResult<keyring::Entry> {
@@ -93,19 +136,36 @@ impl SiteAccount {
 
     pub(super) fn switch(&mut self, base: String) {
         if self.base != base {
-            self.credential = self.read(&base);
             self.base = base;
+            self.reload();
             self.revision += 1;
         }
     }
 
     pub(super) fn save(&mut self, credential: Option<SiteCredential>) -> AppResult<()> {
+        let pin = credential.is_some()
+            && self.official_login.is_none()
+            && OFFICIAL_API_BASES.contains(&self.base.as_str());
+        // Keep the slot selection after logout. Another mirror must never
+        // resurrect an older login when the user explicitly signed out.
         let _store = SITE_KEYRING.lock();
-        let entry = self.entry(&self.base)?;
+        let origin = self.credential_origin();
+        let entry = self.entry(origin)?;
+        // Never publish a slot that still contains a legacy, source-only token
+        // if Windows rejects the new credential. Keep the old value for rollback.
+        let previous = if pin {
+            match entry.get_password() {
+                Ok(raw) => Some(raw),
+                Err(keyring::Error::NoEntry) => None,
+                Err(_) => return Err(Self::storage_error()),
+            }
+        } else {
+            None
+        };
         let result = match &credential {
             Some(c) => {
                 let saved = SavedCredential {
-                    origin: self.base.clone(),
+                    origin: origin.to_owned(),
                     credential: c.clone(),
                 };
                 entry.set_password(
@@ -118,6 +178,16 @@ impl SiteAccount {
             },
         };
         result.map_err(|_| Self::storage_error())?;
+        if pin {
+            if let Err(error) = self.db.set_setting(OFFICIAL_LOGIN, &self.base) {
+                match previous {
+                    Some(raw) => entry.set_password(&raw),
+                    None => entry.delete_credential(),
+                }.map_err(|_| Self::storage_error())?;
+                return Err(error);
+            }
+            self.official_login = Some(self.base.clone());
+        }
         self.credential = credential;
         self.revision += 1;
         Ok(())
@@ -252,6 +322,75 @@ mod tests {
         matchers::{body_json, method, path},
         Mock, MockServer, ResponseTemplate,
     };
+
+    #[test]
+    fn official_login_follows_mirrors_but_requests_stay_on_the_selected_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_and_migrate(&dir.path().join("d"), &dir.path().join("c")).unwrap();
+        let provider = AsmrOneProvider::new(db.clone());
+        let original = provider.api_base();
+        let mirror = "https://api.asmr.one";
+        let custom = "https://api.asmr.one.example.org";
+        // Simulate a previous release with an account on just one mirror.
+        {
+            let account = provider.account.read();
+            let _store = SITE_KEYRING.lock();
+            account.entry(&original).unwrap().set_password(&json!({
+                "origin": original, "name": "listener", "token": "old-session"
+            }).to_string()).unwrap();
+        }
+        provider.set_api_base(mirror).unwrap();
+        assert_eq!(provider.site_account_name().as_deref(), Some("listener"));
+        assert_eq!(provider.token_for_url(mirror).as_deref(), Some("old-session"));
+        assert!(provider.token_for_url(&original).is_none());
+        assert!(provider.token_for_url(custom).is_none());
+        provider.set_api_base(custom).unwrap();
+        assert!(!provider.has_auth_token());
+        provider.set_auth_token(Some("custom-session".into())).unwrap();
+        provider.set_api_base(mirror).unwrap();
+        let reopened = AsmrOneProvider::new(db.clone());
+        assert_eq!(reopened.site_account_name().as_deref(), Some("listener"));
+        reopened.account.write().save(Some(SiteCredential {
+            name: Some("replacement".into()), token: "new-session".into(),
+        })).unwrap();
+        for base in OFFICIAL_API_BASES {
+            reopened.set_api_base(base).unwrap();
+            assert_eq!(reopened.site_account_name().as_deref(), Some("replacement"));
+            assert_eq!(reopened.token_for_url(base).as_deref(), Some("new-session"));
+        }
+        reopened.logout_site_account(&reopened.api_base()).unwrap();
+        let logged_out = AsmrOneProvider::new(db);
+        logged_out.set_api_base(&original).unwrap();
+        assert!(!logged_out.has_auth_token());
+        logged_out.set_api_base(custom).unwrap();
+        assert_eq!(logged_out.token_for_url(custom).as_deref(), Some("custom-session"));
+        logged_out.logout_site_account(custom).unwrap();
+    }
+
+    #[test]
+    fn failed_first_pin_preserves_the_existing_source_only_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_and_migrate(&dir.path().join("d"), &dir.path().join("c")).unwrap();
+        let provider = AsmrOneProvider::new(db.clone());
+        let base = provider.api_base();
+        {
+            let account = provider.account.read();
+            let _store = SITE_KEYRING.lock();
+            account.entry(&base).unwrap().set_password("original").unwrap();
+        }
+        db.with_conn(|conn| {
+            conn.execute_batch(&format!(
+                "CREATE TEMP TRIGGER reject_pin BEFORE INSERT ON app_settings
+                 WHEN NEW.key = '{OFFICIAL_LOGIN}' BEGIN SELECT RAISE(ABORT, 'test'); END;"
+            ))?;
+            Ok(())
+        }).unwrap();
+        assert!(provider.set_auth_token(Some("replacement".into())).is_err());
+        assert!(db.get_setting(OFFICIAL_LOGIN).unwrap().is_none());
+        let reopened = AsmrOneProvider::new(db);
+        assert_eq!(reopened.token_for_url(&base).as_deref(), Some("original"));
+        reopened.logout_site_account(&base).unwrap();
+    }
 
     #[test]
     fn legacy_raw_token_remains_on_the_previously_configured_source() {

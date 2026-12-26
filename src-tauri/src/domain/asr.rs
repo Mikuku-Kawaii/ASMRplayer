@@ -73,6 +73,9 @@ pub struct AsrRecord {
     pub language: String,
     pub attempts: Vec<AsrAttempt>,
     pub selected_attempt: usize,
+    /// First pass of the adjoining window for a sentence that spans two windows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuation_attempt: Option<usize>,
     pub pending_audio_review: bool,
     pub confirmed_no_speech: bool,
     pub human_confirmed: bool,

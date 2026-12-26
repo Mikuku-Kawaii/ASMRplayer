@@ -48,10 +48,20 @@ pub struct SubtitlePreferences {
     pub corrections_enabled: bool,
     pub corrections: Vec<Term>,
 }
+pub const RECOGNITION_ENGINES: [&str; 2] = ["haas_ja", "kotoba_whisper"];
+
+pub fn engine_name(engine: &str) -> AppResult<&'static str> {
+    match engine {
+        "haas_ja" => Ok("Haas-ja-v1.5"),
+        "kotoba_whisper" => Ok("Kotoba-Whisper v2.0"),
+        _ => Err(invalid("未知识别引擎，请选择 Haas 或 Kotoba")),
+    }
+}
+
 impl Default for SubtitlePreferences {
     fn default() -> Self {
         Self {
-            recognition_engine: "sensevoice".into(),
+            recognition_engine: "haas_ja".into(),
             recognition_context: true,
             rerecognition_context: "standard".into(),
             language: "ja".into(),
@@ -72,13 +82,11 @@ impl SubtitlePreferences {
         if !["standard", "extended"].contains(&self.rerecognition_context.as_str()) {
             return Err(invalid("复识别上下文选项无效"));
         }
-        if !["sensevoice", "sensevoice_fp16", "whisper", "faster_whisper", "kotoba_whisper"].contains(&self.recognition_engine.as_str())
-            || (self.recognition_engine.contains("whisper") && self.language == "yue")
-            || (self.recognition_engine == "kotoba_whisper" && !["ja","auto"].contains(&self.language.as_str())) {
-            return Err(invalid("识别引擎或语言组合无效，Whisper 请使用自动判断、日语、普通话、英语或韩语"));
+        let name = engine_name(&self.recognition_engine)?;
+        if self.language != "ja" && !(self.recognition_engine == "kotoba_whisper" && self.language == "auto") {
+            return Err(invalid(&format!("{name} 不支持当前识别语言，请选择日语")));
         }
-        if !["auto", "zh", "en", "ja", "ko", "yue"].contains(&self.language.as_str())
-            || !["faithful", "natural", "soft"].contains(&self.translation_style.as_str())
+        if !["faithful", "natural", "soft"].contains(&self.translation_style.as_str())
             || !["standard", "minimal", "soft"].contains(&self.translation_punctuation.as_str())
         {
             return Err(invalid("字幕语言或译文偏好无效"));
@@ -159,7 +167,7 @@ impl SubtitlePreferences {
         result
     }
     pub fn recognition_prompt(&self) -> String {
-        if !self.recognition_engine.contains("whisper") || !self.recognition_context { return String::new(); }
+        if self.recognition_engine != "kotoba_whisper" || !self.recognition_context { return String::new(); }
         let mut prompt = String::new();
         let mut seen = std::collections::BTreeSet::new();
         for term in self.glossary.iter().filter(|term| seen.insert(term.source.trim())) .take(32) {
@@ -195,18 +203,22 @@ impl SubtitlePreferences {
 }
 
 pub fn translation_key(settings: &RecognitionSettings) -> String {
-    let model = if settings.translation_provider == "deepseek" {
-        &settings.deepseek_model
-    } else {
-        &settings.ollama_model
+    let model = match settings.translation_provider.as_str() {
+        "deepseek" => &settings.deepseek_model,
+        "gemini" => &settings.gemini_model,
+        "openai" => &settings.openai_model,
+        _ => &settings.ollama_model,
     };
+    // Only settings sent to this provider should invalidate a refusal or cause a new cloud request.
+    let structured_cloud = settings.structured_cloud();
     let data = serde_json::json!([
         settings.translation_provider,
         model,
-        settings.ollama_url,
+        if structured_cloud { "" } else { &settings.ollama_url },
         settings.preferences.translation_style,
         settings.preferences.translation_punctuation,
-        settings.translation_options,
+        if structured_cloud { serde_json::json!({"maxTokens":settings.translation_options.max_tokens}) }
+        else { serde_json::json!(settings.translation_options) },
         settings.deepseek_prompt,
         settings.preferences.glossary,
         settings.preferences.translation_rules()
@@ -338,7 +350,7 @@ mod tests {
     #[test]
     fn terminology_candidates_are_scoped_and_never_become_replacement_rules() {
         let mut prefs = SubtitlePreferences::default();
-        prefs.recognition_engine = "whisper".into();
+        prefs.recognition_engine = "kotoba_whisper".into();
         let candidate = Term { source:"潮吹き".into(), target:"潮吹".into(), misrecognitions:vec!["塩吹き".into()], context:"只有相关语境及发音支持时才作为候选".into() };
         assert!(candidate.matches("塩吹き"));
         assert!(candidate.matches("潮吹き"));
@@ -350,7 +362,7 @@ mod tests {
         let mut doc=SubtitleDocument::new("v".into(),"sensevoice:test".into(),vec![crate::domain::SubtitleCueDto{index:7,start_ms:0,end_ms:1000,text:"塩吹き 首 塩を入れる".into()}],true);
         apply_rules(&mut doc,&prefs);
         assert_eq!(doc.original_text(&doc.original[0]),"塩吹き 首 塩を入れる");
-        prefs.recognition_engine="sensevoice_fp16".into();
+        prefs.recognition_engine="haas_ja".into();
         assert!(prefs.recognition_prompt().is_empty());
         let restored: SubtitlePreferences=serde_json::from_str(&serde_json::to_string(&prefs).unwrap()).unwrap();
         assert_eq!(restored,prefs);
@@ -374,7 +386,7 @@ mod tests {
     #[test]
     fn t1513_recognition_context_is_scoped_bounded_and_never_uses_translations() {
         let mut prefs = SubtitlePreferences::default();
-        prefs.recognition_engine = "whisper".into();
+        prefs.recognition_engine = "kotoba_whisper".into();
         prefs.glossary = vec![term("先生", "老师"), term("先輩", "前辈")];
         prefs.work_glossaries.insert("w".into(), vec![term("先輩", "学姐"), term("美咲", "美咲译名")]);
         prefs.work_glossaries.insert("other".into(), vec![term("他作品专有", "别名")]);
@@ -385,9 +397,9 @@ mod tests {
         prefs.recognition_context = false;
         assert!(prefs.for_work("w").recognition_prompt().is_empty());
         prefs.recognition_context = true;
-        prefs.recognition_engine = "sensevoice".into();
+        prefs.recognition_engine = "haas_ja".into();
         assert!(prefs.for_work("w").recognition_prompt().is_empty());
-        prefs.recognition_engine = "whisper".into();
+        prefs.recognition_engine = "kotoba_whisper".into();
         prefs.glossary = (0..100).map(|i| term(&format!("词条{i}"), "译名")).collect();
         let prompt = prefs.recognition_prompt();
         assert_eq!(prompt.lines().count(), 32);
@@ -397,7 +409,7 @@ mod tests {
         prefs.language = "yue".into();
         assert!(prefs.validate().is_err());
         let old: SubtitlePreferences = serde_json::from_str(r#"{"language":"ja"}"#).unwrap();
-        assert_eq!(old.recognition_engine, "sensevoice");
+        assert_eq!(old.recognition_engine, "haas_ja");
         assert!(old.recognition_context);
     }
 

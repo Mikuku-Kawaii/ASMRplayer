@@ -21,6 +21,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import com.asmrplayer.android.data.CatalogMetadata
 import com.asmrplayer.android.data.AndroidBackend
+import com.asmrplayer.android.data.MAX_PLAYBACK_VERSIONS
 import com.asmrplayer.android.ui.ColorPreset
 import com.asmrplayer.android.ui.DEFAULT_APPEARANCE_MODE
 import com.asmrplayer.android.ui.DEFAULT_COLOR_PRESET
@@ -83,7 +84,11 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     val syncStatus = syncStatusMutable.asStateFlow()
     private var announcedResume: String? = null
     private val foreground = MutableStateFlow(true)
-    fun setForeground(visible: Boolean) { foreground.value = visible }
+    internal val floatingSubtitles = AndroidBackend.get(application).floatingSubtitles
+    fun setForeground(visible: Boolean) {
+        foreground.value = visible
+        floatingSubtitles.setForeground(visible)
+    }
     private var soundDirty = true
     private var sessionDirty = true
     private val feedbackChannel = kotlinx.coroutines.channels.Channel<UiFeedback>(kotlinx.coroutines.channels.Channel.UNLIMITED)
@@ -113,7 +118,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     val maintenance = MaintenanceTools(application, viewModelScope) {
         check(send(LibraryPlayback.SAVE_SESSION, Bundle.EMPTY).resultCode == SessionResult.RESULT_SUCCESS)
     }
-    val online = OnlineTools(application, viewModelScope, enqueue=::enqueue, feedback=::feedback, playlist=::choosePlaylist, collection=::chooseWork, play=::playGroup)
+    internal val workOrders = com.asmrplayer.android.data.WorkOrderStore(application)
+    val online = OnlineTools(application, viewModelScope, enqueue=::enqueue, feedback=::feedback, playlist=::choosePlaylist, collection=::chooseWork, workQueue=::workQueue, play=::playGroup)
     private val sessionMutex = Mutex()
     private val mainExecutor = ContextCompat.getMainExecutor(application)
     private val connection = MediaController.Builder(application, SessionToken(application, ComponentName(application, PlaybackService::class.java)))
@@ -182,6 +188,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             filePreferences = com.asmrplayer.android.data.FilePreferences(
                 com.asmrplayer.android.data.EffectPreference.from(filePreferencesStore.getString("effects", null)),
                 com.asmrplayer.android.data.AudioFormatPreference.from(filePreferencesStore.getString("format", null)),
+                com.asmrplayer.android.data.ContinuationMode.from(filePreferencesStore.getString("continuation", null)),
+                filePreferencesStore.getBoolean("includeBonus", false),
             )) }
         viewModelScope.launch {
             screenState.map { current ->
@@ -392,6 +400,12 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     fun playVersion(id: String) = playVersions(listOf(id))
     fun repeat(mode: Int) { if (mode in 0..2) playbackOrder(PlaybackOrder.from(mode,false)) }
     fun playbackOrder(order:PlaybackOrder) { controller?.let { it.repeatMode=order.repeatMode;it.shuffleModeEnabled=order.shuffle } }
+    internal fun workQueue(versions: List<com.asmrplayer.android.data.VersionDetail>): List<String> {
+        val first = versions.firstOrNull { it.available } ?: return emptyList()
+        val prefs = screenState.value.filePreferences
+        val edits = workOrders.read(first.workId)
+        return com.asmrplayer.android.data.FolderSequence.plan(versions, prefs, edits).ids
+    }
     fun playGroup(ids: List<String>, fromStart: Boolean = false, startVersion:String?=null) = playVersionsAt(ids, if(fromStart) 0 else null,ids.indexOf(startVersion).coerceAtLeast(0))
     fun playSaved(group: com.asmrplayer.android.data.QueueGroup, append: Boolean = false, start: String? = null) {
         val prefs = screenState.value.filePreferences
@@ -403,6 +417,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
     fun enqueue(ids: List<String>, next: Boolean = false) {
         if(ids.isEmpty()) return
+        if (ids.size > MAX_PLAYBACK_VERSIONS) { feedback("一次最多加入 $MAX_PLAYBACK_VERSIONS 轨，请在播放顺序中减少目录。"); return }
         toolCommand(LibraryPlayback.ENQUEUE, Bundle().apply {
             putStringArrayList("versionIds", ArrayList(ids)); putBoolean("next", next)
         }, if(next) "已设为下一首播放。" else "已加入队列。")
@@ -411,6 +426,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     fun playBookmark(versionId: String, positionMs: Long) = playVersionsAt(listOf(versionId), positionMs)
     private fun playVersionsAt(ids: List<String>, positionMs: Long?, index:Int=0) {
         if (ids.isEmpty()) { showError("没有可用音轨，请重新授权或扫描作品目录。"); return }
+        if (ids.size > MAX_PLAYBACK_VERSIONS) { showError("一次最多播放 $MAX_PLAYBACK_VERSIONS 轨，请在播放顺序中减少目录。"); return }
         val generation = ++openGeneration
         mutable.update { it.copy(opening = true, error = null) }
         viewModelScope.launch {
@@ -496,7 +512,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     suspend fun prepareUpdate() = AndroidBackend.get(getApplication()).updates.prepareInstall(controller ?: connection.awaitResult())
     fun setTheme(value: String) { appearance.edit().putString("theme", value).apply(); mutable.update { it.copy(theme = value) } }
     fun setFilePreferences(value: com.asmrplayer.android.data.FilePreferences) {
-        filePreferencesStore.edit().putString("effects", value.effects.key).putString("format", value.format.key).apply()
+        filePreferencesStore.edit().putString("effects", value.effects.key).putString("format", value.format.key)
+            .putString("continuation", value.continuation.key).putBoolean("includeBonus", value.includeBonus).apply()
         mutable.update { it.copy(filePreferences = value) }
     }
     fun setLowEffects(value: Boolean) { appearance.edit().putBoolean("lowEffects", value).apply(); mutable.update { it.copy(lowEffects = value) } }

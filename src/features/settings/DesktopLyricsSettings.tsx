@@ -1,3 +1,4 @@
+import { SettingsDisclosure } from "./SettingsDisclosure";
 import { SettingsSaveNote } from "./SettingsSaveNote";
 import { HelpHint } from "../../components/HelpHint";
 import { ErrorNotice } from "../../components/ErrorNotice";
@@ -38,10 +39,12 @@ export function DesktopLyricsSettings() {
           })}
         </div>
       </div>
+      <SettingsDisclosure title="歌词外观" description="字体、颜色和背景">
       <div className="settings-row"><label htmlFor="lyrics-size">字幕字号</label><LyricsRange id="lyrics-size" min={20} max={64} step={2} value={s?.fontSize ?? 32} disabled={!s || busy} format={n => `${n} px`} commit={n => void update({ fontSize: n })} /></div>
       <div className="settings-row"><span className="setting-label-help"><label htmlFor="lyrics-font">字幕字体</label><HelpHint label={"字幕字体"} text={<>未安装的字体会自动使用备用字体。</>} /></span><Select id="lyrics-font" value={s?.fontFamily ?? "system"} disabled={!s || busy} options={lyricsFonts} onValueChange={fontFamily => void update({ fontFamily: fontFamily as NonNullable<typeof s>["fontFamily"] })} /></div>
       <div className="settings-row"><label htmlFor="lyrics-color">字幕颜色</label><Select id="lyrics-color" value={s?.color ?? "lavender"} disabled={!s || busy} options={[{ value:"lavender",label:"薰衣草紫" },{ value:"white",label:"柔白" },{ value:"amber",label:"暖金" }]} onValueChange={color => void update({ color: color as NonNullable<typeof s>["color"] })} /></div>
       <div className="settings-row"><label htmlFor="lyrics-opacity">背景不透明度</label><LyricsRange id="lyrics-opacity" min={0} max={0.8} step={0.05} value={s?.backgroundOpacity ?? 0.25} disabled={!s || busy || !s.backgroundEnabled} format={n => `${Math.round(n * 100)}%`} commit={n => void update({ backgroundOpacity: n })} /></div>
+      </SettingsDisclosure>
       <div className="settings-row"><span>歌词位置</span><button className="btn btn-secondary btn-sm" type="button" disabled={!s || busy || s.locked} onClick={() => void callCommand("desktop_lyrics_reset_position").then(() => setError("")).catch(e => setError(normalizeAppError(e).message))}><RotateCcw size={14} /><span className="ui-icon-label">恢复原位</span></button></div>
       {error && <ErrorNotice message={error} />}
     </div>

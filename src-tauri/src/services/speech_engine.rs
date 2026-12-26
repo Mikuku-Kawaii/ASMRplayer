@@ -1,11 +1,11 @@
 //! T1513: bounded analysis audio, isolated from the audible playback handle/DSP.
-use super::speech_segments::{RecognitionResult, CHUNK_MS};
+use super::speech_segments::CHUNK_MS;
 use crate::{
     domain::{AppError, AppResult, ErrorCode},
     player::libmpv_ffi::*,
 };
 use std::{
-    ffi::{c_char, c_void, CStr, CString},
+    ffi::{c_void, CString},
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
@@ -35,96 +35,6 @@ fn cstring(value: &str) -> AppResult<CString> {
     CString::new(value).map_err(|_| error("音源或模型路径包含无效字符"))
 }
 
-#[cfg(windows)]
-extern "C" {
-    fn asmr_sv_create(
-        dll: *const u16,
-        model: *const c_char,
-        tokens: *const c_char,
-        language: *const c_char,
-        provider: *const c_char,
-    ) -> *mut c_void;
-    fn asmr_sv_decode(engine: *mut c_void, samples: *const f32, count: i32) -> *mut c_char;
-    fn asmr_sv_free_text(text: *mut c_char);
-    fn asmr_sv_destroy(engine: *mut c_void);
-}
-pub struct SenseVoice {
-    handle: *mut c_void,
-}
-impl SenseVoice {
-    pub fn new(runtime: &Path, model: &Path, language: &str) -> AppResult<Self> {
-        Self::with_provider(runtime, model, language, "model.int8.onnx", "cpu")
-    }
-    pub(super) fn with_provider(
-        runtime: &Path,
-        model: &Path,
-        language: &str,
-        filename: &str,
-        provider: &str,
-    ) -> AppResult<Self> {
-        #[cfg(windows)]
-        {
-            use std::os::windows::ffi::OsStrExt;
-            let dll: Vec<u16> = runtime
-                .join("sherpa-onnx-c-api.dll")
-                .as_os_str()
-                .encode_wide()
-                .chain(Some(0))
-                .collect();
-            let model_file = cstring(&model.join(filename).to_string_lossy())?;
-            let tokens = cstring(&model.join("tokens.txt").to_string_lossy())?;
-            let language = cstring(language)?;
-            let provider = cstring(provider)?;
-            let handle = unsafe {
-                asmr_sv_create(
-                    dll.as_ptr(),
-                    model_file.as_ptr(),
-                    tokens.as_ptr(),
-                    language.as_ptr(),
-                    provider.as_ptr(),
-                )
-            };
-            if handle.is_null() {
-                return Err(error(
-                    "SenseVoice 初始化失败，请在识别与翻译设置中检查模型及 1.12.20 运行库",
-                ));
-            }
-            Ok(Self { handle })
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = (runtime, model, language, filename, provider);
-            Err(error("当前识别运行库仅支持 Windows x64"))
-        }
-    }
-    pub fn transcribe(&mut self, samples: &[f32]) -> AppResult<RecognitionResult> {
-        if samples.is_empty() || samples.len() > 20 * 16000 {
-            return Err(error("识别音频片段长度无效"));
-        }
-        #[cfg(windows)]
-        unsafe {
-            let result = asmr_sv_decode(self.handle, samples.as_ptr(), samples.len() as i32);
-            if result.is_null() {
-                return Err(error("SenseVoice 未返回识别结果"));
-            }
-            let text = CStr::from_ptr(result).to_string_lossy().into_owned();
-            asmr_sv_free_text(result);
-            serde_json::from_str(&text).map_err(|_| error("SenseVoice 返回的识别结果格式无效"))
-        }
-        #[cfg(not(windows))]
-        {
-            Err(error("当前识别运行库仅支持 Windows x64"))
-        }
-    }
-}
-impl Drop for SenseVoice {
-    fn drop(&mut self) {
-        #[cfg(windows)]
-        unsafe {
-            asmr_sv_destroy(self.handle);
-        }
-    }
-}
 pub fn clean_text(text: &str) -> String {
     let mut remaining = text;
     let mut result = String::new();
@@ -314,6 +224,19 @@ pub fn decode_chunk(
     output: &Path,
     cancel: &AtomicBool,
 ) -> AppResult<Vec<f32>> {
+    decode_samples(uri, headers, start_ms, length_ms, output, cancel, false)
+}
+
+/// Keep both channels for level detection, including opposite-phase recordings.
+/// Only local paths (including bounded, temporary stream prefixes) enter here.
+pub(super) fn decode_level_preview(path: &Path, output: &Path, cancel: &AtomicBool) -> AppResult<Vec<f32>> {
+    decode_samples(&path.to_string_lossy(), &[], 0, 6000, output, cancel, true)
+}
+
+fn decode_samples(
+    uri: &str, headers: &[(String, String)], start_ms: i64, length_ms: i64,
+    output: &Path, cancel: &AtomicBool, preview: bool,
+) -> AppResult<Vec<f32>> {
     if cancel.load(Ordering::SeqCst) {
         return Err(error("已取消识别"));
     }
@@ -324,7 +247,8 @@ pub fn decode_chunk(
         return Err(error("无法创建独立音频分析实例"));
     }
     let instance = AnalysisHandle { api, handle };
-    let options = [
+    let channels = if preview { 2 } else { 1 };
+    let mut options = vec![
         ("config", "no".into()),
         ("load-scripts", "no".into()),
         ("terminal", "no".into()),
@@ -336,7 +260,7 @@ pub fn decode_chunk(
         ("ao-pcm-file", output.to_string_lossy().into_owned()),
         ("audio-format", "float".into()),
         ("audio-samplerate", "16000".into()),
-        ("audio-channels", "mono".into()),
+        ("audio-channels", if preview { "stereo" } else { "mono" }.into()),
         ("volume", "100".into()),
         ("replaygain", "no".into()),
         ("idle", "yes".into()),
@@ -344,6 +268,15 @@ pub fn decode_chunk(
         ("length", format!("{:.3}", length_ms as f64 / 1000.0)),
         ("network-timeout", "20".into()),
     ];
+    if preview {
+        options.extend([
+            ("access-references", "no".into()),
+            ("audio-file-auto", "no".into()),
+            ("sub-auto", "no".into()),
+            ("cache", "no".into()),
+            ("demuxer-max-bytes", "512KiB".into()),
+        ]);
+    }
     for (name, value) in options {
         let name = cstring(name)?;
         let value = cstring(&value)?;
@@ -379,7 +312,7 @@ pub fn decode_chunk(
     if unsafe { (api.mpv_command)(handle, args.as_ptr()) } < 0 {
         return Err(error("无法打开识别音源"));
     }
-    let deadline = Instant::now() + Duration::from_secs(90);
+    let deadline = Instant::now() + Duration::from_secs(if preview { 6 } else { 90 });
     loop {
         if cancel.load(Ordering::SeqCst) {
             return Err(error("已取消识别"));
@@ -397,15 +330,19 @@ pub fn decode_chunk(
         }
     }
     drop(instance); // flush PCM before reading it
+    let max_bytes = ((length_ms + 1000) * 16 * 4 * channels) as u64;
+    if std::fs::metadata(output).map_err(|_| error("无法读取分析音频"))?.len() > max_bytes {
+        return Err(error("分析音频长度无效"));
+    }
     let bytes = std::fs::read(output).map_err(|_| error("无法读取分析音频"))?;
     // Allow up to one second of decoder frame padding, then trim to the request.
-    if bytes.len() % 4 != 0 || bytes.len() > ((MAX_ANALYSIS_MS + 1000) * 16 * 4) as usize {
+    if bytes.len() % (4 * channels as usize) != 0 || bytes.len() > max_bytes as usize {
         return Err(error("分析音频格式或长度无效"));
     }
     Ok(bytes
         .chunks_exact(4)
         .map(|s| f32::from_le_bytes(s.try_into().unwrap()))
-        .take((length_ms * 16) as usize)
+        .take((length_ms * 16 * channels) as usize)
         .collect())
 }
 

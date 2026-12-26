@@ -27,7 +27,13 @@ internal class KWeighting(private val rate: Int, private val channels: Int) {
 }
 
 data class LoudnessMeasurement(val lufs: Double?, val peak: Double, val frames: Long) {
-    fun gainDb(target: Double, maxBoost: Double): Double = lufs?.let { (target-it).coerceIn(-36.0, maxBoost) } ?: 0.0
+    fun gainDb(target: Double, maxBoost: Double): Double = lufs?.takeIf { it > -50.0 }
+        ?.let { (target-it).coerceIn(-36.0, maxBoost) } ?: 0.0
+
+    // A brief intro is less representative than a full scan. Don't chase silence or a fade-in.
+    fun previewGainDb(target: Double, maxBoost: Double): Double =
+        if (lufs == null || lufs < -40.0) 0.0
+        else (target-lufs).coerceIn(-6.0, min(3.0, maxBoost))
 }
 
 /** 400 ms blocks / 100 ms hops; -70 LUFS absolute and -10 LU relative gates.
@@ -75,30 +81,57 @@ class IntegratedLoudness(private val rate: Int, private val channels: Int) {
     }
 }
 
-/** Linked, gated leveler. Silence/very quiet material is never chased upwards.
- * Detects before tone processing; all channels receive exactly the same gain. */
+/** Net gain, including track matching. The noise gate sees the unamplified input.
+ * The default neutral range is -26 .. -17. Track matching alone keeps its full
+ * correction, while using both modes gives local dynamics priority. */
+internal fun listeningGainDb(lu: Double, config: DspConfig, normalizationDb: Double): Double {
+    if (config.bypass || (!config.leveler && !config.normalize)) return 0.0
+    val track = when {
+        !config.normalize -> 0.0
+        config.leveler -> normalizationDb.coerceIn(-3.0, 3.0)
+        else -> normalizationDb
+    }
+    val delta = lu + track - config.targetLufs
+    val correction = when {
+        !config.leveler -> 0.0
+        delta > 6.0 -> -min(12.0, (delta - 6.0) * 0.75)
+        delta < -3.0 -> min(config.maxBoostDb, (-3.0 - delta) * 0.6)
+        else -> 0.0
+    }
+    val net = min(config.maxBoostDb, track + correction)
+    return if (net <= 0.0) net else net * ((lu + 50.0) / 10.0).coerceIn(0.0, 1.0)
+}
+
+/** One envelope for both ears. Short blocks let the first quiet word recover
+ * without waiting for a previous loud event to leave a 400 ms meter window. */
 internal class LoudnessLeveler(private val rate: Int, channels: Int) {
     private val weighting = KWeighting(rate, channels)
-    private val window = DoubleArray(max(1, (rate*0.4).roundToInt()))
-    private var at = 0; private var filled = 0; private var sum = 0.0
+    private val block = (rate * 0.01).roundToInt()
     private var blockEnergy = 0.0
     private var target = 0.0
     private var tick = 0
-    private val attack = 1-exp(-1.0/(rate*0.08))
-    private val release = 1-exp(-1.0/(rate*1.5))
+    private val attack = 1-exp(-1.0/(rate*0.006))
+    private val recovery = 1-exp(-1.0/(rate*0.055))
+    private val lift = 1-exp(-1.0/(rate*0.12))
     var gainDb = 0.0; private set
     fun detect(sample: Double, channel: Int) { val y = weighting.sample(sample, channel); blockEnergy += y*y }
     fun frame(config: DspConfig, normalizationDb: Double): Double {
-        sum += blockEnergy - window[at]; window[at] = blockEnergy; blockEnergy = 0.0
-        at = (at+1) % window.size; filled = min(filled+1, window.size)
-        if (++tick >= max(1, rate/100)) {
+        if (++tick >= block) {
+            val lu = -0.691 + 10*log10(max(blockEnergy / tick, 1e-30))
+            target = listeningGainDb(lu, config, normalizationDb)
+            blockEnergy = 0.0
             tick = 0
-            val lu = -0.691 + 10*log10(max(sum/filled, 1e-30))
-            // Half correction retains some intended dynamics; max boost includes track normalization.
-            target = if (!config.leveler || config.bypass || filled < window.size || lu < -50) 0.0
-                else ((config.targetLufs - lu - normalizationDb)*0.5).coerceIn(-24.0, max(0.0, config.maxBoostDb-normalizationDb))
         }
-        gainDb += (target-gainDb)*(if (target < gainDb) attack else release)
-        return if (config.leveler && !config.bypass) 10.0.pow(gainDb/20) else 1.0
+        if (config.bypass || (!config.leveler && !config.normalize)) {
+            gainDb = 0.0
+            return 1.0
+        }
+        val smoothing = when {
+            target < gainDb -> attack
+            gainDb < 0.0 -> recovery
+            else -> lift
+        }
+        gainDb += (target-gainDb)*smoothing
+        return 10.0.pow(gainDb/20)
     }
 }

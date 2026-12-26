@@ -51,6 +51,33 @@ class LoudnessTest {
         val noise = tone(3, 1e-5)
         assertArrayEquals(noise, render(noise, DspConfig(highPass = false, leveler = true)), 1e-7f)
     }
+    @Test fun neutralSpeechAndQuietWordImmediatelyAfterLoudSound() {
+        fun part(db: Double) = tone(1, 10.0.pow(db/20))
+        val input = part(-18.0) + part(-10.0) + part(-32.0) + part(-60.0)
+        val output = render(input, DspConfig(highPass = false, leveler = true))
+        fun gain(start: Double, end: Double): Double {
+            val a = (start*rate*2).toInt(); val b = (end*rate*2).toInt()
+            return 20*log10(rms(output,a,b)/rms(input,a,b))
+        }
+        assertEquals(0.0, gain(0.2,0.9), 0.05)
+        assertTrue(gain(1.1,1.9) in -6.0..-4.5)
+        assertTrue(gain(2.1,2.4) > 1.5)
+        assertTrue(gain(2.7,2.9) in 3.4..3.8)
+        assertEquals(0.0, gain(3.08,3.9), 0.01)
+    }
+
+    @Test fun bothModesShareNoiseGateAndBoostBudget() {
+        val cfg = DspConfig(leveler = true, normalize = true)
+        assertEquals(0.0, listeningGainDb(-55.0, cfg, 6.0), 0.0)
+        assertEquals(0.0, listeningGainDb(-55.0, cfg.copy(leveler=false), 6.0), 0.0)
+        assertTrue(listeningGainDb(-45.0, cfg, 6.0) in 0.0..3.0)
+        assertTrue(listeningGainDb(-39.0, cfg, 6.0) in 3.0..6.0)
+        assertTrue(listeningGainDb(-32.0, cfg, -12.0) > 0.0)
+        assertEquals(0.0, listeningGainDb(-32.0, cfg.copy(maxBoostDb=0.0), 0.0), 0.0)
+        assertEquals(0.0, LoudnessMeasurement(-54.0, 0.001, 48000).previewGainDb(-23.0,6.0), 0.0)
+        assertEquals(3.0, LoudnessMeasurement(-32.0, 0.02, 48000).previewGainDb(-23.0,6.0), 0.0)
+        assertEquals(-6.0, LoudnessMeasurement(-10.0, 0.4, 48000).previewGainDb(-23.0,6.0), 0.0)
+    }
     @Test fun optionalModesAreIndependentAndBypassIsExactEvenWithBothEnabled() {
         val input = tone(1, 0.1)
         assertArrayEquals(input, render(input, DspConfig(bypass = true, normalize = true, leveler = true), 12.0), 0f)

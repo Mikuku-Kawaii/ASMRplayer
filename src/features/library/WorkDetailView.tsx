@@ -1,10 +1,9 @@
-import { MemberPicker } from "../player/PlaylistDrawer";
+import { WorkCardTags } from "../../components/WorkCardTags";
+import { useDisclosureMotion } from "../../components/useSurfaceMotion";
+import { ListenButton } from "./ListenButton";
+import { WorkTrackList } from "./WorkTrackList";
 import { requestPlaylist } from "../player/playlists";
-import { PlaylistMenuItem } from "../player/PlaylistPicker";
 import { ErrorNotice } from "../../components/ErrorNotice";
-import { ContextMenu } from "../../components/ContextMenu";
-import { SubtitleActionButtons, useSubtitleActions } from "../player/useSubtitleActions";
-import { SubtitleSyncDialog } from "../player/SubtitleSyncDialog";
 import { Select } from "../../components/Select";
 import { WorkContentBadges } from "../../components/WorkContentBadges";
 import { WorkRatingSelect } from "./WorkRatingSelect";
@@ -12,22 +11,16 @@ import { ContentDialog } from "../../components/ContentDialog";
 import React, { useEffect, useState, useCallback, useRef } from "react";
 import {
   ArrowLeft,
-  Play,
   Plus,
   Download,
   Bookmark,
   Heart,
-  Flag,
   RefreshCw,
   Edit3,
-  FolderTree,
-  HardDrive,
-  Radio,
-  CheckCircle2,
   Link2,
   RotateCcw,
-  ChevronDown,
   ChevronRight,
+  SlidersHorizontal,
   X,
   LoaderCircle,
 } from "lucide-react";
@@ -49,7 +42,9 @@ import { CopyRjBadge } from "./CopyRjBadge";
 import { defaultFilePreferences, normalizeFilePreferences, preferredDirectory, preferredDirectoryOrder, resumeDirectory, type FilePreferences } from "./filePreferences";
 
 interface WorkDetailViewProps {
+  sourceLabel?: string;
   focusVersionId?: string;
+  playback?: PlaybackSnapshot;
   workId: string;
   online?: boolean;
   onBack: () => void;
@@ -57,6 +52,24 @@ interface WorkDetailViewProps {
   onOpenDownloads: () => void;
   onSearchKeyword?: (keyword: string) => void;
   onError: (err: AppError) => void;
+}
+
+function DetailTitle({ value }: { value: string }) {
+  const { ref, expanded: open, toggle } = useDisclosureMotion();
+  const [overflow, setOverflow] = useState(false);
+  React.useLayoutEffect(() => {
+    const text = ref.current!.firstElementChild as HTMLElement;
+    const check = () => setOverflow(text.scrollHeight > parseFloat(getComputedStyle(text).lineHeight) * 2 + 1);
+    check();
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(check);
+    observer?.observe(text);
+    return () => observer?.disconnect();
+  }, [ref, value]);
+  return <div className="detail-text" ref={ref} data-open={open}>
+    <h2 title={value}>{value}</h2>
+    {(overflow || open) && <button type="button" className="link-btn" aria-expanded={open}
+      onClick={toggle}>{open ? "收起标题" : "展开标题"}</button>}
+  </div>;
 }
 
 export function WorkDetailView(props: WorkDetailViewProps) {
@@ -102,7 +115,9 @@ const WorkDetailContent: React.FC<WorkDetailViewProps & { initialDetail: WorkDet
   workId,
   initialDetail,
   filePreferences,
+  playback,
   focusVersionId,
+  sourceLabel,
   onBack,
   onSnapshotChange,
   onOpenDownloads,
@@ -111,18 +126,35 @@ const WorkDetailContent: React.FC<WorkDetailViewProps & { initialDetail: WorkDet
 }) => {
   const [detail, setDetail] = useState<WorkDetailDto | null>(initialDetail);
   const [loading, setLoading] = useState(false);
-  const subtitleActions = useSubtitleActions(detail?.tracks.flatMap(track => track.versions.map(version => version.id)) ?? []);
-  const [syncVersions, setSyncVersions] = useState<string[] | null>(null);
-  const [pickingTracks, setPickingTracks] = useState(false);
-  const [trackMenu, setTrackMenu] = useState<{ x: number; y: number; id: string } | null>(null);
-  useEffect(() => { setTrackMenu(null); setSyncVersions(null); }, [workId]);
   const [selectedGroupPath, setSelectedGroupPath] = useState(() => preferredDirectory(initialDetail.directoryGroups, filePreferences, resumeDirectory(initialDetail.tracks, initialDetail.lastVersionId)));
+  const explicitDirectory = useRef(false);
   const [startingPlayback, setStartingPlayback] = useState(false);
-  const [isDirCollapsed, setIsDirCollapsed] = useState<boolean>(true);
   const [visibleTrackLimit, setVisibleTrackLimit] = useState<number>(100);
   const lastInitWorkIdRef = useRef<string | null>(null);
 
   // Override modal state
+  const [coverFailed, setCoverFailed] = useState<string>();
+  const voices = useDisclosureMotion();
+  const tags = useDisclosureMotion();
+  const [manageOpen, setManageOpen] = useState(false);
+  const management = useRef<HTMLDivElement>(null);
+  const manageButton = useRef<HTMLButtonElement>(null);
+  const closeManagement = () => {
+    setManageOpen(false);
+    manageButton.current?.focus({ preventScroll: true });
+  };
+  useEffect(() => {
+    if (!manageOpen) return;
+    const outside = (event: Event) => {
+      if (!management.current?.contains(event.target as Node)) setManageOpen(false);
+    };
+    document.addEventListener("pointerdown", outside);
+    document.addEventListener("focusin", outside);
+    return () => {
+      document.removeEventListener("pointerdown", outside);
+      document.removeEventListener("focusin", outside);
+    };
+  }, [manageOpen]);
   const [editingOverrides, setEditingOverrides] = useState(false);
   const [ovTitle, setOvTitle] = useState("");
   const [ovCircle, setOvCircle] = useState("");
@@ -162,8 +194,8 @@ const WorkDetailContent: React.FC<WorkDetailViewProps & { initialDetail: WorkDet
         const bestGroup = preferredDirectory(d.directoryGroups, filePreferences, resumeDirectory(d.tracks, d.lastVersionId));
         if (lastInitWorkIdRef.current !== workId) {
           lastInitWorkIdRef.current = workId;
+          explicitDirectory.current = false;
           setSelectedGroupPath(bestGroup);
-          setIsDirCollapsed(true);
         } else {
           setSelectedGroupPath((prev) =>
             d.directoryGroups.some((g) => g.groupPath === prev)
@@ -174,7 +206,6 @@ const WorkDetailContent: React.FC<WorkDetailViewProps & { initialDetail: WorkDet
       } else {
         lastInitWorkIdRef.current = workId;
         setSelectedGroupPath("");
-        setIsDirCollapsed(true);
       }
   }, [workId, filePreferences]);
 
@@ -266,7 +297,9 @@ const WorkDetailContent: React.FC<WorkDetailViewProps & { initialDetail: WorkDet
     if (startingPlayback) return;
     setStartingPlayback(true);
     try {
-      const snap = await callCommand<PlaybackSnapshot>("play_work", {
+      const snap = explicitDirectory.current ? await callCommand<PlaybackSnapshot>("play_directory_group", {
+        workId, groupPath: selectedGroupPath, fromStart, startVersionId: null,
+      }) : await callCommand<PlaybackSnapshot>("play_work", {
         workId, fromStart,
         groupPath: fromStart || !detail?.lastVersionId ? selectedGroupPath : null,
       });
@@ -498,6 +531,16 @@ const WorkDetailContent: React.FC<WorkDetailViewProps & { initialDetail: WorkDet
     }
   };
 
+  const groups = React.useMemo(() => preferredDirectoryOrder(detail?.directoryGroups ?? [], filePreferences),
+    [detail?.directoryGroups, filePreferences]);
+  const lastVersion = React.useMemo(() => {
+    if (!detail?.lastVersionId) return;
+    for (const track of detail.tracks) {
+      const version = track.versions.find(v => v.id === detail.lastVersionId);
+      if (version) return version;
+    }
+  }, [detail]);
+
   if (loading || !detail) {
     return (
       <div className="page-container">
@@ -514,12 +557,6 @@ const WorkDetailContent: React.FC<WorkDetailViewProps & { initialDetail: WorkDet
   const activeGroup = detail.directoryGroups.find(
     (g) => g.groupPath === selectedGroupPath
   );
-  const filteredTracks = activeGroup
-    ? detail.tracks.filter((t) => t.logicalDirPath === selectedGroupPath)
-    : detail.tracks;
-
-  const groupVersionIds = [...new Set(filteredTracks.flatMap(track => track.versions.map(version => version.id)))];
-
   // 在线作品即使音频已下载，仍可下载封面、字幕和文档。
   const isLocalWork = detail.tracks.some((t) =>
     t.versions.some((v) =>
@@ -533,6 +570,13 @@ const WorkDetailContent: React.FC<WorkDetailViewProps & { initialDetail: WorkDet
         v.sources.some((s) => s.sourceKind === "online_provider")
     )
   );
+
+  const canResume = detail.lastVersionId && !lastVersion?.completed;
+  const current = playback && playback.currentVersionId === detail.lastVersionId &&
+    (!playback.currentWorkId || playback.currentWorkId === detail.id) &&
+    (playback.state === "playing" || playback.state === "paused") ? playback : undefined;
+  const positionMs = current?.positionMs ?? detail.lastPositionMs ?? lastVersion?.positionMs ?? 0;
+  const durationMs = current?.durationMs || lastVersion?.durationMs;
 
   const canDownloadOnline =
     !isLocalWork &&
@@ -550,109 +594,108 @@ const WorkDetailContent: React.FC<WorkDetailViewProps & { initialDetail: WorkDet
   return (
     <div className="page-container work-detail-page">
       <div className="detail-top-bar">
-        <button type="button" className="btn btn-ghost btn-sm" onClick={onBack}>
-          <ArrowLeft size={16} />
-          <span>返回</span>
+        <button type="button" className="btn btn-ghost btn-sm detail-back" onClick={onBack}
+          aria-label={sourceLabel ? "返回" + sourceLabel : "返回"}>
+          <ArrowLeft size={16} aria-hidden="true" />
+          <span>{sourceLabel || "返回"}</span>
         </button>
+        <span className="detail-origin" aria-current="page"><ChevronRight size={13} aria-hidden="true" />作品详情</span>
+        <div ref={management} className="detail-management" onKeyDown={event => {
+          if (event.key === "Escape" && manageOpen) {
+            event.preventDefault(); event.stopPropagation(); closeManagement();
+          }
+        }}>
+          <button ref={manageButton} type="button" className="btn btn-ghost btn-sm" aria-expanded={manageOpen}
+            onClick={() => setManageOpen(!manageOpen)}><SlidersHorizontal size={16} aria-hidden="true" />管理作品</button>
+          {manageOpen && <div className="detail-top-actions" role="group" aria-label="作品管理操作">
+            {!detail.rjCode && !detail.onlineSources.length && (
+              <label className="detail-work-code">
+                作品编号
+                <input
+                  type="text"
+                  className="input-text input-sm"
+                  placeholder="RJ、VJ、BJ 编号或站内 ID"
+                  value={workCodeInput}
+                  onChange={(e) => setWorkCodeInput(e.target.value)}
+                />
+              </label>
+            )}
 
-        <div className="detail-top-actions">
-          {!detail.rjCode && !detail.onlineSources.length && (
-            <label className="detail-work-code">
-              作品编号
-              <input
-                type="text"
-                className="input-text input-sm"
-                placeholder="RJ、VJ、BJ 编号或站内 ID"
-                value={workCodeInput}
-                onChange={(e) => setWorkCodeInput(e.target.value)}
-              />
-            </label>
-          )}
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              disabled={syncingMeta || !sourceInput}
+              onClick={() => { closeManagement(); void handleSyncFromAsmrOne(true); }}
+              title="从 asmr.one 同步标题、封面、社团、CV、标签与 R18 分级"
+            >
+              <RefreshCw size={15} />
+              <span>同步元数据</span>
+            </button>
 
-          <button
-            type="button"
-            className="btn btn-ghost btn-sm"
-            disabled={syncingMeta || !sourceInput}
-            onClick={() => void handleSyncFromAsmrOne(true)}
-            title="从 asmr.one 同步标题、封面、社团、CV、标签与 R18 分级"
-          >
-            <RefreshCw size={15} />
-            <span>同步元数据</span>
-          </button>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              disabled={fetchingSubs}
+              onClick={() => { closeManagement(); void handleFetchOnlineSubtitles(); }}
+              title="检索云端字幕或扫描本地字幕 (.lrc/.srt/.vtt)"
+            >
+              <RefreshCw size={15} />
+              <span>抓取字幕 ({detail.attachments.length})</span>
+            </button>
 
-          <button
-            type="button"
-            className="btn btn-ghost btn-sm"
-            disabled={fetchingSubs}
-            onClick={() => void handleFetchOnlineSubtitles()}
-            title="检索云端字幕或扫描本地字幕 (.lrc/.srt/.vtt)"
-          >
-            <RefreshCw size={15} />
-            <span>抓取字幕 ({detail.attachments.length})</span>
-          </button>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => { closeManagement(); setEditingOverrides(true); }}
+            >
+              <Edit3 size={15} />
+              <span>编辑元数据</span>
+            </button>
 
-          <button
-            type="button"
-            className="btn btn-ghost btn-sm"
-            onClick={() => setEditingOverrides((v) => !v)}
-          >
-            <Edit3 size={15} />
-            <span>编辑元数据</span>
-          </button>
-
-          <button
-            type="button"
-            className="btn btn-ghost btn-sm"
-            onClick={() => {
-              setShowAssocPanel((v) => !v);
-              void handleLoadAssocHistory();
-            }}
-          >
-            <Link2 size={15} />
-            <span>关联与撤销</span>
-          </button>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => {
+                closeManagement();
+                setShowAssocPanel(true);
+                void handleLoadAssocHistory();
+              }}
+            >
+              <Link2 size={15} />
+              <span>关联与撤销</span>
+            </button>
+          </div>}
         </div>
       </div>
 
       <section className="detail-hero-card">
         <div className="detail-hero-layout">
-          {detail.coverRef && (
+          {detail.coverRef && coverFailed !== detail.coverRef && (
             <div className="detail-cover-wrap">
               <img
                 src={detail.coverRef}
                 alt={detail.title}
                 className="detail-cover-img"
                 referrerPolicy="no-referrer"
-                onError={(e) => {
-                  (e.currentTarget.parentElement as HTMLElement).style.display =
-                    "none";
-                }}
+                onError={() => setCoverFailed(detail.coverRef ?? undefined)}
               />
-              <WorkContentBadges nsfw={detail.nsfw} hasSubtitle={detail.hasSubtitle} hasRecognizedSubtitle={detail.hasRecognizedSubtitle} />
             </div>
           )}
 
           <div className="detail-hero-main">
             <div className="detail-title-block">
-            {!detail.coverRef && <WorkContentBadges nsfw={detail.nsfw} hasSubtitle={detail.hasSubtitle} hasRecognizedSubtitle={detail.hasRecognizedSubtitle} overlay={false} />}
-            {detail.rjCode && (
-              <div className="work-badges">
-                <CopyRjBadge key={detail.rjCode} code={detail.rjCode} />
+              <div className="detail-reference">
+                {detail.rjCode && <CopyRjBadge key={detail.rjCode} code={detail.rjCode} />}
+                <WorkContentBadges nsfw={detail.nsfw} hasSubtitle={detail.hasSubtitle} hasRecognizedSubtitle={detail.hasRecognizedSubtitle} overlay={false} />
               </div>
-            )}
-
-            <h2>{detail.title}</h2>
+              <DetailTitle value={detail.title} />
             </div>
-            {detail.description && (
-              <p className="detail-desc">{detail.description}</p>
-            )}
-
-            <div className="work-card-meta">
-              {detail.circleName && <span>社团: {detail.circleName}</span>}
+            <div className="work-card-meta" ref={voices.ref}>
+              {detail.circleName && <span className="detail-circle" title={detail.circleName}>社团 {detail.circleName}</span>}
               {detail.voiceActors.length > 0 && (
-                <span className="cv-list">
-                  CV:{" "}
-                  {detail.voiceActors.map((va) => (
+                <span className="cv-list" data-open={voices.expanded}>
+                  声优
+                  {(voices.expanded ? detail.voiceActors : detail.voiceActors.slice(0, 3)).map((va) => (
                     <button
                       key={va}
                       type="button"
@@ -662,77 +705,48 @@ const WorkDetailContent: React.FC<WorkDetailViewProps & { initialDetail: WorkDet
                       title={`点击寻找声优「${va}」的相关作品`}
                     ><span className="ui-tag-label">{va}</span></button>
                   ))}
+                  {detail.voiceActors.length > 3 && <button type="button" className="link-btn"
+                    aria-expanded={voices.expanded} aria-label={voices.expanded ? "收起声优" : "展开全部声优"}
+                    onClick={voices.toggle}>
+                    {voices.expanded ? "收起" : `+${detail.voiceActors.length - 3}`}
+                  </button>}
                 </span>
               )}
             </div>
 
-            {detail.tags.length > 0 && (
-              <div className="work-tags">
-                {detail.tags.map((tag) => (
-                  <button
-                    key={tag}
-                    type="button"
-                    className="tag-pill tag-pill-btn"
-                    onClick={() => onSearchKeyword?.(tag)}
-                    aria-label={`搜索标签 ${tag}`}
-                    title={`点击寻找包含标签「${tag}」的作品`}
-                  ><span className="ui-tag-label">{tag}</span></button>
-                ))}
-              </div>
-            )}
-
+            {detail.tags.length > 0 && <div ref={tags.ref}>
+              {!tags.expanded ? <WorkCardTags tags={detail.tags} inline onTag={tag => onSearchKeyword?.(tag)}
+                onExpand={tags.toggle} /> : (
+                <div className="work-tags detail-full-tags">
+                  {detail.tags.map((tag) => (
+                    <button
+                      key={tag}
+                      type="button"
+                      className="tag-pill tag-pill-btn"
+                      onClick={() => onSearchKeyword?.(tag)}
+                      aria-label={`搜索标签 ${tag}`}
+                      title={`点击寻找包含标签「${tag}」的作品`}
+                    ><span className="ui-tag-label">{tag}</span></button>
+                  ))}
+                  <button type="button" className="link-btn" onClick={tags.toggle}>收起标签</button>
+                </div>
+              )}
+            </div>}
           </div>
             <div className="detail-hero-buttons">
-              {detail.lastVersionId ? (
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  disabled={startingPlayback}
-                  onClick={() => void handlePlayWork(false)}
-                >
-                  <Play size={16} />
-                  <span>
-                    {detail.tracks.some(t => t.versions.some(v => v.id === detail.lastVersionId && v.completed))
-                      ? "播放" : `继续收听 (${formatDurationMs(detail.lastPositionMs)})`}
-                  </span>
-                </button>
-              ) : detail.directoryGroups.length > 0 ? (
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  disabled={startingPlayback}
-                  onClick={() => void handlePlayWork(false)}
-                >
-                  <Play size={16} />
-                  <span>播放</span>
-                </button>
-              ) : null}
+              {(detail.lastVersionId || detail.directoryGroups.length > 0) && (
+                <ListenButton variant="detail" positionMs={canResume ? positionMs : undefined} durationMs={durationMs}
+                  disabled={startingPlayback} onClick={() => void handlePlayWork(false)} />
+              )}
 
-              {detail.directoryGroups.length > 0 && <button type="button" className="btn btn-secondary"
-                disabled={startingPlayback} title="从当前目录第一条音轨的开头播放"
-                onClick={() => void handlePlayWork(true)}><RotateCcw size={16} /><span>从头播放</span></button>}
+              {detail.directoryGroups.length > 0 && <button type="button" className="btn btn-secondary detail-restart"
+                disabled={startingPlayback} title="从所选目录或播放顺序的第一首开始"
+                aria-label="从头播放" onClick={() => void handlePlayWork(true)}><RotateCcw size={18} /></button>}
 
-              <button type="button" className="btn btn-secondary" onClick={()=>requestPlaylist({workId, directory:activeGroup?.groupPath,format:activeGroup?.formats.length===1 ? activeGroup.formats[0] : undefined})}><Plus size={16}/>加入作品集</button>
-              {!isLocalWork && <button
-                type="button"
-                className={detail.isCollected ? "btn btn-tonal" : "btn btn-secondary"}
-                onClick={() => void handleToggleCollected()}
-                aria-pressed={detail.isCollected}
-                title={
-                  detail.isCollected
-                    ? "移出我的音频库（保留已下载文件）"
-                    : "移到我的音频库"
-                }
-              >
-                <Bookmark
-                  size={16}
-                  fill={detail.isCollected ? "currentColor" : "none"}
-                />
-                <span>{detail.isCollected ? "已在我的音频库" : "移到我的音频库"}</span>
-              </button>}
-
+              <i className="detail-action-divider" aria-hidden="true" />
               <button
                 type="button"
+                aria-label={detail.isFavorite ? "已喜欢" : "喜欢"}
                 className={
                   detail.isFavorite
                     ? "btn btn-tonal favorite-action"
@@ -742,23 +756,29 @@ const WorkDetailContent: React.FC<WorkDetailViewProps & { initialDetail: WorkDet
                 aria-pressed={detail.isFavorite}
                 title={
                   detail.isFavorite
-                    ? "已喜欢（位于「喜欢」），点击取消"
-                    : "加入「喜欢」"
+                    ? "取消喜欢"
+                    : "加入「我的喜欢」"
                 }
               >
                 <Heart
-                  size={16}
+                  size={20}
                   fill={detail.isFavorite ? "currentColor" : "none"}
                 />
-                <span>{detail.isFavorite ? "已喜欢" : "喜欢"}</span>
               </button>
+              {!isLocalWork && <button type="button" className="btn detail-collect"
+                aria-label={detail.isCollected ? "已收藏" : "收藏"} aria-pressed={detail.isCollected}
+                title={detail.isCollected ? "移出我的音频库（保留已下载文件）" : "移到我的音频库"}
+                onClick={() => void handleToggleCollected()}>
+                <Bookmark size={19} fill={detail.isCollected ? "currentColor" : "none"} />
+              </button>}
+              <button type="button" className="btn btn-secondary" onClick={()=>requestPlaylist({workId, directory:activeGroup?.groupPath,format:activeGroup?.formats.length===1 ? activeGroup.formats[0] : undefined})}><Plus size={17}/>加入作品集</button>
 
               {canDownloadOnline && (
                 <button
                   type="button"
                   className="btn btn-secondary"
                   disabled={preparingDownload}
-                  title="下载作品全部文件（音频、封面、字幕和文档）"
+                  title="选择要下载的音频、封面、字幕和文档"
                   onClick={() => void handleOpenDownloadPreview()}
                 >
                   <Download size={16} />
@@ -1056,218 +1076,15 @@ const WorkDetailContent: React.FC<WorkDetailViewProps & { initialDetail: WorkDet
         />
       )}
 
-      {detail.directoryGroups.length > 0 && (
-        <section className="directory-groups-section">
-          <div className="group-tabs-top-row">
-            <button
-              type="button"
-              className="group-collapse-toggle"
-              onClick={() => setIsDirCollapsed((prev) => !prev)}
-              aria-expanded={!isDirCollapsed}
-              title={isDirCollapsed ? "点击展开目录列表" : "点击折叠目录列表"}
-            >
-              <FolderTree size={15} />
-              <span>目录</span>
-              {isDirCollapsed ? (
-                <ChevronRight size={14} />
-              ) : (
-                <ChevronDown size={14} />
-              )}
-            </button>
-            {activeGroup && (
-              <span className="group-collapsed-summary">
-                当前：{activeGroup.label} ({activeGroup.trackCount} 轨 ·{" "}
-                {activeGroup.formats.join("/")}) · 共{" "}
-                {detail.directoryGroups.length} 个目录
-              </span>
-            )}
-          </div>
-          {!isDirCollapsed && (
-              <div className="group-tabs">
-                {preferredDirectoryOrder(detail.directoryGroups, filePreferences).map((g) => (
-                  <button
-                    key={g.groupPath}
-                    type="button"
-                    title={`${g.label} (${g.trackCount} 轨 · ${g.formats.join("/")})`}
-                    className={`btn-chip ${
-                      selectedGroupPath === g.groupPath ? "active" : ""
-                    }`}
-                    onClick={() => setSelectedGroupPath(g.groupPath)}
-                  >
-                    <span>
-                      {g.label} ({g.trackCount} 轨 · {g.formats.join("/")})
-                    </span>
-                  </button>
-                ))}
-              </div>
-          )}
-          {selectedGroupPath !== undefined && (
-            <div className="group-actions-second-row">
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={() => void handlePlayGroup(selectedGroupPath)}
-              >
-                <Play size={16} />
-                <span className="ui-icon-label">播放当前目录</span>
-              </button>
-              <button className="btn btn-secondary btn-sm" disabled={!groupVersionIds.length} onClick={()=>setPickingTracks(true)}>选择音轨</button>
-              <SubtitleActionButtons actions={subtitleActions} versionIds={groupVersionIds} />
-              <button type="button" className="btn btn-secondary btn-sm" disabled={subtitleActions.running || groupVersionIds.length === 0} onClick={() => setSyncVersions(groupVersionIds)}>同步字幕</button>
-            </div>
-          )}
-        </section>
-      )}
-
-      {pickingTracks && <MemberPicker title="选择音轨" choices={filteredTracks.flatMap(t=>t.versions.map(v=>({id:v.id,title:t.title,detail:[v.versionLabel,formatDurationMs(v.durationMs)].join(" · ")})))} onClose={()=>setPickingTracks(false)} verb="加入音轨歌单" onSubmit={versionIds=>{setPickingTracks(false);requestPlaylist({versionIds});}}/>}
-      {subtitleActions.dialog}
-      {syncVersions && <SubtitleSyncDialog key={workId} versionIds={syncVersions} onClose={() => setSyncVersions(null)} />}
-      {subtitleActions.error && <ErrorNotice message={subtitleActions.error} />}
-      {subtitleActions.notice && <p role="status" className="settings-field-hint">{subtitleActions.notice}</p>}
-      {trackMenu && <ContextMenu x={trackMenu.x} y={trackMenu.y} label="音轨操作菜单" onClose={() => setTrackMenu(null)}>
-        <PlaylistMenuItem target={{ versionIds: [trackMenu.id] }} onClose={() => setTrackMenu(null)} />
-        <button type="button" role="menuitem" disabled={!subtitleActions.can([trackMenu.id], false)} onClick={() => { void subtitleActions.request([trackMenu.id], false); setTrackMenu(null); }}>识别</button>
-        <button type="button" role="menuitem" disabled={!subtitleActions.can([trackMenu.id], true)} onClick={() => { void subtitleActions.request([trackMenu.id], true); setTrackMenu(null); }}>翻译</button>
-        <button type="button" role="menuitem" disabled={subtitleActions.running} onClick={() => { setSyncVersions([trackMenu.id]); setTrackMenu(null); }}>同步识别字幕</button>
-      </ContextMenu>}
-      <section className="tracks-section">
-        <div className="detail-tracks-scroll" role="region" aria-label="作品音轨列表" tabIndex={0}>
-        <table className="tracks-table detail-tracks-table">
-          <colgroup><col /><col className="detail-directory-col" /><col className="detail-source-col" /><col className="detail-duration-col" /><col className="detail-actions-col" /></colgroup>
-          <thead>
-            <tr>
-              <th scope="col">音轨</th>
-              <th scope="col" className="detail-directory-cell">目录</th>
-              <th scope="col">来源</th>
-              <th scope="col">时长</th>
-              <th scope="col">操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            {filteredTracks.slice(0, visibleTrackLimit).map((track) =>
-              track.versions.map((ver) => {
-                return (
-                  <tr key={ver.id} id={`bookmark-version-${ver.id}`} tabIndex={-1} className={`track-row ${focusVersionId === ver.id ? "bookmark-version-target" : ""}`}
-                    onContextMenu={event => { event.preventDefault(); setTrackMenu({ x: event.clientX, y: event.clientY, id: ver.id }); }}
-                    onDoubleClick={event => {
-                      if ((event.target as Element).closest("button, a, input, select, textarea, [role='button']")) return;
-                      void handlePlayGroup(track.logicalDirPath, ver.id);
-                    }}>
-                    <td>
-                      <div className="track-title-cell">
-                        <span className="track-main-name">{track.title}</span>
-                        <span className="detail-inline-directory">目录：{track.logicalDirPath || "根目录"}</span>
-                        {ver.associationState === "pending_confirm" && (
-                          <span className="badge badge-warn">待确认变更</span>
-                        )}
-
-                      </div>
-                    </td>
-                    <td className="detail-directory-cell">{track.logicalDirPath || "根目录"}</td>
-                    <td>
-                      <div className="source-pills-row">
-                        {ver.sources.map((src) => (
-                          <button
-                            key={src.id}
-                            type="button"
-                            className={`source-pill source-${src.sourceKind} ${
-                              src.availability !== "available" ? "unavailable" : ""
-                            }`}
-                            disabled={src.availability !== "available"}
-                            onClick={() => void handlePlayVersion(ver.id, src.id)}
-                            title={
-                              src.relativePath ??
-                              src.remoteRelativePath ??
-                              "点击使用该来源播放"
-                            }
-                          >
-                            {src.sourceKind === "local_imported" ? (
-                              <HardDrive size={12} />
-                            ) : src.sourceKind === "local_downloaded" ? (
-                              <CheckCircle2 size={12} />
-                            ) : (
-                              <Radio size={12} />
-                            )}
-                            <span>
-                              {src.sourceKind === "local_imported"
-                                ? "本地"
-                                : src.sourceKind === "local_downloaded"
-                                ? "已下载"
-                                : "在线"}{" "}
-                              ({src.format.toUpperCase()})
-                              {src.availability !== "available" ? " [不可用]" : ""}
-                            </span>
-                          </button>
-                        ))}
-                      </div>
-                    </td>
-                    <td className="detail-duration-cell">
-                      <span>
-                        {ver.positionMs > 0
-                          ? `${formatDurationMs(ver.positionMs)} / `
-                          : ""}
-                        {formatDurationMs(ver.durationMs)}
-                      </span>
-                      {ver.completed && (
-                        <span className="badge badge-completed">已完成</span>
-                      )}
-                    </td>
-                    <td>
-                      <div className="track-actions">
-                        <button
-                          type="button"
-                          className="btn btn-primary btn-sm"
-                          onClick={() =>
-                            void handlePlayGroup(track.logicalDirPath, ver.id)
-                          }
-                          title="从该音轨开始播放所属目录"
-                          aria-label="播放"
-                        >
-                          <Play size={13} />
-                          <span>播放</span>
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-ghost btn-sm"
-                          onClick={() => void handleAppendQueue(ver.id, null)}
-                          title="加入播放队列"
-                          aria-label="入队"
-                        >
-                          <Plus size={13} />
-                          <span>入队</span>
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-ghost btn-sm favorite-action"
-                          onClick={() => void handleFavoriteTrack(ver.id)}
-                          disabled={favoritePending !== null}
-                          aria-pressed={!!ver.isFavorite}
-                          title={ver.isFavorite ? "取消书签" : "添加书签，也将作品加入喜爱"}
-                          aria-label={`${ver.isFavorite ? "取消书签" : "添加书签"}：${track.title}`}
-                        >
-                          <Flag size={14} fill={ver.isFavorite ? "currentColor" : "none"} />
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                );
-              })
-            )}
-          </tbody>
-        </table>
-        </div>
-        {filteredTracks.length > visibleTrackLimit && (
-          <div className="pagination-row">
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm"
-              onClick={() => setVisibleTrackLimit((n) => n + 100)}
-            >
-              展开更多音轨 ({visibleTrackLimit} / {filteredTracks.length})
-            </button>
-          </div>
-        )}
-      </section>
+      <WorkTrackList key={detail.id} work={detail} group={activeGroup}
+        groups={groups}
+        playback={playback} focusVersionId={focusVersionId} visibleLimit={visibleTrackLimit}
+        onShowMore={() => setVisibleTrackLimit(n => n + 100)}
+        onOrderSaved={() => { explicitDirectory.current = false; }}
+        onSelectGroup={path => { explicitDirectory.current = true; setSelectedGroupPath(path); }} onPlay={handlePlayGroup}
+        onPlaySource={handlePlayVersion} onQueue={handleAppendQueue}
+        onFavorite={handleFavoriteTrack} favoritePending={favoritePending !== null}
+      />
     </div>
   );
 };

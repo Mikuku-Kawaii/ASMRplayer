@@ -1,8 +1,11 @@
 #[path = "playback/immersive.rs"]
 mod immersive;
+mod loudness;
+pub mod external_lyrics;
+use external_lyrics::{ExternalLyrics, LyricTrack};
 use crate::db::Database;
 use crate::domain::*;
-use crate::player::{AmllBroadcastHub, MpvController, MpvEvent, NativeSmtcController};
+use crate::player::{MpvController, MpvEvent, NativeSmtcController, WinIslandSync};
 use crate::providers::{AsmrOneProvider, MediaPurpose, ProviderMediaRef};
 use chrono::Utc;
 use parking_lot::Mutex;
@@ -14,6 +17,7 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{mpsc, watch};
 use super::engine_maintenance::{EngineMaintenanceSettings, MaintenanceClock};
+use super::work_order::{self, Start};
 
 #[derive(Debug, Clone, Default)]
 pub struct CachedAudioTagMeta {
@@ -75,6 +79,7 @@ pub struct PlaybackStateInner {
     pub last_smtc_timeline_sync_at: Instant,
     /// T906: Pre-resolved next queue item `(version_id, source_id, target_uri, headers)`
     pub prefetched_next: Option<(String, String, String, Vec<(String, String)>)>,
+    preview: loudness::PreviewState,
     pub prefetching_version_id: Option<String>,
     pub prefetched_at: Option<Instant>,
     last_prefetch_check: Option<Instant>,
@@ -83,9 +88,26 @@ pub struct PlaybackStateInner {
 }
 
 impl PlaybackStateInner {
+    fn clear_prefetch(&mut self) {
+        self.preview.clear_next();
+        self.prefetched_next = None;
+        self.prefetching_version_id = None;
+        self.prefetched_at = None;
+    }
+
+    fn stops_before_next(&self, remaining_ms: i64) -> bool {
+        self.active_ab_loop.is_some() || self.loop_mode == "single" ||
+            self.sleep_timer.mode == "end_of_track" ||
+            (self.sleep_timer.mode == "minutes" &&
+                self.sleep_timer.remaining_seconds.is_some_and(|s| s.saturating_mul(1000) <= remaining_ms))
+    }
+
     fn schedule_prefetch(&mut self, now: Instant, position_ms: i64) -> bool {
+        let duration = self.duration_ms.unwrap_or(0);
+        let remaining = duration.saturating_sub(position_ms);
         if self.state != "playing" || self.prefetching_version_id.is_some()
-            || !self.duration_ms.is_some_and(|dur| dur > 0 && position_ms > 0 && dur - position_ms <= 15_000)
+            || !(1..=30_000.min(duration / 2)).contains(&remaining)
+            || self.stops_before_next(remaining)
             || self.last_prefetch_check.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(5)) {
             return false;
         }
@@ -103,6 +125,8 @@ pub struct PlaybackService {
     event_seq: Arc<AtomicU64>,
     app_handle: Arc<Mutex<Option<AppHandle>>>,
     native_smtc: Arc<Mutex<Option<NativeSmtcController>>>,
+    external_lyrics: Arc<Mutex<ExternalLyrics>>,
+    winisland: Arc<WinIslandSync>,
     audio_output_operation: Arc<tokio::sync::Mutex<()>>,
     load_operation: Arc<tokio::sync::Mutex<()>>,
     recovery_operation: Arc<tokio::sync::Mutex<()>>,
@@ -123,7 +147,6 @@ impl PlaybackService {
     }
 
     pub fn new(db: Database, provider: AsmrOneProvider) -> Self {
-        let _ = AmllBroadcastHub::global();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let mpv = MpvController::new(event_tx);
         if let Some(proxy) = provider.proxy_url() {
@@ -219,6 +242,7 @@ impl PlaybackService {
             last_persisted_at: Instant::now(),
             last_smtc_timeline_sync_at: Instant::now() - Duration::from_secs(2),
             prefetched_next: None,
+            preview: loudness::PreviewState::default(),
             prefetching_version_id: None,
             prefetched_at: None,
             last_prefetch_check: None,
@@ -269,6 +293,8 @@ impl PlaybackService {
         mpv.set_initial_af_graph(build_lavfi_graph(&initial.dsp_config));
 
         let svc = Self {
+            external_lyrics: Arc::new(Mutex::new(ExternalLyrics::new(&db))),
+            winisland: Arc::new(WinIslandSync::default()),
             db,
             provider,
             mpv,
@@ -462,7 +488,11 @@ impl PlaybackService {
     /// Pulses SMTC `MusicProperties.Title` (`"..."` -> `clean_title`) when subtitles or `.winisland/config.toml`
     /// change mid-playback so external SMTC lyric consumers (`WinIsland`, etc.) immediately re-fetch local `.lrc` lyrics.
     pub fn retrigger_smtc_for_subtitles(&self) {
+        // Folder watchers reload on write. A fake track change interrupts
+        // other Windows consumers and causes an unnecessary lyrics lookup.
+        if self.external_lyrics.lock().is_enabled() || !crate::player::amll::has_winisland_config() { return; }
         if let Ok(smtc) = self.get_smtc_display_state() {
+            if smtc.mode != "full" || smtc.clear_all_called { return; }
             if let Some(ref ctrl) = *self.native_smtc.lock() {
                 ctrl.pulse_title_for_lyrics_reload(&smtc);
             }
@@ -607,8 +637,7 @@ impl PlaybackService {
         {
             let mut guard = self.inner.lock();
             if guard.prefetched_at.is_some_and(|at| at.elapsed() >= Duration::from_secs(60)) {
-                guard.prefetched_next = None;
-                guard.prefetched_at = None;
+                guard.clear_prefetch();
             }
         }
         let (cur_qid, cur_vid, loop_mode, already_prefetched, prefetching) = {
@@ -617,7 +646,7 @@ impl PlaybackService {
                 guard.current_queue_item_id.clone(),
                 guard.current_version_id.clone(),
                 guard.loop_mode.clone(),
-                guard.prefetched_next.as_ref().map(|t| t.0.clone()),
+                guard.prefetched_next.as_ref().map(|t| (t.0.clone(), t.1.clone())),
                 guard.prefetching_version_id.clone(),
             )
         };
@@ -651,7 +680,8 @@ impl PlaybackService {
             None => return,
         };
 
-        if already_prefetched.as_deref() == Some(&next_item.version_id)
+        if already_prefetched.as_ref().is_some_and(|(v,s)| *v == next_item.version_id
+            && next_item.preferred_source_id.as_ref().is_none_or(|wanted| wanted == s))
             || prefetching.as_deref() == Some(&next_item.version_id)
         {
             return;
@@ -660,6 +690,8 @@ impl PlaybackService {
         {
             let mut guard = self.inner.lock();
             if guard.session_generation != generation { return; }
+            if guard.stops_before_next(guard.duration_ms.unwrap_or(0) - guard.position_ms) { return; }
+            guard.clear_prefetch();
             guard.prefetching_version_id = Some(next_item.version_id.clone());
         }
 
@@ -682,7 +714,7 @@ impl PlaybackService {
                 .cloned()
         };
 
-        let chosen_src = match chosen {
+        let mut chosen_src = match chosen {
             Some(s) => s,
             None => {
                 self.inner.lock().prefetching_version_id = None;
@@ -699,12 +731,14 @@ impl PlaybackService {
                     if guard.prefetching_version_id.as_deref() != Some(&next_item.version_id) { return; }
                     guard.prefetched_next = Some((
                         next_item.version_id,
-                        chosen_src.id,
+                        chosen_src.id.clone(),
                         abs.clone(),
                         Vec::new(),
                     ));
                     guard.prefetching_version_id = None;
                     guard.prefetched_at = Some(Instant::now());
+                    drop(guard);
+                    self.request_level(generation, chosen_src, None, next_item.duration_ms, true);
                     return;
                 }
             }
@@ -728,12 +762,15 @@ impl PlaybackService {
                 if guard.prefetching_version_id.as_deref() != Some(&next_item.version_id) { return; }
                 guard.prefetched_next = Some((
                     next_item.version_id,
-                    chosen_src.id,
-                    resolved.url,
-                    resolved.headers,
+                    chosen_src.id.clone(),
+                    resolved.url.clone(),
+                    resolved.headers.clone(),
                 ));
                 guard.prefetching_version_id = None;
                 guard.prefetched_at = Some(Instant::now());
+                drop(guard);
+                chosen_src.byte_size = resolved.byte_size.or(chosen_src.byte_size);
+                self.request_level(generation, chosen_src, Some((resolved.url, resolved.headers)), next_item.duration_ms, true);
                 return;
             }
         }
@@ -983,6 +1020,12 @@ impl PlaybackService {
             guard.transition_serial+=1;
             guard.fade_in_pending=fade_in;
             guard.session_generation += 1;
+            guard.preview.cancel();
+            guard.prefetching_version_id = None;
+            if force_online_refresh || artificial_resolve_delay.is_some()
+                || !guard.prefetched_next.as_ref().is_some_and(|(id,_,_,_)| id == version_id) {
+                guard.clear_prefetch();
+            }
             guard.last_prefetch_check = None;
             guard.maintenance.active();
             let gen_val = guard.session_generation;
@@ -996,6 +1039,9 @@ impl PlaybackService {
             guard.current_work_title = Some(work_title);
             guard.current_track_id = Some(track_id);
             guard.current_track_title = Some(track_title);
+            if guard.current_version_id.as_deref() != Some(version_id) {
+                guard.active_subtitle_cues.clear();
+            }
             guard.current_version_id = Some(version_id.to_string());
             guard.active_source = None;
             guard.alternative_sources = available_sources.clone();
@@ -1166,15 +1212,25 @@ impl PlaybackService {
         };
 
         // Resolve target path or URL (T906: check prefetched_next cache first!)
+        let mut cached_audio = None;
         let prefetched_hit = if !force_online_refresh && artificial_resolve_delay.is_none() {
             let mut guard = self.inner.lock();
+            if guard.session_generation != my_gen { return drop_and_snap(self, guard); }
             if !guard.prefetched_at.is_some_and(|at| at.elapsed() < Duration::from_secs(60)) {
-                guard.prefetched_next = None;
+                guard.clear_prefetch();
             }
             if let Some((ref pf_vid, ref pf_sid, _, _)) = guard.prefetched_next {
                 if pf_vid == version_id && pf_sid == &chosen_source.id {
+                    cached_audio = guard.preview.next_audio.take();
+                    guard.preview.current_bytes = cached_audio.as_ref().map(|a| a.prefix.clone());
+                    if guard.dsp_config.track_normalization && !guard.dsp_config.master_bypass {
+                        guard.dsp_config.track_gain_db = guard.preview.next_gain.take();
+                        guard.audio_telemetry.active_filter_graph = build_lavfi_graph(&guard.dsp_config);
+                        guard.audio_telemetry.active_dsp_summary = summarize_dsp_chain(&guard.dsp_config);
+                    }
                     guard.prefetched_next.take().map(|(_, _, u, h)| (u, h))
                 } else {
+                    guard.clear_prefetch();
                     None
                 }
             } else {
@@ -1260,10 +1316,15 @@ impl PlaybackService {
         let fade_in=fade_in&&{let state=self.inner.lock();state.fade_in_pending&&state.immersion.fade_enabled};
         self.mpv.set_transition_gain(if fade_in {0.0} else {1.0}).await?;
         // T910: Pipeline load_file + volume + af filter graph in a single IPC batch
-        let paused_on_load=self.inner.lock().user_paused_intent;
+        let (paused_on_load, af_graph) = {
+            let guard = self.inner.lock();
+            if guard.session_generation != my_gen { return drop_and_snap(self, guard); }
+            (guard.user_paused_intent, build_lavfi_graph(&guard.dsp_config))
+        };
+        let cached_header = cached_audio.as_ref().map(|a| a.prefix.clone());
         if let Err(err) = self
             .mpv
-            .load_file_pipelined(&target_uri, &headers, paused_on_load, volume, &af_graph)
+            .load_with_prefix(&target_uri, &headers, paused_on_load, volume, &af_graph, cached_audio)
             .await
         {
             let mut guard = self.inner.lock();
@@ -1276,10 +1337,13 @@ impl PlaybackService {
             return Err(err);
         }
 
+        self.request_level(my_gen, chosen_source.clone(), Some((target_uri.clone(), headers.clone())), db_dur_ms, false);
         // Probe the actual selected source in the background; metadata cannot delay playback.
         let info_service = self.clone();
         spawn_bg_task(async move {
-            let depth = if chosen_source.source_kind == "online_provider" {
+            let depth = if let Some(bytes) = cached_header {
+                super::source_audio_info::header_bit_depth(&bytes)
+            } else if chosen_source.source_kind == "online_provider" {
                 if !matches!(chosen_source.format.to_ascii_lowercase().as_str(), "wav" | "wave" | "rf64" | "flac" | "aif" | "aiff" | "aifc") {
                     return;
                 }
@@ -1314,19 +1378,50 @@ impl PlaybackService {
         self.emit_snapshot();
     }
 
-    /// T209/R03: Builds queue scoped to the user-selected directory group (`group_path`) and starts playback.
-    /// Never mixes unconfirmed MP3/WAV directories automatically.
+    /// An explicit tap selects the starting folder/version even when the automatic
+    /// order would skip that edition. The saved order itself remains unchanged.
     pub async fn play_directory_group(
         &self,
         work_id: &str,
-        group_path: &str,
-        start_version_id: Option<String>,
+        path: &str,
+        version: Option<String>,
+        from_start: bool,
     ) -> AppResult<PlaybackSnapshot> {
-        self.play_directory_group_at(work_id, group_path, start_version_id, false).await
+        let detail = self.db.get_work_detail(work_id)?;
+        let start = Start { path: Some(path), version: version.as_deref() };
+        if let Some(pairs) = work_order::continuous(&self.db, &detail, start)? {
+            let candidates: std::collections::HashSet<_> = detail.tracks.iter()
+                .filter(|t| t.logical_dir_path == path)
+                .flat_map(|t| t.versions.iter().map(|v| &v.id))
+                .filter(|id| version.as_ref().is_none_or(|target| target == *id))
+                .collect();
+            let index = pairs.iter().position(|(id, _)| candidates.contains(id))
+                .ok_or_else(|| AppError::new(ErrorCode::SourceNotFound, "此目录没有可播放的音轨"))?;
+            return self.play_continuous(pairs, index, from_start).await;
+        }
+        self.play_directory_group_at(work_id, path, version, from_start).await
+    }
+
+    async fn play_continuous(&self, pairs: Vec<(String, Option<String>)>, index: usize, restart: bool) -> AppResult<PlaybackSnapshot> {
+        let (version, source) = pairs.get(index)
+            .ok_or_else(|| AppError::new(ErrorCode::SourceNotFound, "没有可播放的目录，请检查播放顺序"))?;
+        let qid = self.db.replace_queue_items(&pairs, index)?;
+        {
+            let mut state = self.inner.lock();
+            state.current_queue_item_id = qid;
+            state.last_prefetch_check = None;
+        }
+        self.play_with_position(version, source.clone(), false, None, restart.then_some(0)).await
     }
 
     pub async fn play_work(&self, work_id: &str, group_path: Option<String>, from_start: bool) -> AppResult<PlaybackSnapshot> {
         let detail = self.provider.library_work_detail(work_id).await?;
+        if let Some(pairs) = work_order::continuous(&self.db, &detail, Start::default())? {
+            let resume = detail.tracks.iter().flat_map(|t| &t.versions).find(|v|
+                !from_start && !v.completed && v.position_ms > 0 && Some(&v.id) == detail.last_version_id.as_ref());
+            let index = resume.and_then(|v| pairs.iter().position(|p| p.0 == v.id)).unwrap_or(0);
+            return self.play_continuous(pairs, index, from_start).await;
+        }
         let last_track = detail.tracks.iter().find(|t| t.versions.iter().any(|v| Some(&v.id) == detail.last_version_id.as_ref()));
         let group = group_path.or_else(|| last_track.map(|t| t.logical_dir_path.clone()))
             .or_else(|| detail.directory_groups.first().map(|g| g.group_path.clone()))
@@ -1576,6 +1671,11 @@ impl PlaybackService {
         out
     }
 
+    pub(crate) fn work_queue(&self, detail: &WorkDetailDto) -> AppResult<Vec<(String, Option<String>)>> {
+        Ok(work_order::continuous(&self.db, detail, Start::default())?
+            .unwrap_or_else(|| Self::select_preferred_tracks_for_work(detail)))
+    }
+
     /// Append selected works atomically without replacing the queue or starting playback.
     pub async fn append_works_to_queue(&self, work_ids: Vec<String>) -> AppResult<PlaybackSnapshot> {
         if work_ids.is_empty() || work_ids.len() > 500 {
@@ -1591,7 +1691,7 @@ impl PlaybackService {
                 self.provider.ensure_work_online_tracks(&id, None).await?;
                 detail = self.db.get_work_detail(&id)?;
             }
-            let selected = Self::select_preferred_tracks_for_work(&detail);
+            let selected = self.work_queue(&detail)?;
             if selected.is_empty() {
                 return Err(AppError::new(ErrorCode::SourceNotFound,
                     format!("《{}》暂无可播放音轨，本次未加入队列", detail.title)));
@@ -1633,7 +1733,7 @@ impl PlaybackService {
 
         for wid in &target_ids {
             if let Ok(detail) = self.db.get_work_detail(wid) {
-                for (vid, pref_sid) in Self::select_preferred_tracks_for_work(&detail) {
+                for (vid, pref_sid) in self.work_queue(&detail)? {
                     if seen_versions.insert(vid.clone()) {
                         queue_pairs.push((vid, pref_sid));
                     }
@@ -1773,6 +1873,7 @@ impl PlaybackService {
         {
             let mut guard = self.inner.lock();
             guard.loop_mode = loop_mode.to_string();
+            if loop_mode == "single" { guard.clear_prefetch(); }
         }
         self.persist_current_state(false);
         self.emit_snapshot();
@@ -1896,6 +1997,7 @@ impl PlaybackService {
         {
             let mut guard = self.inner.lock();
             guard.active_ab_loop = Some(dto);
+            guard.clear_prefetch();
         }
         self.emit_snapshot();
         self.get_snapshot()
@@ -1950,6 +2052,7 @@ impl PlaybackService {
                 target_generation: Some(gen_val),
                 fade_out_seconds: fade,
             };
+            if mode == "end_of_track" { guard.clear_prefetch(); }
             (gen_val, fade, guard.volume, guard.file_loaded_for_gen)
         };
 
@@ -2160,7 +2263,8 @@ impl PlaybackService {
         let has_version = version_id.is_some();
 
         if mode == "disabled" {
-            AmllBroadcastHub::global().clear_on_stop(&self.db.cache_dir);
+            self.sync_external_lyrics(None);
+            self.winisland.clear_on_stop(&self.db.cache_dir);
             return Ok(SmtcDisplayStateDto {
                 enabled: false,
                 mode,
@@ -2210,7 +2314,8 @@ impl PlaybackService {
         let clear_all_called = !has_version || playback_status == "Stopped";
 
         if mode == "privacy" {
-            AmllBroadcastHub::global().clear_on_stop(&self.db.cache_dir);
+            self.sync_external_lyrics(None);
+            self.winisland.clear_on_stop(&self.db.cache_dir);
             // T1112 Privacy Mask Mode: keep transport controls & timeline active, but mask title, artist, RJ code, and cover!
             return Ok(SmtcDisplayStateDto {
                 enabled: true,
@@ -2326,22 +2431,19 @@ impl PlaybackService {
             .unwrap_or_else(|| "未选择音轨".into());
 
         let video_subtitle = crate::player::amll::find_active_cue_at(&active_cues, safe_pos);
+        self.sync_external_lyrics(if clear_all_called { None } else {
+            version_id.as_deref().map(|version| LyricTrack {
+                version, title: &clean_title, artist: &artist, album: &album_title,
+                duration_ms: safe_dur, cues: &active_cues,
+            })
+        });
         if clear_all_called {
-            AmllBroadcastHub::global().clear_on_stop(&self.db.cache_dir);
+            self.winisland.clear_on_stop(&self.db.cache_dir);
         } else {
-            let winisland_cfg_updated = AmllBroadcastHub::global().update_track_and_subtitles(
-                &self.db.cache_dir,
-                version_id,
-                &clean_title,
-                &artist,
-                &album_title,
-                cover_path.clone(),
-                safe_dur,
-                safe_pos,
-                playback_status == "Playing",
-                active_cues,
+            let winisland_cfg_updated = self.winisland.update(
+                &self.db.cache_dir, &clean_title, &artist, &album_title, &active_cues,
             );
-            if winisland_cfg_updated {
+            if winisland_cfg_updated && !self.external_lyrics.lock().is_enabled() {
                 let svc = self.clone();
                 spawn_bg_task(async move {
                     tokio::time::sleep(Duration::from_millis(75)).await;
@@ -2392,8 +2494,8 @@ impl PlaybackService {
             if request.mode == "replace" {
                 guard.current_queue_item_id = current_id;
             }
-            guard.prefetched_next = None;
-            guard.prefetching_version_id = None;
+            guard.clear_prefetch();
+            guard.last_prefetch_check = None;
         }
         self.emit_snapshot();
         self.get_snapshot()
@@ -2403,6 +2505,7 @@ impl PlaybackService {
     pub fn on_queue_cleared(&self) {
         {
             let mut guard = self.inner.lock();
+            guard.clear_prefetch();
             guard.current_queue_item_id = None;
             if !matches!(
                 guard.state.as_str(),
@@ -2536,8 +2639,8 @@ impl PlaybackService {
             guard.mpv_buffering = false;
             guard.buffering_since = None;
             guard.online_recovery_running = false;
-            guard.prefetched_next = None;
-            guard.prefetched_at = None;
+            guard.preview.cancel();
+            guard.clear_prefetch();
             guard.last_prefetch_check = None;
             (guard.session_generation, guard.active_source.clone(), guard.volume,
                 build_lavfi_graph(&guard.dsp_config))
@@ -2644,6 +2747,7 @@ impl PlaybackService {
 
     /// Refresh restored settings without writing them back into a different scope.
     pub async fn reload_restored_dsp(&self) -> AppResult<()> {
+        let _load = self.load_operation.lock().await;
         let graph = {
             let mut guard = self.inner.lock();
             let (mut config, preset) = match guard.current_work_id.as_deref()
@@ -2652,6 +2756,7 @@ impl PlaybackService {
                 _ => self.db.get_dsp_global_state()?,
             };
             validate_dsp_config(&mut config)?;
+            guard.preview.cancel_current();
             let graph = build_lavfi_graph(&config);
             guard.audio_telemetry.active_dsp_summary = summarize_dsp_chain(&config);
             guard.audio_telemetry.active_filter_graph = graph.clone();
@@ -2661,6 +2766,7 @@ impl PlaybackService {
         };
         self.mpv.set_initial_af_graph(graph.clone());
         self.mpv.set_audio_filters(&graph).await?;
+        self.refresh_track_level();
         self.emit_snapshot();
         Ok(())
     }
@@ -2671,6 +2777,14 @@ impl PlaybackService {
         preset_id: Option<String>,
     ) -> AppResult<DspStateDto> {
         validate_dsp_config(&mut config)?;
+        let _load = self.load_operation.lock().await;
+        let (generation, start_preview) = {
+            let guard = self.inner.lock();
+            let was_enabled = guard.dsp_config.track_normalization && !guard.dsp_config.master_bypass;
+            let enabled = config.track_normalization && !config.master_bypass;
+            config.track_gain_db = if enabled && was_enabled { guard.dsp_config.track_gain_db } else { None };
+            (guard.session_generation, enabled && !was_enabled)
+        };
         let af_graph = build_lavfi_graph(&config);
         let summary = summarize_dsp_chain(&config);
         // Publish/persist the requested state only after the engine accepts it.
@@ -2678,6 +2792,13 @@ impl PlaybackService {
 
         let current_work_id = {
             let mut guard = self.inner.lock();
+            if generation != guard.session_generation {
+                drop(guard);
+                return self.get_dsp_state(None);
+            }
+            if !config.track_normalization || config.master_bypass {
+                guard.preview.cancel_current();
+            }
             guard.dsp_config = config.clone();
             guard.active_dsp_preset_id = preset_id.clone();
             guard.audio_telemetry.active_dsp_summary = summary;
@@ -2704,6 +2825,7 @@ impl PlaybackService {
                 .save_dsp_global_state(&config, preset_id.as_deref());
         }
 
+        if start_preview { self.refresh_track_level(); }
         self.emit_snapshot();
         self.get_dsp_state(current_work_id)
     }
@@ -2820,6 +2942,8 @@ impl PlaybackService {
         {
             let mut guard = self.inner.lock();
             guard.session_generation += 1;
+            guard.preview.cancel();
+            guard.clear_prefetch();
             guard.user_paused_intent = true;
             guard.state = "paused".into();
             guard.file_loaded_for_gen = false;
@@ -2837,6 +2961,13 @@ impl PlaybackService {
     pub async fn shutdown(&self) {
         // Stop self-owning workers and revoke native callbacks before releasing libmpv.
         self.shutdown_signal.send_replace(true);
+        {
+            let mut guard = self.inner.lock();
+            guard.preview.cancel();
+            guard.clear_prefetch();
+        }
+        self.sync_external_lyrics(None);
+        self.winisland.clear_on_stop(&self.db.cache_dir);
         let native_smtc = self.native_smtc.lock().take();
         drop(native_smtc);
         self.app_handle.lock().take();
@@ -2851,6 +2982,8 @@ impl PlaybackService {
             let mut guard = self.inner.lock();
             if guard.current_work_id.as_deref() == Some(work_id) {
                 guard.session_generation += 1;
+                guard.preview.cancel();
+                guard.clear_prefetch();
                 guard.state = "idle".into();
                 guard.user_paused_intent = true;
                 guard.current_queue_item_id = None;
@@ -3125,8 +3258,6 @@ impl PlaybackService {
                             ab_rewind_to,
                             should_prefetch,
                             eot_fade_vol,
-                            dur_ms,
-                            is_playing,
                         ) = {
                             let mut guard = this.inner.lock();
                             if !guard.file_loaded_for_gen {
@@ -3176,16 +3307,10 @@ impl PlaybackService {
                                 rewind,
                                 prefetch,
                                 eot_fade,
-                                guard.duration_ms.unwrap_or(0),
-                                guard.state == "playing",
                             )
                         };
 
-                        let _ = AmllBroadcastHub::global().update_progress(
-                            pos_ms.max(0),
-                            dur_ms,
-                            is_playing,
-                        );
+                        this.update_external_position();
 
                         if let Some(attenuated_vol) = eot_fade_vol {
                             let _ = this.mpv.set_volume(attenuated_vol).await;
@@ -3637,6 +3762,32 @@ mod playback_tests {
     }
 
     #[tokio::test]
+    async fn prefetch_is_independent_of_effects_and_obeys_track_boundaries() {
+        let (_root, pb) = online_stall_fixture();
+        {
+            let mut s = pb.inner.lock();
+            s.state = "playing".into();
+            s.dsp_config.master_bypass = true;
+            s.dsp_config.track_normalization = false;
+            s.duration_ms = Some(100_000);
+            let now = Instant::now();
+            assert!(!s.schedule_prefetch(now, 69_999));
+            assert!(s.schedule_prefetch(now, 70_000));
+            let later = now + Duration::from_secs(6);
+            s.duration_ms = Some(22_000);
+            assert!(!s.schedule_prefetch(later, 10_999));
+            s.loop_mode = "single".into();
+            assert!(!s.schedule_prefetch(later, 11_000));
+            s.loop_mode = "none".into();
+            s.sleep_timer.mode = "end_of_track".into();
+            assert!(!s.schedule_prefetch(later, 11_000));
+            s.sleep_timer.mode = "off".into();
+            assert!(s.schedule_prefetch(later, 11_000));
+        }
+        pb.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn long_runtime_prefetch_is_bounded_and_idle_never_schedules() {
         let (_root, pb) = online_stall_fixture();
         let now = Instant::now();
@@ -3757,6 +3908,63 @@ mod playback_tests {
             state.volume = 0.0;
         }
         (root, pb)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn online_prefetch_reuses_ten_second_prefix_on_queue_advance_with_dsp_off() {
+        use crate::services::file_preferences::Continuation;
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::{header, path}};
+        let (_root, pb) = online_stall_fixture();
+        let audio = include_bytes!("../../../tests/fixtures/audio/stereo_lr_check.mp3");
+        pb.db.with_conn(|conn| {
+            conn.execute_batch("UPDATE tracks SET logical_dir_path='作品/mp3' WHERE id='t';
+                INSERT INTO media_sources(id,version_id,source_kind,absolute_path,format,availability,created_at,updated_at)
+                VALUES('current','v','local_imported','current.mp3','mp3','available','now','now');
+                INSERT INTO tracks(id,work_id,title,logical_dir_path,sort_key,created_at) VALUES('t2','w','next','作品/mp3/录像文件','2','now');
+                INSERT INTO track_versions(id,track_id,duration_ms,created_at) VALUES('v2','t2',20000,'now');
+                INSERT INTO media_sources(id,version_id,source_kind,provider,source_work_id,remote_file_id,remote_relative_path,format,availability,created_at,updated_at)
+                VALUES('next','v2','online_provider','asmr_one','1','hash','test.mp3','mp3','available','now','now');")?;
+            Ok(())
+        }).unwrap();
+        let detail = pb.db.get_work_detail("w").unwrap();
+        assert!(work_order::continuous(&pb.db, &detail, Start::default()).unwrap().is_none());
+        work_order::preview(&pb.db, "w", Some(work_order::WorkOrder {
+            mode: Some(Continuation::Preferred), ..Default::default()
+        }), true).unwrap();
+        let pairs = pb.work_queue(&detail).unwrap();
+        assert_eq!(pairs, vec![("v".into(), None), ("v2".into(), None)]);
+        pb.db.append_queue_items(&pairs).unwrap();
+        let server = MockServer::start().await;
+        Mock::given(path("/api/tracks/1")).respond_with(ResponseTemplate::new(200)
+            .set_body_json(serde_json::json!([{"type":"audio", "title":"test.mp3", "hash":"hash",
+                "size":audio.len(), "mediaStreamUrl":format!("{}/next.mp3", server.uri())}])))
+            .expect(1).mount(&server).await;
+        let cut = audio.len()/2 + 8192;
+        Mock::given(path("/next.mp3")).and(header("range",format!("bytes=0-{}",cut-1)))
+            .respond_with(ResponseTemplate::new(206)
+                .insert_header("Content-Range",format!("bytes 0-{}/{}",cut-1,audio.len()))
+                .set_body_bytes(audio[..cut].to_vec())).expect(1).mount(&server).await;
+        Mock::given(path("/next.mp3")).and(header("range",format!("bytes={cut}-")))
+            .respond_with(ResponseTemplate::new(206)
+                .insert_header("Content-Range",format!("bytes {cut}-{}/{}",audio.len()-1,audio.len()))
+                .set_body_bytes(audio[cut..].to_vec())).mount(&server).await;
+        pb.provider.set_api_base(&server.uri()).unwrap();
+        assert!(!pb.inner.lock().dsp_config.track_normalization);
+        pb.maybe_prefetch_next_track().await;
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while pb.inner.lock().preview.next_audio.is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("cache a playable opening even with matching disabled");
+        let snap = pb.step_queue_transition(1, true).await.unwrap();
+        assert_eq!(snap.current_version_id.as_deref(), Some("v2"));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !pb.inner.lock().file_loaded_for_gen { tokio::time::sleep(Duration::from_millis(10)).await; }
+        }).await.unwrap();
+        let uri = pb.mpv.command(serde_json::json!(["get_property","path"])).await.unwrap();
+        assert!(uri.as_str().unwrap().starts_with("asmrbuffer://"));
+        assert!(pb.inner.lock().preview.next_audio.is_none());
+        pb.shutdown().await;
     }
 
     #[tokio::test]
@@ -4102,7 +4310,7 @@ mod playback_tests {
         assert_eq!(tasks.apply_current_subtitle_rules("v",false).unwrap(),1);
         {pb.inner.lock().current_version_id=Some("other".into());}
         assert!(tasks.apply_current_subtitle_rules("v",true).is_err());
-        assert!(!recognition.model_directory().exists()); assert!(!recognition.runtime_directory().exists());
+        assert!(recognition.model_directories().values().all(|path| !std::path::Path::new(path).exists()));
         tasks.shutdown();pb.shutdown().await;
     }
 
@@ -4258,7 +4466,7 @@ mod playback_tests {
         tasks.cancel(); attempted=None;
         tasks.automatic_step(&mut attempted).await;
         assert_eq!(server.received_requests().await.unwrap().len(),count);
-        assert!(!recognition.model_directory().exists()); assert!(!recognition.runtime_directory().exists());
+        assert!(recognition.model_directories().values().all(|path| !std::path::Path::new(path).exists()));
         tasks.shutdown(); playback.shutdown().await;
     }
 
@@ -4301,7 +4509,7 @@ mod playback_tests {
         assert_eq!(body["stream"],false); assert_eq!(body["format"]["type"],"object");
         let user:serde_json::Value=serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
         assert_eq!(user["sentences"],serde_json::json!([{"id":9,"text":"ありがとう","sourceParts":["ありがとう"]}])); assert_eq!(user["context"],"句子 9 之前 [13] おはよう\n句子 9 之前 [14] おはよう\n句子 9 之前 [15] おはよう");
-        assert!(!recognition.model_directory().exists()); assert!(!recognition.runtime_directory().exists());
+        assert!(recognition.model_directories().values().all(|path| !std::path::Path::new(path).exists()));
         let (generation,_,rendered,_)=playback.subtitle_context();
         assert_eq!(rendered[6].text,"ありがとう\n谢谢");
         assert!(db.subtitle_overlay("other",cues.clone())==cues);
@@ -4928,7 +5136,7 @@ mod playback_tests {
         .unwrap();
 
         let snap0 = playback
-            .play_directory_group("w_soak", "MP3", None)
+            .play_directory_group("w_soak", "MP3", None, false)
             .await
             .unwrap();
         assert_eq!(snap0.queue.len(), 2);
@@ -5083,12 +5291,12 @@ mod playback_tests {
 
         let normalized = playback.set_loudness_normalization(true).await.unwrap();
         assert!(normalized.dsp_config.loudness_normalization);
-        assert!(normalized.audio_telemetry.active_filter_graph.contains("loudnorm"));
+        assert!(normalized.audio_telemetry.active_filter_graph.contains("aeval="));
         assert_eq!(normalized.position_ms, 6_400);
         assert_eq!(normalized.current_version_id.as_deref(), Some("v_dsp"));
         assert!(db.get_dsp_global_state().unwrap().0.loudness_normalization);
         let restored = playback.set_loudness_normalization(false).await.unwrap();
-        assert!(!restored.audio_telemetry.active_filter_graph.contains("loudnorm"));
+        assert!(!restored.audio_telemetry.active_filter_graph.contains("aeval="));
         assert_eq!(restored.position_ms, 6_400);
         assert!(!db.get_dsp_global_state().unwrap().0.loudness_normalization);
 
@@ -5354,8 +5562,9 @@ mod playback_tests {
             for idx in 1..=2 {
                 conn.execute(
                     "INSERT INTO tracks (id, work_id, title, logical_dir_path, group_label, sort_key, created_at)
-                     VALUES (?1, 'w_pf', ?2, 'WAV', 'WAV', ?3, '2026-01-01T00:00:00Z')",
-                    params![format!("t_pf{}", idx), format!("Track {}", idx), format!("00{}", idx)],
+                     VALUES (?1, 'w_pf', ?2, ?4, 'WAV', ?3, '2026-01-01T00:00:00Z')",
+                    params![format!("t_pf{}", idx), format!("Track {}", idx), format!("00{}", idx),
+                        if idx == 1 { "WAV" } else { "WAV/录像文件" }],
                 )?;
                 conn.execute(
                     "INSERT INTO track_versions (id, track_id, version_label, duration_ms, created_at)
@@ -5372,8 +5581,12 @@ mod playback_tests {
         })
         .unwrap();
 
+        use crate::services::file_preferences::{self, Continuation, FilePreferences};
+        file_preferences::save(&db, FilePreferences {
+            continuation: Continuation::Preferred, ..Default::default()
+        }).unwrap();
         playback
-            .play_directory_group("w_pf", "WAV", Some("v_pf1".into()))
+            .play_directory_group("w_pf", "WAV", Some("v_pf1".into()), false)
             .await
             .unwrap();
 
@@ -5382,8 +5595,14 @@ mod playback_tests {
         assert!(tick2.event_seq > tick1.event_seq);
         assert_eq!(tick2.session_generation, tick1.session_generation);
 
+        playback.set_track_normalization(true).await.unwrap();
         // Trigger T906 next-track pre-resolve
         playback.maybe_prefetch_next_track().await;
+        tokio::time::timeout(Duration::from_secs(12), async {
+            while playback.inner.lock().preview.next_gain.is_none() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }).await.expect("independent six-second level preview");
         {
             let guard = playback.inner.lock();
             let pf = guard
@@ -5398,6 +5617,9 @@ mod playback_tests {
         // Stepping to next track consumes the prefetched cache
         let snap_next = playback.step_queue(1).await.unwrap();
         assert_eq!(snap_next.current_version_id.as_deref(), Some("v_pf2"));
+        assert_eq!(snap_next.dsp_config.track_gain_db, Some(-6.0));
+        assert!(snap_next.audio_telemetry.active_filter_graph.contains("aeval="));
+        assert!(playback.inner.lock().preview.next_gain.is_none());
         assert!(playback.inner.lock().prefetched_next.is_none());
 
         playback.shutdown().await;

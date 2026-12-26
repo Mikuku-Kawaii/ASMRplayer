@@ -92,7 +92,7 @@ impl RecognitionService {
         }
         let response = Self::checked(request.send().await.map_err(model_transfer_error)?).await?;
         if response.status() == reqwest::StatusCode::PARTIAL_CONTENT {
-            super::sensevoice_fp16_assets::validate_range(
+            validate_range(
                 response
                     .headers()
                     .get(reqwest::header::CONTENT_RANGE)
@@ -140,10 +140,103 @@ impl RecognitionService {
     }
 }
 
+fn validate_range(value: Option<&str>, offset: u64, size: u64) -> AppResult<()> {
+    let parsed = value
+        .and_then(|v| v.strip_prefix("bytes "))
+        .and_then(|v| v.split_once('/'))
+        .and_then(|(range, total)| {
+            range
+                .split_once('-')
+                .map(|(start, end)| (start, end, total))
+        })
+        .and_then(|(start, end, total)| {
+            Some((
+                start.parse::<u64>().ok()?,
+                end.parse::<u64>().ok()?,
+                total.parse::<u64>().ok()?,
+            ))
+        });
+    if !parsed.is_some_and(|(start, end, total)| {
+        start == offset && end >= start && end < total && total == size
+    }) {
+        return Err(invalid("模型续传范围不匹配，已停止写入"));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn model_download_resume_checks_range_hash_and_reuses_complete_files() {
+        use wiremock::{
+            matchers::{header, method, path},
+            Mock, MockServer, ResponseTemplate,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_and_migrate(&dir.path().join("data"), &dir.path().join("cache"))
+            .unwrap();
+        let svc = RecognitionService::new(db.clone(), db.data_dir.clone(), "test.models.resume");
+        let server = MockServer::start().await;
+        let target = dir.path().join("fixture.bin");
+        let url = format!("{}/file", server.uri());
+        let sha = hex::encode(Sha256::digest(b"abcdef"));
+        std::fs::write(dir.path().join("fixture.part"), b"abc").unwrap();
+        Mock::given(method("GET"))
+            .and(path("/file"))
+            .and(header("Range", "bytes=3-"))
+            .respond_with(
+                ResponseTemplate::new(206)
+                    .insert_header("Content-Range", "bytes 3-5/6")
+                    .set_body_bytes(b"def".to_vec()),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        svc.download_model_asset_once(&target, &url, 6, &sha).await.unwrap();
+        assert_eq!(
+            std::fs::read(dir.path().join("fixture.bin")).unwrap(),
+            b"abcdef"
+        );
+        svc.download_model_asset_once(&target, &url, 6, &sha).await.unwrap(); // no additional HTTP
+        server.verify().await;
+        server.reset().await;
+        std::fs::remove_file(dir.path().join("fixture.bin")).unwrap();
+        std::fs::write(dir.path().join("fixture.part"), b"abc").unwrap();
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"abcdef".to_vec()))
+            .mount(&server)
+            .await;
+        svc.download_model_asset_once(&target, &url, 6, &sha).await.unwrap(); // ignored Range must truncate
+        assert_eq!(
+            std::fs::read(dir.path().join("fixture.bin")).unwrap(),
+            b"abcdef"
+        );
+        server.reset().await;
+        std::fs::remove_file(dir.path().join("fixture.bin")).unwrap();
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"abcdeg".to_vec()))
+            .mount(&server)
+            .await;
+        assert!(svc.download_model_asset_once(&target, &url, 6, &sha).await.is_err());
+        assert!(!dir.path().join("fixture.bin").exists());
+    }
+
+    #[test]
+    fn model_range_must_match_the_requested_offset_and_asset_size() {
+        assert!(validate_range(Some("bytes 100-199/200"), 100, 200).is_ok());
+        for bad in [
+            None,
+            Some("bytes 0-199/200"),
+            Some("bytes 100-200/200"),
+            Some("bytes 100-199/*"),
+        ] {
+            assert!(validate_range(bad, 100, 200).is_err());
+        }
+    }
+
 
     async fn request(socket: &mut tokio::net::TcpStream) -> String {
         let mut bytes = Vec::new();

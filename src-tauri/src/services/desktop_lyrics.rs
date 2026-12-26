@@ -8,26 +8,33 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
-use tauri::{Emitter, LogicalSize, Manager, PhysicalPosition};
+use tauri::{Emitter, Manager, PhysicalPosition, PhysicalSize};
 
 const KEY: &str = "desktop_lyrics_v1";
 #[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LyricsContentBounds {
     x: f64,
     y: f64,
     width: f64,
     height: f64,
+    viewport_width: f64,
+    viewport_height: f64,
 }
 
-fn content_region(bounds: LyricsContentBounds, dpi: f64, size: (u32, u32)) -> AppResult<(i32, i32, i32, i32)> {
-    if ![bounds.x, bounds.y, bounds.width, bounds.height, dpi].iter().all(|n| n.is_finite())
-        || bounds.width <= 0. || bounds.height <= 0. || dpi <= 0.
+fn content_region(bounds: LyricsContentBounds, size: (u32, u32)) -> AppResult<(i32, i32, i32, i32)> {
+    if ![bounds.x, bounds.y, bounds.width, bounds.height, bounds.viewport_width, bounds.viewport_height].iter().all(|n| n.is_finite())
+        || bounds.width <= 0. || bounds.height <= 0. || bounds.viewport_width <= 0. || bounds.viewport_height <= 0.
     { return Err(error("字幕区域无效")); }
+    // WebView2 and the HWND can receive DPI changes in different frames. Map the
+    // complete CSS measurement to the actual client area, including after a move.
+    let sx = size.0 as f64 / bounds.viewport_width;
+    let sy = size.1 as f64 / bounds.viewport_height;
     // Keep the shadow and 4px entry motion visible, without retaining the full frame.
-    let left = ((bounds.x - 8.) * dpi).floor().clamp(0., size.0 as f64) as i32;
-    let top = ((bounds.y - 8.) * dpi).floor().clamp(0., size.1 as f64) as i32;
-    let right = ((bounds.x + bounds.width + 8.) * dpi).ceil().clamp(0., size.0 as f64) as i32;
-    let bottom = ((bounds.y + bounds.height + 8.) * dpi).ceil().clamp(0., size.1 as f64) as i32;
+    let left = ((bounds.x - 8.) * sx).floor().clamp(0., size.0 as f64) as i32;
+    let top = ((bounds.y - 8.) * sy).floor().clamp(0., size.1 as f64) as i32;
+    let right = ((bounds.x + bounds.width + 8.) * sx).ceil().clamp(0., size.0 as f64) as i32;
+    let bottom = ((bounds.y + bounds.height + 8.) * sy).ceil().clamp(0., size.1 as f64) as i32;
     if right <= left || bottom <= top { return Err(error("字幕区域超出窗口")); }
     Ok((left, top, right, bottom))
 }
@@ -35,7 +42,7 @@ fn content_region(bounds: LyricsContentBounds, dpi: f64, size: (u32, u32)) -> Ap
 fn apply_region(win: &tauri::WebviewWindow, bounds: Option<LyricsContentBounds>) -> AppResult<()> {
     let size = win.inner_size().map_err(error)?;
     let dpi = win.scale_factor().map_err(error)?;
-    let rect = bounds.map(|bounds| content_region(bounds, dpi, (size.width, size.height))).transpose()?;
+    let rect = bounds.map(|bounds| content_region(bounds, (size.width, size.height))).transpose()?;
     #[cfg(windows)]
     {
         let raw = win.hwnd().map_err(error)?.0 as isize;
@@ -44,7 +51,9 @@ fn apply_region(win: &tauri::WebviewWindow, bounds: Option<LyricsContentBounds>)
             let region = rect.map(|(left, top, right, bottom)| CreateRoundRectRgn(left, top, right, bottom, (12. * dpi) as i32, (12. * dpi) as i32));
             if region.is_some_and(|region| region.0.is_null()) { return; }
             let hwnd = HWND(raw as *mut _);
-            if SetWindowRgn(hwnd, region, true) == 0 {
+            // Synchronous frame painting can leave native title/icon fragments
+            // behind the transparent WebView when a region moves across screens.
+            if SetWindowRgn(hwnd, region, false) == 0 {
                 if let Some(region) = region { let _ = DeleteObject(region.into()); }
                 eprintln!("Desktop lyrics input region update failed");
                 return;
@@ -105,6 +114,13 @@ pub struct LyricsPatch {
     pub language_mode: Option<LyricsLanguageMode>,
 }
 impl LyricsSettings {
+    pub(crate) fn read(db: &Database) -> AppResult<Self> {
+        db.get_setting(KEY)?
+            .map(|s| serde_json::from_str(&s).map_err(error))
+            .unwrap_or_else(|| Ok(Self::default()))
+            .map(Self::with_language_mode)
+    }
+
     fn with_language_mode(mut self) -> Self {
         let mode = self.language_mode.unwrap_or(if self.show_translation {
             LyricsLanguageMode::Bilingual
@@ -179,7 +195,7 @@ pub struct DesktopLyricsService {
     app: tauri::AppHandle,
     gate: Arc<Mutex<()>>,
     ready: Arc<AtomicBool>,
-    content_bounds: Arc<Mutex<Option<(u64, LyricsContentBounds)>>>,
+    content_bounds: Arc<Mutex<Option<LyricsContentBounds>>>,
 }
 impl DesktopLyricsService {
     pub fn new(db: Database, app: tauri::AppHandle) -> Self {
@@ -192,11 +208,7 @@ impl DesktopLyricsService {
         }
     }
     pub fn settings(&self) -> AppResult<LyricsSettings> {
-        self.db
-            .get_setting(KEY)?
-            .map(|s| serde_json::from_str(&s).map_err(error))
-            .unwrap_or_else(|| Ok(LyricsSettings::default()))
-            .map(LyricsSettings::with_language_mode)
+        LyricsSettings::read(&self.db)
     }
     pub fn update(&self, patch: LyricsPatch) -> AppResult<LyricsSettings> {
         let _guard = self.gate.lock();
@@ -242,20 +254,33 @@ impl DesktopLyricsService {
         Ok(())
     }
     fn apply_input_region(&self, win: &tauri::WebviewWindow, settings: &LyricsSettings) -> AppResult<()> {
-        let bounds = self.content_bounds.lock().filter(|(revision, _)| settings.locked && *revision == settings.revision).map(|(_, bounds)| bounds);
-        apply_region(win, bounds)?;
-        // While waiting for the first text measurement, don't block the whole desktop frame.
-        win.set_ignore_cursor_events(settings.locked && bounds.is_none()).map_err(error)
+        // Keep the previous clip until the new measurement arrives. Switching
+        // WS_EX_LAYERED on/off here invalidates the transparent WebView surface.
+        let bounds = if settings.locked { *self.content_bounds.lock() } else { None };
+        apply_region(win, bounds)
+    }
+    pub fn refresh_viewport(&self) -> AppResult<()> {
+        let _guard = self.gate.lock();
+        if !self.ready.load(Ordering::SeqCst) { return Ok(()); }
+        let settings = self.settings()?;
+        let win = self.app.get_webview_window("desktop-lyrics").ok_or_else(|| error("窗口尚未创建"))?;
+        // Never reposition during the native drag loop.
+        if let Some(mon) = win.current_monitor().map_err(error)? {
+            let target = frame_size(&settings, &mon);
+            if win.inner_size().map_err(error)? != target {
+                win.set_size(target).map_err(error)?;
+            }
+        }
+        self.apply_input_region(&win, &settings)
     }
     pub fn set_content_bounds(&self, revision: u64, bounds: LyricsContentBounds) -> AppResult<()> {
         let _guard = self.gate.lock();
         let settings = self.settings()?;
         if !settings.locked || settings.revision != revision { return Ok(()); }
         let win = self.app.get_webview_window("desktop-lyrics").ok_or_else(|| error("窗口尚未创建"))?;
-        let size = win.inner_size().map_err(error)?;
-        content_region(bounds, win.scale_factor().map_err(error)?, (size.width, size.height))?;
-        *self.content_bounds.lock() = Some((revision, bounds));
-        self.apply_input_region(&win, &settings)
+        apply_region(&win, Some(bounds))?;
+        *self.content_bounds.lock() = Some(bounds);
+        Ok(())
     }
     pub fn save_position(&self) -> AppResult<()> {
         let _guard = self.gate.lock();
@@ -358,7 +383,12 @@ impl DesktopLyricsService {
                 .get_setting("desktop_lyrics_position")?
                 .and_then(|x| serde_json::from_str(&x).ok())
         };
-        let selected = saved
+        let live = !reset && self.ready.load(Ordering::SeqCst);
+        // The top-left may still be on the other display while most of this
+        // wide window has already crossed the seam.
+        let selected = if live {
+            win.current_monitor().map_err(error)?
+        } else { saved
             .and_then(|(x, y)| {
                 monitors.iter().find(|m| {
                     x >= m.position().x
@@ -367,28 +397,22 @@ impl DesktopLyricsService {
                         && y < m.position().y + m.size().height as i32
                 })
             })
-            .cloned();
+            .cloned() };
         let selected_exists = selected.is_some();
         let mon = selected
             .or(win.primary_monitor().map_err(error)?)
             .ok_or_else(|| error("没有可用屏幕"))?;
         let scale = mon.scale_factor();
-        let width = 840_f64
-            .min(mon.size().width as f64 / scale - 32.0)
-            .max(200.0);
-        let height = (s.font_size as f64 * 4.0 + 32.0).min(mon.size().height as f64 / scale - 32.0);
-        let w = (width * scale) as i32;
-        let h = (height * scale) as i32;
-        let min_x = mon.position().x;
-        let min_y = mon.position().y;
-        let max_x = (min_x + mon.size().width as i32 - w).max(min_x);
-        let max_y = (min_y + mon.size().height as i32 - h).max(min_y);
-        let (x, y) = saved.unwrap_or((
-            min_x + (mon.size().width as i32 - w) / 2,
+        let size = frame_size(s, &mon);
+        let area = mon.work_area();
+        let min_x = area.position.x;
+        let min_y = area.position.y;
+        let max_x = min_x + (area.size.width - size.width) as i32;
+        let max_y = min_y + (area.size.height - size.height) as i32;
+        let (x, y) = saved.filter(|_| selected_exists).unwrap_or((
+            min_x + (area.size.width - size.width) as i32 / 2,
             max_y - (64.0 * scale) as i32,
         ));
-        win.set_size(LogicalSize::new(width, height))
-            .map_err(error)?;
         // Locking never moves the anchor, including when changing font size.
         let (x, y) = constrain_position(
             (x, y),
@@ -396,8 +420,25 @@ impl DesktopLyricsService {
             (max_x, max_y),
             s.locked && selected_exists,
         );
-        win.set_position(PhysicalPosition::new(x, y)).map_err(error)
+        if !live || saved != Some((x, y)) {
+            win.set_position(PhysicalPosition::new(x, y)).map_err(error)?;
+        }
+        // LogicalSize here uses the previous display's scale during restore.
+        if win.inner_size().map_err(error)? != size {
+            win.set_size(size).map_err(error)?;
+        }
+        Ok(())
     }
+}
+
+fn frame_size(settings: &LyricsSettings, mon: &tauri::Monitor) -> PhysicalSize<u32> {
+    let area = mon.work_area().size;
+    let scale = mon.scale_factor();
+    let extent = |logical: f64, available: u32| {
+        let margin = (32. * scale).round() as u32;
+        ((logical * scale).round() as u32).min(available.saturating_sub(margin).max(1)).min(available)
+    };
+    PhysicalSize::new(extent(840., area.width), extent(settings.font_size as f64 * 4. + 32., area.height))
 }
 
 #[cfg(test)]
@@ -423,13 +464,20 @@ mod tests {
     }
     #[test]
     fn locked_region_fits_text_with_small_padding_and_monitor_scale() {
-        let bounds = LyricsContentBounds { x: 320., y: 65., width: 200., height: 40. };
-        assert_eq!(content_region(bounds, 1., (840, 160)).unwrap(), (312, 57, 528, 113));
-        assert_eq!(content_region(bounds, 2., (1680, 320)).unwrap(), (624, 114, 1056, 226));
-        assert_eq!(content_region(LyricsContentBounds { x: 0., y: 0., width: 840., height: 160. }, 1., (840, 160)).unwrap(), (0, 0, 840, 160));
-        assert!(content_region(LyricsContentBounds { width: f64::NAN, ..bounds }, 1., (840, 160)).is_err());
-        assert!(content_region(LyricsContentBounds { width: 0., ..bounds }, 1., (840, 160)).is_err());
-        assert!(content_region(LyricsContentBounds { x: 900., ..bounds }, 1., (840, 160)).is_err());
+        let bounds = LyricsContentBounds { x: 320., y: 65., width: 200., height: 40., viewport_width: 840., viewport_height: 160. };
+        assert_eq!(content_region(bounds, (840, 160)).unwrap(), (312, 57, 528, 113));
+        assert_eq!(content_region(bounds, (1680, 320)).unwrap(), (624, 114, 1056, 226));
+        assert_eq!(content_region(LyricsContentBounds { x: 0., y: 0., width: 840., height: 160., ..bounds }, (840, 160)).unwrap(), (0, 0, 840, 160));
+        assert!(content_region(LyricsContentBounds { width: f64::NAN, ..bounds }, (840, 160)).is_err());
+        assert!(content_region(LyricsContentBounds { width: 0., ..bounds }, (840, 160)).is_err());
+        assert!(content_region(LyricsContentBounds { x: 900., ..bounds }, (840, 160)).is_err());
+        assert!(content_region(LyricsContentBounds { viewport_width: 0., ..bounds }, (840, 160)).is_err());
+        // Same CSS geometry on a second screen, then a viewport
+        // measured before WebView2 finished applying its new scale.
+        assert_eq!(content_region(bounds, (1260, 240)).unwrap(), (468, 85, 792, 170));
+        let transitional = LyricsContentBounds { x: 640., y: 130., width: 400., height: 80.,
+            viewport_width: 1680., viewport_height: 320. };
+        assert_eq!(content_region(transitional, (1260, 240)).unwrap(), (474, 91, 786, 164));
     }
     #[test]
     fn locked_anchor_survives_larger_font_near_monitor_edge() {

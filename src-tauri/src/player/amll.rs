@@ -1,28 +1,91 @@
-use crate::domain::{sanitize_smtc_track_title, SubtitleCueDto};
+use crate::domain::SubtitleCueDto;
+#[path = "lyrics_http.rs"]
+mod lyrics_http;
 use parking_lot::{Mutex, RwLock};
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 pub const DEFAULT_AMLL_PORT: u16 = 23330;
+fn winisland_config() -> Option<PathBuf> {
+    // Unit tests create short-lived cache roots and may share the real
+    // Windows profile. Never redirect WinIsland to any of those roots.
+    if cfg!(test) {
+        return None;
+    }
+    std::env::var_os("USERPROFILE")
+        .map(|home| PathBuf::from(home).join(".winisland").join("config.toml"))
+}
+
+pub fn has_winisland_config() -> bool {
+    winisland_config().is_some_and(|path| path.is_file())
+}
 const MAX_AMLL_CLIENTS: usize = 8;
 // Covers handshake workers as well as established sockets.
 struct ConnectionSlot(Arc<AtomicUsize>);
 impl ConnectionSlot {
     fn acquire(count: &Arc<AtomicUsize>) -> Option<Self> {
-        count.fetch_update(Ordering::AcqRel, Ordering::Relaxed,
-            |n| (n < MAX_AMLL_CLIENTS).then_some(n + 1)).ok()?;
+        count
+            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| {
+                (n < MAX_AMLL_CLIENTS).then_some(n + 1)
+            })
+            .ok()?;
         Some(Self(count.clone()))
     }
 }
 impl Drop for ConnectionSlot {
-    fn drop(&mut self) { self.0.fetch_sub(1, Ordering::AcqRel); }
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
-struct WsClient { stream: TcpStream, _slot: ConnectionSlot }
+type WsClient = tokio::sync::mpsc::Sender<Arc<Vec<u8>>>;
 
+// Keep network I/O off mpv's event loop. Slow consumers reconnect with a
+// fresh document instead of accumulating an unbounded backlog of old lines.
+async fn pump_ws(
+    stream: TcpStream,
+    mut frames: tokio::sync::mpsc::Receiver<Arc<Vec<u8>>>,
+    _slot: ConnectionSlot,
+) -> std::io::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::time::timeout;
+    stream.set_nonblocking(true)?;
+    let mut stream = tokio::net::TcpStream::from_std(stream)?;
+    let limit = Duration::from_secs(3);
+    loop {
+        tokio::select! {
+            frame = frames.recv() => {
+                let Some(frame) = frame else { return Ok(()) };
+                timeout(limit, stream.write_all(&frame)).await??;
+            }
+            ready = stream.readable() => {
+                ready?;
+                let mut first = [0];
+                match stream.try_read(&mut first) {
+                    Ok(0) => return Ok(()),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    Err(e) => return Err(e),
+                    _ => {}
+                }
+                // A one-way feed accepts only masked, unfragmented control frames.
+                if !matches!(first[0], 0x88..=0x8a) { return Ok(()); }
+                let size = timeout(limit, stream.read_u8()).await??;
+                if !(128..=253).contains(&size) { return Ok(()); }
+                let mut payload = vec![0; 4 + (size & 127) as usize];
+                timeout(limit, stream.read_exact(&mut payload)).await??;
+                if first[0] != 0x8a {
+                    let mut reply = vec![if first[0] == 0x89 { 0x8a } else { 0x88 }, size & 127];
+                    reply.extend(payload[4..].iter().enumerate().map(|(i,b)| *b ^ payload[i%4]));
+                    timeout(limit, stream.write_all(&reply)).await??;
+                    if first[0] == 0x88 { return Ok(()); }
+                }
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AmllTrackState {
@@ -30,7 +93,7 @@ pub struct AmllTrackState {
     pub title: String,
     pub artist: String,
     pub album: String,
-    pub cover_path: Option<String>,
+    pub record_id: u32,
     pub duration_ms: i64,
     pub position_ms: i64,
     pub is_playing: bool,
@@ -40,105 +103,117 @@ pub struct AmllTrackState {
     pub ttml_text: String,
 }
 
-static GLOBAL_AMLL_HUB: std::sync::OnceLock<Arc<AmllBroadcastHub>> = std::sync::OnceLock::new();
+/// The listener belongs to the sharing option, not to the lifetime of mpv.
+/// A blocked port leaves local files usable, without pointing users at another app.
+#[derive(Default)]
+pub struct LyricsServer {
+    pub hub: Arc<AmllBroadcastHub>,
+    _stop: Option<tokio::sync::oneshot::Sender<()>>,
+}
 
+impl LyricsServer {
+    pub fn bind(port: u16) -> std::io::Result<Self> {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))?;
+        listener.set_nonblocking(true)?;
+        let hub = Arc::new(AmllBroadcastHub {
+            port: listener.local_addr()?.port(),
+            ..Default::default()
+        });
+        let owner = hub.clone();
+        let (stop, mut stopped) = tokio::sync::oneshot::channel();
+        crate::domain::spawn_bg_task(async move {
+            let Ok(listener) = tokio::net::TcpListener::from_std(listener) else {
+                return;
+            };
+            loop {
+                let accepted = tokio::select! {
+                    _ = &mut stopped => break,
+                    pair = listener.accept() => pair,
+                };
+                let Ok((stream, _)) = accepted else { break };
+                let Ok(stream) = stream.into_std() else {
+                    continue;
+                };
+                if stream.set_nonblocking(false).is_err() {
+                    continue;
+                }
+                // Client writes never run on the async listener.
+                owner.prune_disconnected_clients();
+                let Some(slot) = ConnectionSlot::acquire(&owner.connections) else {
+                    continue;
+                };
+                let hub = owner.clone();
+                tokio::task::spawn_blocking(move || {
+                    AmllBroadcastHub::handle_incoming_connection(hub, stream, slot)
+                });
+            }
+        });
+        Ok(Self {
+            hub,
+            _stop: Some(stop),
+        })
+    }
+}
+
+#[derive(Default)]
 pub struct AmllBroadcastHub {
     state: RwLock<AmllTrackState>,
     ws_clients: Mutex<Vec<WsClient>>,
     connections: Arc<AtomicUsize>,
-    winisland_was_online: AtomicBool,
-    port: u16,
+    pub port: u16,
 }
 
 impl AmllBroadcastHub {
-    pub fn global() -> Arc<Self> {
-        GLOBAL_AMLL_HUB
-            .get_or_init(|| {
-                let port = std::env::var("ASMR_AMLL_PORT")
-                    .ok()
-                    .and_then(|s| s.parse::<u16>().ok())
-                    .unwrap_or(DEFAULT_AMLL_PORT);
-                let hub = Arc::new(Self {
-                    state: RwLock::new(AmllTrackState::default()),
-                    ws_clients: Mutex::new(Vec::new()),
-                    connections: Arc::new(AtomicUsize::new(0)),
-                    winisland_was_online: AtomicBool::new(false),
-                    port,
-                });
-                Self::spawn_listener(hub.clone());
-                hub
-            })
-            .clone()
-    }
-
-    pub fn port(&self) -> u16 {
-        self.port
-    }
-
-    pub fn get_state(&self) -> AmllTrackState {
-        self.state.read().clone()
-    }
-
-    fn spawn_listener(hub: Arc<Self>) {
-        let addr = SocketAddr::from(([127, 0, 0, 1], hub.port));
-        std::thread::Builder::new()
-            .name("amll-local-server".into())
-            .spawn(move || {
-                let Ok(listener) = TcpListener::bind(addr) else {
-                    return;
-                };
-                for stream in listener.incoming().flatten() {
-                    hub.prune_disconnected_clients();
-                    let Some(slot) = ConnectionSlot::acquire(&hub.connections) else { continue; };
-                    let hub_conn = hub.clone();
-                    let _ = std::thread::Builder::new().name("amll-client".into()).spawn(move || {
-                        Self::handle_incoming_connection(hub_conn, stream, slot);
-                    });
-                }
-            })
-            .ok();
-    }
-
     fn handle_incoming_connection(hub: Arc<Self>, mut stream: TcpStream, slot: ConnectionSlot) {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
         let _ = stream.set_nodelay(true);
 
-        let mut buf = [0u8; 4096];
-        let Ok(n) = stream.read(&mut buf) else {
-            return;
-        };
-        if n == 0 {
-            return;
+        let mut buf = [0u8; 8192];
+        let mut n = 0;
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !buf[..n].windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+            if n == buf.len() || std::time::Instant::now() >= deadline {
+                return;
+            }
+            match stream.read(&mut buf[n..]) {
+                Ok(0) | Err(_) => return,
+                Ok(count) => n += count,
+            }
         }
         let req_str = String::from_utf8_lossy(&buf[..n]);
-        let first_line = req_str.lines().next().unwrap_or("");
-        let mut parts = first_line.split_whitespace();
-        let _method = parts.next().unwrap_or("GET");
+        let mut parts = req_str.lines().next().unwrap_or("").split_whitespace();
+        let method = parts.next();
         let raw_path = parts.next().unwrap_or("/");
-
-        // Check if this is a WebSocket upgrade request
-        let mut ws_key: Option<String> = None;
+        let mut ws_key = None;
         let mut is_upgrade = false;
-        for line in req_str.lines().skip(1) {
-            let line = line.trim();
-            if line.is_empty() {
-                break;
-            }
+        let mut host = None;
+        let mut origin = None;
+        for line in req_str.lines().skip(1).take_while(|line| !line.is_empty()) {
             if let Some((k, v)) = line.split_once(':') {
-                let k_lower = k.trim().to_ascii_lowercase();
-                let v_trim = v.trim();
-                if k_lower == "upgrade" && v_trim.eq_ignore_ascii_case("websocket") {
-                    is_upgrade = true;
-                } else if k_lower == "sec-websocket-key" {
-                    ws_key = Some(v_trim.to_string());
+                match k.trim().to_ascii_lowercase().as_str() {
+                    "upgrade" => is_upgrade = v.trim().eq_ignore_ascii_case("websocket"),
+                    "sec-websocket-key" => ws_key = Some(v.trim()),
+                    "host" if host.is_none() => host = Some(v.trim()),
+                    "origin" if origin.is_none() => origin = Some(v.trim()),
+                    "host" | "origin" => return,
+                    _ => {}
                 }
             }
+        }
+        let local = format!("127.0.0.1:{}", hub.port);
+        let name = format!("localhost:{}", hub.port);
+        if method != Some("GET")
+            || !(host == Some(&local) || host == Some(&name))
+            || origin.is_some_and(|o| o != format!("http://{}", host.unwrap_or_default()))
+        {
+            write_http_response(&mut stream, "403 Forbidden", "text/plain", b"");
+            return;
         }
 
         if is_upgrade {
             if let Some(key) = ws_key {
-                let accept = compute_websocket_accept(&key);
+                let accept = compute_websocket_accept(key);
                 let handshake = format!(
                     "HTTP/1.1 101 Switching Protocols\r\n\
                      Upgrade: websocket\r\n\
@@ -147,222 +222,137 @@ impl AmllBroadcastHub {
                     accept
                 );
                 if stream.write_all(handshake.as_bytes()).is_ok() {
-                    let _ = stream.set_read_timeout(None);
-                    // Send initial AMLL state snapshot to the newly connected WebSocket client
-                    let snap = hub.state.read().clone();
-                    let init_msgs = build_amll_track_messages(&snap);
-                    for msg in init_msgs {
-                        let frame = encode_ws_text_frame(&msg);
-                        if stream.write_all(&frame).is_err() {
+                    let (tx, rx) = tokio::sync::mpsc::channel(24);
+                    let snap = {
+                        // Register under the snapshot lock so even a simultaneous
+                        // seek or privacy switch is queued after this snapshot.
+                        let guard = hub.state.read();
+                        hub.ws_clients.lock().push(tx);
+                        guard.clone()
+                    };
+                    for msg in build_amll_track_messages(&snap)
+                        .into_iter()
+                        .chain([build_amll_progress_message(&snap)])
+                    {
+                        if stream.write_all(&encode_ws_text_frame(&msg)).is_err() {
                             return;
                         }
                     }
-                    let progress_msg = build_amll_progress_message(&snap);
-                    let _ = stream.write_all(&encode_ws_text_frame(&progress_msg));
-                    let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
-                    hub.ws_clients.lock().push(WsClient { stream, _slot: slot });
+                    crate::domain::spawn_bg_task(async move {
+                        let _ = pump_ws(stream, rx, slot).await;
+                    });
                 }
             }
             return;
         }
 
-        // Otherwise handle HTTP requests (AMLL TTML / LRC / search / status endpoints)
-        let snap = hub.state.read().clone();
-        let path_only = raw_path.split('?').next().unwrap_or("/");
-
-        match path_only {
-            "/v1/lyrics/search" | "/search" | "/api/v1/lyrics/search" => {
-                let body = if snap.cues.is_empty() {
-                    serde_json::json!({ "candidates": [] }).to_string()
-                } else {
-                    serde_json::json!({
-                        "candidates": [
-                            {
-                                "id": snap.version_id.as_deref().unwrap_or("asmr-active"),
-                                "musicNames": [snap.title],
-                                "artistNames": [snap.artist],
-                                "album": snap.album,
-                                "score": 100
-                            }
-                        ]
-                    })
-                    .to_string()
-                };
-                write_http_response(&mut stream, "200 OK", "application/json; charset=utf-8", body.as_bytes());
-            }
-            "/v1/lyrics/get" | "/get" | "/api/v1/lyrics/get" | "/lyrics.ttml" => {
-                if snap.ttml_text.is_empty() {
-                    write_http_response(&mut stream, "404 Not Found", "text/plain; charset=utf-8", b"");
-                } else {
-                    write_http_response(
-                        &mut stream,
-                        "200 OK",
-                        "application/xml; charset=utf-8",
-                        snap.ttml_text.as_bytes(),
-                    );
-                }
-            }
-            "/lyrics.lrc" | "/lrc" => {
-                write_http_response(
-                    &mut stream,
-                    "200 OK",
-                    "text/plain; charset=utf-8",
-                    snap.lrc_text.as_bytes(),
-                );
-            }
-            _ => {
-                let body = serde_json::json!({
-                    "protocol": "AMLL-Local-Bridge",
-                    "port": hub.port,
-                    "title": snap.title,
-                    "artist": snap.artist,
-                    "album": snap.album,
-                    "durationMs": snap.duration_ms,
-                    "positionMs": snap.position_ms,
-                    "isPlaying": snap.is_playing,
-                    "activeCue": snap.active_cue_text,
-                    "cueCount": snap.cues.len(),
-                    "lrc": snap.lrc_text,
-                })
-                .to_string();
-                write_http_response(&mut stream, "200 OK", "application/json; charset=utf-8", body.as_bytes());
-            }
-        }
+        lyrics_http::serve(&hub, &mut stream, raw_path);
     }
 
     fn prune_disconnected_clients(&self) {
-        // Paused playback may not broadcast, so reap closed sockets before admitting reconnects.
-        self.ws_clients.lock().retain_mut(|client| {
-            if client.stream.set_nonblocking(true).is_err() { return false; }
-            let mut byte = [0];
-            let connected = match client.stream.peek(&mut byte) {
-                Ok(0) => false,
-                Ok(_) => byte[0] & 0x0f != 8, // WebSocket close frame
-                Err(error) => matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted),
-            };
-            client.stream.set_nonblocking(false).is_ok() && connected
-        });
+        self.ws_clients.lock().retain(|client| !client.is_closed());
     }
 
-    pub fn broadcast_ws_message(&self, json_text: &str) {
+    fn broadcast_ws_message(&self, json_text: &str) {
         let mut clients = self.ws_clients.lock();
-        if clients.is_empty() { return; }
-        let frame = encode_ws_text_frame(json_text);
-        clients.retain_mut(|client| client.stream.write_all(&frame).is_ok());
+        if clients.is_empty() {
+            return;
+        }
+        let frame = Arc::new(encode_ws_text_frame(json_text));
+        clients.retain(|client| client.try_send(frame.clone()).is_ok());
     }
 
-    /// Updates the active track and its matched subtitle cues, writes `.lrc` into `cache_dir/smtc_lrc`,
-    /// syncs WinIsland local LRC configuration if present, and broadcasts AMLL `setMusicInfo` + `setLyric`.
-    /// Returns `true` if WinIsland's `config.toml` was updated on disk.
-    pub fn update_track_and_subtitles(
-        &self,
-        cache_dir: &Path,
-        version_id: Option<String>,
-        raw_title: &str,
-        artist: &str,
-        album: &str,
-        cover_path: Option<String>,
-        duration_ms: i64,
-        position_ms: i64,
-        is_playing: bool,
-        cues: Vec<SubtitleCueDto>,
-    ) -> bool {
-        let clean_title = sanitize_smtc_track_title(raw_title);
-        // Progress-only updates must not reformat/copy whole subtitle documents or rewrite files.
-        let unchanged = {
-            let guard = self.state.read();
-            guard.version_id == version_id && guard.title == clean_title
-                && guard.artist == artist && guard.album == album
-                && guard.cover_path == cover_path && guard.cues == cues
-        };
-        if unchanged {
-            self.update_progress(position_ms, duration_ms, is_playing);
-            return false;
-        }
-        let active_cue_text = find_active_cue_at(&cues, position_ms);
-        let lrc_text = if cues.is_empty() {
-            String::new()
-        } else {
-            format_cues_as_lrc(&clean_title, artist, album, &cues)
-        };
-        let ttml_text = if cues.is_empty() {
-            String::new()
-        } else {
-            format_cues_as_ttml(&clean_title, artist, album, &cues)
-        };
-
-        let next_state = AmllTrackState {
-            version_id,
-            title: clean_title.clone(),
-            artist: artist.to_string(),
-            album: album.to_string(),
-            cover_path,
-            duration_ms,
-            position_ms,
-            is_playing,
-            cues,
-            active_cue_text,
-            lrc_text,
-            ttml_text,
-        };
-
-        *self.state.write() = next_state.clone();
-
-        let smtc_lrc_dir = cache_dir.join("smtc_lrc");
-        let winisland_config_updated = if !next_state.cues.is_empty() {
-            let _ = write_smtc_lrc_files(&smtc_lrc_dir, &clean_title, artist, &next_state.lrc_text);
-            self.sync_winisland_config(&smtc_lrc_dir, true)
-        } else {
-            self.sync_winisland_config(&smtc_lrc_dir, false)
-        };
-
+    /// Replace a track once. Position changes share its timed document.
+    pub fn publish(&self, state: AmllTrackState) {
+        let mut guard = self.state.write();
+        *guard = state;
         if !self.ws_clients.lock().is_empty() {
-            for msg in build_amll_track_messages(&next_state) {
+            for msg in build_amll_track_messages(&guard) {
                 self.broadcast_ws_message(&msg);
             }
+            self.broadcast_ws_message(&build_amll_progress_message(&guard));
         }
-        let progress_msg = build_amll_progress_message(&next_state);
-        self.broadcast_ws_message(&progress_msg);
-
-        winisland_config_updated
     }
 
-    /// Updates playback position and active subtitle cue on playback ticks, broadcasting AMLL `onPlayProgress`.
-    pub fn update_progress(&self, position_ms: i64, duration_ms: i64, is_playing: bool) -> Option<String> {
-        let (progress_msg, active_cue) = {
-            let mut guard = self.state.write();
-            guard.position_ms = position_ms.max(0);
-            if duration_ms > 0 {
-                guard.duration_ms = duration_ms;
+    pub fn update_progress(&self, position_ms: i64, is_playing: bool) -> Option<String> {
+        let mut guard = self.state.write();
+        guard.position_ms = position_ms.max(0);
+        let changed = guard.is_playing != is_playing;
+        guard.is_playing = is_playing;
+        guard.active_cue_text = current_line(&guard.cues, guard.position_ms).map(str::to_owned);
+        if !self.ws_clients.lock().is_empty() {
+            if changed {
+                self.broadcast_ws_message(if is_playing {
+                    r#"{"type":"onResumed"}"#
+                } else {
+                    r#"{"type":"onPaused"}"#
+                });
             }
-            guard.is_playing = is_playing;
-            guard.active_cue_text = find_active_cue_at(&guard.cues, guard.position_ms);
-            (
-                build_amll_progress_message(&guard),
-                guard.active_cue_text.clone(),
-            )
-        };
-        self.broadcast_ws_message(&progress_msg);
-        active_cue
+            self.broadcast_ws_message(&build_amll_progress_message(&guard));
+        }
+        guard.active_cue_text.clone()
+    }
+}
+
+/// Match the desktop lyrics' hold-last-line behaviour, including seeks into gaps.
+pub fn current_line(cues: &[SubtitleCueDto], position_ms: i64) -> Option<&str> {
+    let past = cues.partition_point(|cue| cue.start_ms <= position_ms);
+    past.checked_sub(1).map(|i| cues[i].text.as_str())
+}
+
+// Retain the older on-disk integration separately from the opt-in live outputs.
+#[derive(Default)]
+pub struct WinIslandSync {
+    last: Mutex<Option<u64>>,
+    winisland_was_online: AtomicBool,
+}
+
+impl WinIslandSync {
+    pub fn update(
+        &self,
+        cache_dir: &Path,
+        title: &str,
+        artist: &str,
+        album: &str,
+        cues: &[SubtitleCueDto],
+    ) -> bool {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        if !has_winisland_config() {
+            return false;
+        }
+        let mut hash = DefaultHasher::new();
+        (title, artist, album).hash(&mut hash);
+        for cue in cues {
+            (cue.start_ms, cue.end_ms, &cue.text).hash(&mut hash);
+        }
+        let signature = hash.finish();
+        let mut last = self.last.lock();
+        if *last == Some(signature) {
+            return false;
+        }
+        let dir = cache_dir.join("smtc_lrc");
+        if !cues.is_empty() {
+            let text = format_cues_as_lrc(title, artist, album, cues);
+            if write_smtc_lrc_files(&dir, title, artist, &text).is_err() {
+                return false;
+            }
+        }
+        *last = Some(signature);
+        self.sync_winisland_config(&dir, !cues.is_empty())
     }
 
     pub fn clear_on_stop(&self, cache_dir: &Path) {
-        {
-            let mut guard = self.state.write();
-            *guard = AmllTrackState::default();
+        if self.last.lock().take().is_some() {
+            let _ = self.sync_winisland_config(&cache_dir.join("smtc_lrc"), false);
         }
-        let smtc_lrc_dir = cache_dir.join("smtc_lrc");
-        let _ = self.sync_winisland_config(&smtc_lrc_dir, false);
-        self.broadcast_ws_message(r#"{"type":"onPaused"}"#);
     }
 
     /// Syncs `%USERPROFILE%\.winisland\config.toml` when present on the system so WinIsland
     /// automatically loads local `.lrc` subtitles exported by ASMR Player without failing on NetEase.
     fn sync_winisland_config(&self, smtc_lrc_dir: &Path, has_subtitles: bool) -> bool {
-        let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) else {
+        let Some(cfg_path) = winisland_config() else {
             return false;
         };
-        let cfg_path = home.join(".winisland").join("config.toml");
         if !cfg_path.is_file() {
             return false;
         }
@@ -380,8 +370,13 @@ impl AmllBroadcastHub {
         let mut modified = false;
 
         // 1. Ensure both "com.asmrplayer.desktop" and "asmr.player.desktop" are in smtc_apps if smtc_apps exists
-        if content.contains("com.asmrplayer.desktop") && !content.contains("\"asmr.player.desktop\"") {
-            if let Some(idx) = lines.iter().position(|l| l.contains("\"com.asmrplayer.desktop\"")) {
+        if content.contains("com.asmrplayer.desktop")
+            && !content.contains("\"asmr.player.desktop\"")
+        {
+            if let Some(idx) = lines
+                .iter()
+                .position(|l| l.contains("\"com.asmrplayer.desktop\""))
+            {
                 lines.insert(idx + 1, "    \"asmr.player.desktop\",".to_string());
                 modified = true;
             }
@@ -476,7 +471,10 @@ pub fn format_cues_as_lrc(
     let mut out = String::with_capacity(cues.len() * 48 + 128);
     out.push_str(&format!("[ti:{}]\n", title.replace(['\r', '\n', ']'], " ")));
     if !artist.trim().is_empty() {
-        out.push_str(&format!("[ar:{}]\n", artist.replace(['\r', '\n', ']'], " ")));
+        out.push_str(&format!(
+            "[ar:{}]\n",
+            artist.replace(['\r', '\n', ']'], " ")
+        ));
     }
     if !album.trim().is_empty() {
         out.push_str(&format!("[al:{}]\n", album.replace(['\r', '\n', ']'], " ")));
@@ -524,7 +522,10 @@ pub fn format_cues_as_ttml(
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     out.push_str("<tt xmlns=\"http://www.w3.org/ns/ttml\" xmlns:ttm=\"http://www.w3.org/ns/ttml#metadata\" xmlns:amll=\"http://www.example.com/ns/amll\">\n");
     out.push_str("  <head>\n    <metadata>\n");
-    out.push_str(&format!("      <ttm:title>{}</ttm:title>\n", escape_xml(title)));
+    out.push_str(&format!(
+        "      <ttm:title>{}</ttm:title>\n",
+        escape_xml(title)
+    ));
     out.push_str(&format!(
         "      <amll:meta key=\"musicName\" value=\"{}\"/>\n",
         escape_xml(title)
@@ -569,7 +570,10 @@ fn sanitize_filename_stem(raw: &str) -> String {
     let s: String = raw
         .chars()
         .map(|c| {
-            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' | '\r' | '\n') {
+            if matches!(
+                c,
+                '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' | '\r' | '\n'
+            ) {
                 '_'
             } else {
                 c
@@ -682,7 +686,9 @@ fn write_http_response(stream: &mut TcpStream, status: &str, content_type: &str,
         "HTTP/1.1 {}\r\n\
          Content-Type: {}\r\n\
          Content-Length: {}\r\n\
-         Access-Control-Allow-Origin: *\r\n\
+         Cache-Control: no-store\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         Content-Security-Policy: default-src 'none'; connect-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'self'\r\n\
          Connection: close\r\n\r\n",
         status,
         content_type,
@@ -817,53 +823,85 @@ mod tests {
     fn client_slots_are_bounded_and_released_after_disconnect() {
         let count = Arc::new(AtomicUsize::new(0));
         for _ in 0..1000 {
-            let slots: Vec<_> = (0..MAX_AMLL_CLIENTS).map(|_| ConnectionSlot::acquire(&count).unwrap()).collect();
+            let slots: Vec<_> = (0..MAX_AMLL_CLIENTS)
+                .map(|_| ConnectionSlot::acquire(&count).unwrap())
+                .collect();
             assert!(ConnectionSlot::acquire(&count).is_none());
             drop(slots);
             assert_eq!(count.load(Ordering::Relaxed), 0);
         }
     }
 
-    #[test]
-    fn closed_clients_are_reaped_even_when_playback_is_paused() {
-        let hub = AmllBroadcastHub {
-            state: RwLock::new(AmllTrackState::default()), ws_clients: Mutex::new(Vec::new()),
-            connections: Arc::new(AtomicUsize::new(0)), winisland_was_online: AtomicBool::new(false), port: 0,
-        };
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        for _ in 0..32 {
-            let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-            let (stream, _) = listener.accept().unwrap();
-            hub.ws_clients.lock().push(WsClient { stream, _slot: ConnectionSlot::acquire(&hub.connections).unwrap() });
-            peer.shutdown(std::net::Shutdown::Both).unwrap();
-            let start = std::time::Instant::now();
-            while hub.connections.load(Ordering::Relaxed) != 0 {
-                hub.prune_disconnected_clients();
-                assert!(start.elapsed() < Duration::from_secs(2));
-                std::thread::yield_now();
-            }
+    #[tokio::test]
+    async fn closed_clients_are_reaped_even_when_playback_is_paused() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = LyricsServer::bind(0).unwrap();
+        let hub = &server.hub;
+        for _ in 0..12 {
+            let mut peer = tokio::net::TcpStream::connect(("127.0.0.1", hub.port))
+                .await
+                .unwrap();
+            peer.write_all(format!("GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n", hub.port).as_bytes()).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(4), async {
+                let mut received = Vec::new();
+                while !received.ends_with(b"\r\n\r\n") {
+                    received.push(peer.read_u8().await.unwrap());
+                }
+                assert!(received.starts_with(b"HTTP/1.1 101"));
+                peer.write_all(&[0x89, 0x81, 1, 2, 3, 4, b'a' ^ 1])
+                    .await
+                    .unwrap();
+                while !received.ends_with(&[0x8a, 1, b'a']) {
+                    received.push(peer.read_u8().await.unwrap());
+                }
+                drop(peer);
+                while hub.connections.load(Ordering::Relaxed) != 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            hub.prune_disconnected_clients();
             assert!(hub.ws_clients.lock().is_empty());
         }
     }
 
     #[test]
+    fn playback_tests_never_use_the_desktop_winisland_config() {
+        assert!(winisland_config().is_none());
+    }
+
+    #[test]
     fn progress_only_updates_retain_subtitle_documents_without_disk_writes() {
         let dir = tempfile::tempdir().unwrap();
-        let cues = vec![SubtitleCueDto { index: 0, start_ms: 0, end_ms: 10000, text: "subtitle".into() }];
+        let cues = vec![SubtitleCueDto {
+            index: 0,
+            start_ms: 0,
+            end_ms: 10000,
+            text: "subtitle".into(),
+        }];
         let hub = AmllBroadcastHub {
-            state: RwLock::new(AmllTrackState { version_id: Some("v".into()), title: "Track".into(),
-                cues: cues.clone(), lrc_text: "retained document".into(), ..Default::default() }),
-            ws_clients: Mutex::new(Vec::new()), connections: Arc::new(AtomicUsize::new(0)),
-            winisland_was_online: AtomicBool::new(false), port: 0,
+            state: RwLock::new(AmllTrackState {
+                version_id: Some("v".into()),
+                title: "Track".into(),
+                cues: cues.clone(),
+                lrc_text: "retained document".into(),
+                ..Default::default()
+            }),
+            ws_clients: Mutex::new(Vec::new()),
+            connections: Arc::new(AtomicUsize::new(0)),
+            port: 0,
         };
         let original = hub.state.read().lrc_text.as_ptr();
         for position in 0..1000 {
-            assert!(!hub.update_track_and_subtitles(dir.path(), Some("v".into()), "Track", "", "",
-                None, 10000, position, true, cues.clone()));
+            hub.update_progress(position, true);
         }
         assert_eq!(hub.state.read().lrc_text.as_ptr(), original);
         assert_eq!(hub.state.read().position_ms, 999);
-        assert_eq!(hub.state.read().active_cue_text.as_deref(), Some("subtitle"));
+        assert_eq!(
+            hub.state.read().active_cue_text.as_deref(),
+            Some("subtitle")
+        );
         assert!(!dir.path().join("smtc_lrc").exists());
     }
 

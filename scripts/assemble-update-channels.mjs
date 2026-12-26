@@ -3,7 +3,6 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 
 const repository = "https://github.com/Mikuku-Kawaii/ASMRplayer/releases";
-const bridgeVersion = "26.11.12";
 const windowsKeys = ["windows-x86_64", "windows-x86_64-nsis", "windows-x86_64-msi"];
 
 export function channel(manifest, platform) {
@@ -23,31 +22,33 @@ export function channel(manifest, platform) {
   return { ...manifest, platforms: selected };
 }
 
-async function remote(name, pinned = false) {
-  const url = pinned ? `${repository}/download/v${bridgeVersion}/${name}` : `${repository}/latest/download/${name}`;
-  const response = await fetch(url);
+async function remote(name) {
+  const response = await fetch(`${repository}/latest/download/${name}`);
   if (!response.ok) throw new Error(`Cannot retrieve ${name}: ${response.status}`);
   return await response.text();
 }
 
 export async function assemble(output) {
-  const currentText = await readFile(path.join(output, "latest.json"), "utf8");
-  const current = JSON.parse(currentText);
-  const bridgeText = current.version === bridgeVersion ? currentText : await remote("latest.json", true);
-  const bridge = JSON.parse(bridgeText);
-  if (bridge.version !== bridgeVersion) throw new Error("Bridge version must remain 26.11.12");
-  channel(bridge, "windows");
-  channel(bridge, "android");
-  const readChannel = async (platform, key) => {
-    const source = current.platforms?.[key] ? current : JSON.parse(await remote(`latest-${platform}.json`));
-    return channel(source, platform);
-  };
-  const windows = await readChannel("windows", "windows-x86_64");
-  const android = await readChannel("android", "android-universal");
+  const current = JSON.parse(await readFile(path.join(output, "latest.json"), "utf8"));
+  const hasWindows = windowsKeys.some(key => Object.hasOwn(current.platforms ?? {}, key));
+  const hasAndroid = Object.hasOwn(current.platforms ?? {}, "android-universal");
+  if (!hasWindows && !hasAndroid) throw new Error("Missing release platforms");
+  const windows = channel(hasWindows ? current : JSON.parse(await remote("latest-windows.json")), "windows");
+  const android = channel(hasAndroid ? current : JSON.parse(await remote("latest-android.json")), "android");
+
+  // Older clients compare one version for the entire manifest. Never relabel an older package.
+  let shared;
+  if (windows.version === android.version) {
+    shared = { ...current, platforms: { ...windows.platforms, ...android.platforms } };
+  } else {
+    shared = JSON.parse(await remote("latest.json"));
+    channel(shared, "windows");
+    channel(shared, "android");
+  }
   await writeFile(path.join(output, "latest-windows.json"), JSON.stringify(windows, null, 2) + "\n");
   await writeFile(path.join(output, "latest-android.json"), JSON.stringify(android, null, 2) + "\n");
-  await writeFile(path.join(output, "latest.json"), bridgeText);
-  console.log(`Prepared bridge ${bridge.version}, Windows ${windows.version}, Android ${android.version}`);
+  await writeFile(path.join(output, "latest.json"), JSON.stringify(shared, null, 2) + "\n");
+  console.log(`Prepared shared ${shared.version}, Windows ${windows.version}, Android ${android.version}`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {

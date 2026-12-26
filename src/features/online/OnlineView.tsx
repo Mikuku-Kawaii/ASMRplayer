@@ -1,8 +1,7 @@
 import { PlaylistMenuItem } from "../player/PlaylistPicker";
-import { WorkCardTags } from "../../components/WorkCardTags";
+import { WorkCardBody, useGridDensity, CardSkeletons } from "../../components/WorkCard";
 import { ErrorNotice } from "../../components/ErrorNotice";
 import { Select } from "../../components/Select";
-import { WorkContentBadges } from "../../components/WorkContentBadges";
 import { ContextMenu } from "../../components/ContextMenu";
 import { Toast } from "../../components/Toast";
 import React, { useEffect, useRef, useState, useCallback } from "react";
@@ -13,13 +12,6 @@ import {
   ChevronsLeft,
   ChevronsRight,
   RefreshCw,
-  Flame,
-  Compass,
-  Trophy,
-  Star,
-  Sparkles,
-  Calendar,
-  MessageSquare,
   Download,
   FolderTree,
   Bookmark,
@@ -124,7 +116,8 @@ export const OnlineView: React.FC<OnlineViewProps> = ({
   const [works, setWorks] = useState<ProviderWork[]>([]);
   const [recommendationIdentity, setRecommendationIdentity] = useState<RecommendationIdentity | null>(null);
   const [totalCount, setTotalCount] = useState(0);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const { density, control } = useGridDensity();
   const [queryError, setQueryError] = useState<AppError | null>(null);
 
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
@@ -151,10 +144,13 @@ export const OnlineView: React.FC<OnlineViewProps> = ({
 
   // Request sequence guard so late responses from older queries/pages never overwrite newer pages
   const reqSeqRef = useRef(0);
+  const pageElement = useRef<HTMLDivElement>(null);
 
   const fetchPage = useCallback(
     async (targetPage: number) => {
       const mySeq = ++reqSeqRef.current;
+      const main = pageElement.current?.closest(".main-content");
+      if (main && pageElement.current?.offsetWidth) main.scrollTop = 0;
       setLoading(true);
       setQueryError(null);
       setPage(targetPage);
@@ -280,7 +276,7 @@ export const OnlineView: React.FC<OnlineViewProps> = ({
         const added = await callCommand<boolean>(destination === "collected" ? "toggle_collected" : "toggle_favorite", { workId: detail.id });
         if (!added) throw new Error("作品状态已变化，请重新尝试加入");
       }
-      const target = destination === "collected" ? "音频库" : "喜欢";
+      const target = destination === "collected" ? "音频库" : "我的喜欢";
       setAffinityNotice(`${alreadyAdded ? "已在" : "已加入"}${target}：${work.title}`);
       setContextMenu(current => current?.work.sourceWorkId === work.sourceWorkId ? null : current);
     } catch (error) {
@@ -340,13 +336,13 @@ export const OnlineView: React.FC<OnlineViewProps> = ({
   };
 
   const categories = [
-    { key: "popular", label: "热门作品", icon: Flame },
-    { key: "recommend", label: "推荐作品", icon: Compass },
-    { key: "dl_count", label: "销量榜", icon: Trophy },
-    { key: "rate_average_2dp", label: "好评榜", icon: Star },
-    { key: "create_date", label: "最新收录", icon: Sparkles },
-    { key: "release", label: "最新发售", icon: Calendar },
-    { key: "review_count", label: "热议榜", icon: MessageSquare },
+    { key: "popular", label: "热门作品" },
+    { key: "recommend", label: "推荐作品" },
+    { key: "dl_count", label: "销量榜" },
+    { key: "rate_average_2dp", label: "好评榜" },
+    { key: "create_date", label: "最新收录" },
+    { key: "release", label: "最新发售" },
+    { key: "review_count", label: "热议榜" },
   ];
 
   const totalPages = Math.max(1, Math.ceil(totalCount / Math.max(1, pageSize)));
@@ -357,7 +353,7 @@ export const OnlineView: React.FC<OnlineViewProps> = ({
   const sortHint = fixedOrder ? "当前作品按来源提供的顺序展示" : undefined;
 
   return (
-    <div className="page-container online-page">
+    <div ref={pageElement} className="page-container online-page" data-density={density}>
       {/* M3 Top App Bar */}
       <header className="top-app-bar" aria-label="在线浏览顶栏">
         <div className="top-bar-primary-row">
@@ -367,6 +363,7 @@ export const OnlineView: React.FC<OnlineViewProps> = ({
           </div>
 
           <div className="toolbar-actions">
+            {control}
             {canReturnToDetail && onReturnToDetail && (
               <button
                 type="button"
@@ -407,7 +404,7 @@ export const OnlineView: React.FC<OnlineViewProps> = ({
             <input
               type="text"
               className="input-text"
-              placeholder="搜索关键词、作品编号、声优或标签..."
+              placeholder="搜索关键词、作品编号、声优或标签"
               aria-label="搜索在线作品"
               maxLength={200}
               pattern="[^$\u0000-\u001f\u007f]*"
@@ -419,62 +416,52 @@ export const OnlineView: React.FC<OnlineViewProps> = ({
               <ChevronRight size={22} aria-hidden="true" />
             </button>
           </form>
+          <div className="filter-controls-group">
+            <OnlineFilters filters={filters} onChange={setFilters} subtitleOnly={subtitleOnly} onSubtitleChange={setSubtitleOnly} />
+            <button
+              type="button"
+              className={`btn-chip ${nsfwEnabled ? "active btn-chip-nsfw" : ""}`}
+              aria-label="切换全年龄或NSFW模式"
+              aria-pressed={nsfwEnabled ?? false}
+              disabled={nsfwSaving}
+              onClick={() => void handleToggleNsfwMode()}
+              title={
+                nsfwEnabled
+                  ? "当前已开启 NSFW 模式（展示包含 R18 在内的全部作品，点击切换为全年龄过滤）"
+                  : "当前为全年龄模式，点击开启 NSFW 完整展示"
+              }
+            >
+              {nsfwEnabled ? <Eye size={13} /> : <EyeOff size={13} />}
+              <span>{nsfwEnabled ? "NSFW 已开启" : "全年龄过滤"}</span>
+            </button>
+
+            <span title={sortHint}>
+              <Select
+                size="compact"
+                variant="chip"
+                aria-label="排序方向"
+                disabled={fixedOrder}
+                aria-description={sortHint}
+                value={fixedOrder ? "default" : sort}
+                onValueChange={setSort}
+                options={fixedOrder ? [{ value: "default", label: "默认排序" }] : [{ value: "desc", label: "降序" }, { value: "asc", label: "升序" }]}
+              />
+            </span>
+          </div>
         </div>
       </header>
 
-      {/* M3 热门作品与榜单切换栏 */}
       <div className="online-category-bar">
         <div className="category-chips-group" role="tablist" aria-label="在线作品榜单分类">
-          {categories.map((cat) => {
-            const IconComp = cat.icon;
-            const isActive = order === cat.key;
-            return (
-              <button
-                key={cat.key}
-                type="button"
-                role="tab"
-                aria-selected={isActive}
-                className={`btn-chip ${isActive ? "active" : ""}`}
-                onClick={() => handleSelectCategory(cat.key)}
-              >
-                <IconComp size={13} aria-hidden="true" />
-                <span>{cat.label}</span>
-              </button>
-            );
-          })}
+          {categories.map((cat, i) => <button key={cat.key} type="button" role="tab" aria-selected={order === cat.key}
+            className={i >= 3 ? "rank-extra" : ""} onClick={() => handleSelectCategory(cat.key)}>
+            {cat.label}
+          </button>)}
         </div>
-
-        <div className="filter-controls-group">
-          <OnlineFilters filters={filters} onChange={setFilters} subtitleOnly={subtitleOnly} onSubtitleChange={setSubtitleOnly} />
-          <button
-            type="button"
-            className={`btn-chip ${nsfwEnabled ? "active btn-chip-nsfw" : ""}`}
-            aria-label="切换全年龄或NSFW模式"
-            aria-pressed={nsfwEnabled ?? false}
-            disabled={nsfwSaving}
-            onClick={() => void handleToggleNsfwMode()}
-            title={
-              nsfwEnabled
-                ? "当前已开启 NSFW 模式（展示包含 R18 在内的全部作品，点击切换为全年龄过滤）"
-                : "当前为全年龄模式，点击开启 NSFW 完整展示"
-            }
-          >
-            {nsfwEnabled ? <Eye size={13} /> : <EyeOff size={13} />}
-            <span>{nsfwEnabled ? "NSFW 已开启" : "全年龄过滤"}</span>
-          </button>
-
-          <span title={sortHint}>
-            <Select
-              size="compact"
-              variant="chip"
-              aria-label="排序方向"
-              disabled={fixedOrder}
-              aria-description={sortHint}
-              value={fixedOrder ? "default" : sort}
-              onValueChange={setSort}
-              options={fixedOrder ? [{ value: "default", label: "默认排序" }] : [{ value: "desc", label: "降序" }, { value: "asc", label: "升序" }]}
-            />
-          </span>
+        <div className="more-rankings">
+          <Select size="compact" variant="chip" aria-label="更多榜单" placeholder="更多"
+            value={order} onValueChange={handleSelectCategory}
+            options={categories.slice(3).map(cat => ({ value: cat.key, label: cat.label }))} />
         </div>
       </div>
 
@@ -495,10 +482,14 @@ export const OnlineView: React.FC<OnlineViewProps> = ({
           onClick={() => void fetchPage(page)}>重试查询</button>
       </ErrorNotice>}
 
+      {loading && !works.length && <CardSkeletons online />}
       {works.length === 0 && !loading && !queryError ? (
         <div className="empty-state-box">
           <h3>未找到匹配的在线作品</h3>
           <p>尝试移除部分条件，或更换关键词后重新搜索。</p>
+          {committedKeyword || filters.length || subtitleOnly
+            ? <button type="button" className="btn btn-secondary" onClick={() => { clearKeyword(); setFilters([]); setSubtitleOnly(false); }}>清除搜索和筛选</button>
+            : <button type="button" className="btn btn-secondary" onClick={() => void fetchPage(1)}>重新加载</button>}
         </div>
       ) : (
         <>
@@ -514,7 +505,7 @@ export const OnlineView: React.FC<OnlineViewProps> = ({
                     e.preventDefault();
                     const rect = e.currentTarget.getBoundingClientRect();
                     setContextMenu({ work: w, x: rect.left + 16, y: rect.top + 16 });
-                  } else if (e.key === "Enter") {
+                  } else if (e.key === "Enter" || e.key === " ") {
                     e.preventDefault();
                     void handleOpenOnlineWork(w.sourceWorkId);
                   }
@@ -526,62 +517,8 @@ export const OnlineView: React.FC<OnlineViewProps> = ({
                   setContextMenu({ work: w, x: e.clientX, y: e.clientY });
                 }}
               >
-                {w.coverUrl && (
-                  <div className="work-card-cover-wrap">
-                    <img
-                      src={w.coverUrl}
-                      alt={w.title}
-                      className="work-card-cover"
-                      loading="lazy"
-                      referrerPolicy="no-referrer"
-                      onError={(e) => {
-                        (
-                          e.currentTarget.parentElement as HTMLElement
-                        ).style.display = "none";
-                      }}
-                    />
-                    <WorkContentBadges nsfw={w.nsfw} hasSubtitle={w.hasSubtitle} />
-                  </div>
-                )}
-
-                {!w.coverUrl && (w.hasSubtitle || w.nsfw) && <div className="work-card-header">
-                  <div className="work-badges">
-                    {!w.coverUrl && w.hasSubtitle && (
-                      <span className="badge badge-downloaded">含字幕</span>
-                    )}
-                    {!w.coverUrl && w.nsfw && (
-                      <span className="badge badge-nsfw">R18</span>
-                    )}
-                  </div>
-                </div>}
-
-                <h3 className="work-card-title" title={w.title}>{w.title}</h3>
-
-                <div className="work-card-meta">
-                  {w.voiceActors.length > 0 && (
-                    <span className="cv-list" title={`CV：${w.voiceActors.join("、")}`}>
-                      <span className="cv-label">CV:</span>
-                      {w.voiceActors.map((va) => (
-                        <button
-                          key={va}
-                          type="button"
-                          className="cv-pill cv-pill-btn"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            addFilter("voiceActor", va);
-                          }}
-                          title={`筛选声优: ${va}`}
-                        ><span className="ui-tag-label">{va}</span></button>
-                      ))}
-                    </span>
-                  )}
-                </div>
-
-                <div className="work-card-baseline">
-                  {w.rjCode && <span>{w.rjCode}</span>}
-                  {typeof w.rateAverage2dp === "number" && w.rateAverage2dp > 0 && <span className="work-rating" aria-label={`评分 ${w.rateAverage2dp.toFixed(2)}`}><Star aria-hidden="true" /><span>{w.rateAverage2dp.toFixed(2)}</span></span>}
-                </div>
-                <WorkCardTags tags={w.tags} onTag={tag => addFilter("tag", tag)} />
+                <WorkCardBody work={w} onVoice={name => addFilter("voiceActor", name)}
+                  onTag={tag => addFilter("tag", tag)} />
               </article>
             ))}
           </div>
@@ -659,7 +596,7 @@ export const OnlineView: React.FC<OnlineViewProps> = ({
             <button type="button" className="m3-menu-item" role="menuitem" disabled={addingTo !== null}
               onClick={() => void handleAddWork(contextMenu.work, "favorite")}>
               <Heart size={15} aria-hidden="true" />
-              <span>{addingTo === "favorite" ? "正在加入喜欢…" : "加入喜欢"}</span>
+              <span>{addingTo === "favorite" ? "正在加入我的喜欢…" : "加入我的喜欢"}</span>
             </button>
 
             <button

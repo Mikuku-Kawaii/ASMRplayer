@@ -1,3 +1,5 @@
+import { PlayPauseIcon } from "../../components/PlayPauseIcon";
+import { MiniPlayer, type MiniWindowControls } from "./MiniPlayer";
 import { SeekFiveIcon } from "../../components/SeekFiveIcon";
 import { PlayerVolumeControl } from "./PlayerVolumeControl";
 import { PlayerLibraryActions } from "./PlayerLibraryActions";
@@ -8,8 +10,6 @@ import React, { useState, useEffect, useLayoutEffect, useRef } from "react";
 import { useShortcuts } from "../commands/ShortcutProvider";
 import { shortcutTitle } from "../../lib/shortcuts";
 import {
-  Play,
-  Pause,
   SkipBack,
   SkipForward,
   Repeat,
@@ -25,8 +25,9 @@ import {
   Headphones,
   SlidersHorizontal,
   MoreHorizontal,
-  ChevronUp,
+  ChevronUp, ChevronDown, Maximize2, PictureInPicture2,
   AudioLines,
+  ChartNoAxesColumn,
   Sparkles,
 } from "lucide-react";
 import {
@@ -53,6 +54,7 @@ interface PlayerBarProps {
   isImmersiveOpen?: boolean;
   onToggleImmersive?: () => void;
   onToggleMiniMode?: () => void;
+  miniWindow?: MiniWindowControls;
   isIslandOpen?: boolean;
   onToggleIsland?: () => void;
   onError: (err: AppError) => void;
@@ -67,6 +69,8 @@ export const PlayerBar: React.FC<PlayerBarProps> = ({
   onOpenWorkDetail,
   isImmersiveOpen = false,
   onToggleImmersive,
+  onToggleMiniMode,
+  miniWindow,
   onError,
 }) => {
   const { bindings } = useShortcuts();
@@ -334,12 +338,12 @@ export const PlayerBar: React.FC<PlayerBarProps> = ({
     }
   };
 
-  const handleSwitchSource = async (sourceId: string) => {
-    if (!snapshot.currentVersionId) return;
+  const playVersion = async (versionId?: string | null, sourceId?: string | null) => {
+    if (!versionId) return;
     try {
       const next = await callCommand<PlaybackSnapshot>("play_version", {
-        versionId: snapshot.currentVersionId,
-        preferredSourceId: sourceId,
+        versionId,
+        preferredSourceId: sourceId ?? null,
       });
       onSnapshotChange(next);
       setMoreMenuOpen(false);
@@ -404,12 +408,14 @@ export const PlayerBar: React.FC<PlayerBarProps> = ({
 
   const dspActive = !snapshot.dspConfig?.masterBypass;
   const loudnessActive = dspActive && !!snapshot.dspConfig.loudnessNormalization;
-  async function toggleLoudness() {
+  const trackMatching = dspActive && !!snapshot.dspConfig.trackNormalization;
+  async function toggleLoudness(track = false) {
     if (loudnessPending.current) return;
     loudnessPending.current = true;
     setLoudnessBusy(true);
     try {
-      onSnapshotChange(await callCommand<PlaybackSnapshot>("set_loudness_normalization", { enabled: !loudnessActive }));
+      const command = track ? "set_track_normalization" : "set_loudness_normalization";
+      onSnapshotChange(await callCommand<PlaybackSnapshot>(command, { enabled: !(track ? trackMatching : loudnessActive) }));
     } catch (error) {
       onError(normalizeAppError(error));
     } finally {
@@ -434,7 +440,12 @@ export const PlayerBar: React.FC<PlayerBarProps> = ({
   };
 
 
-  return (
+  return (<>
+    {miniWindow && (
+      <MiniPlayer {...miniWindow} snapshot={snapshot} waveform={waveformPeaks}
+        cover={workCoverUrl} onPlayPause={handleTogglePause} onStep={handleStep}
+        onSeek={handleSeekCommit} onTrack={item => void playVersion(item.versionId, item.preferredSourceId)} />
+    )}
     <footer
       className={`player-bar ${isImmersiveOpen ? "is-immersive-mode" : ""}`}
       aria-label="全局播放控制栏"
@@ -479,7 +490,7 @@ export const PlayerBar: React.FC<PlayerBarProps> = ({
             }
           }}
           disabled={!snapshot.currentWorkId && !snapshot.currentVersionId}
-          aria-label="查看当前播放作品详情"
+          aria-label={onToggleImmersive ? (isImmersiveOpen ? "收起沉浸式播放" : "展开沉浸式播放") : "查看当前播放作品详情"}
           title={
             isImmersiveOpen
               ? "点击收起沉浸式字幕与封面舞台"
@@ -488,6 +499,9 @@ export const PlayerBar: React.FC<PlayerBarProps> = ({
               : "尚未加载音轨"
           }
         >
+          {onToggleImmersive && <span className="cover-expand" aria-hidden="true">
+            {isImmersiveOpen ? <ChevronDown size={19} /> : <Maximize2 size={17} />}
+          </span>}
           {workCoverUrl && !coverLoadFailed ? (
             <img
               src={workCoverUrl}
@@ -508,7 +522,7 @@ export const PlayerBar: React.FC<PlayerBarProps> = ({
             className="player-track-title"
             disabled={!snapshot.currentWorkId || !onOpenWorkDetail}
             onClick={() => snapshot.currentWorkId && onOpenWorkDetail?.(snapshot.currentWorkId)}
-            title={snapshot.currentTrackTitle ?? "尚未加载音轨"}
+            title={snapshot.currentTrackTitle ? `查看作品详情 · ${snapshot.currentTrackTitle}` : "尚未加载音轨"}
           >
             {snapshot.currentTrackTitle ?? "尚未加载音轨"}
           </button>
@@ -549,7 +563,7 @@ export const PlayerBar: React.FC<PlayerBarProps> = ({
           </button>
           <button
             type="button"
-            className="btn-icon"
+            className="btn-icon seek-five"
             onClick={() => void handleSeekRelative(-5000)}
             disabled={!snapshot.currentVersionId}
             aria-label="快退 5 秒"
@@ -565,11 +579,11 @@ export const PlayerBar: React.FC<PlayerBarProps> = ({
             aria-label={isPlaying ? "暂停" : "播放"}
             title={shortcutTitle(isPlaying ? "暂停" : "播放", bindings.play_pause)}
           >
-            {isPlaying ? <Pause size={20} /> : <Play size={20} />}
+            <PlayPauseIcon playing={isPlaying} />
           </button>
           <button
             type="button"
-            className="btn-icon"
+            className="btn-icon seek-five"
             onClick={() => void handleSeekRelative(5000)}
             disabled={!snapshot.currentVersionId}
             aria-label="快进 5 秒"
@@ -681,7 +695,7 @@ export const PlayerBar: React.FC<PlayerBarProps> = ({
           }
         >
           <SlidersHorizontal size={15} />
-          <span className="btn-trigger-label">控制与音效</span>
+          <span className="btn-trigger-label">工具与音效</span>
 
           {moreMenuOpen || activeDrawerTab !== "none" ? (
             <ChevronUp size={14} />
@@ -698,6 +712,15 @@ export const PlayerBar: React.FC<PlayerBarProps> = ({
           aria-hidden={!moreMenuOpen}
           aria-label="播放辅助工具二级菜单"
         >
+          {onToggleMiniMode && (
+            <button type="button" role="menuitem" className="player-more-item"
+              onClick={() => { setMoreMenuOpen(false); onToggleMiniMode(); }}>
+              <span className="player-more-item-left">
+                <PictureInPicture2 size={16} aria-hidden="true" />
+                <span>迷你播放器</span>
+              </span>
+            </button>
+          )}
           <div role="group" aria-label="歌单与字幕">
             <div className="player-more-section-label">歌单与字幕</div>
             <div className="popover-drawer-grid">
@@ -754,10 +777,24 @@ export const PlayerBar: React.FC<PlayerBarProps> = ({
                 disabled={loudnessBusy}
                 onClick={() => void toggleLoudness()}
                 aria-label="响度均衡"
-                title="实时调整响度，目标 −23 LUFS，均衡阶段峰值上限 −2 dBTP；会改变动态并以 48 kHz 处理。默认关闭，原声直通时停用。"
+                title="轻声适当提高，大声压低，正常音量尽量不变。极低音量不提升，峰值限幅保持开启。"
               >
                 <AudioLines size={14} />
-                <span>响度均衡</span>
+                <span className="ui-icon-label">响度均衡</span>
+              </button>
+              <button
+                type="button"
+                role="menuitemcheckbox"
+                className={`popover-drawer-btn ${trackMatching ? "active" : ""}`}
+                aria-checked={trackMatching}
+                aria-busy={loudnessBusy}
+                disabled={loudnessBusy}
+                onClick={() => void toggleLoudness(true)}
+                aria-label="音轨响度统一"
+                title="减小切歌时的音量差。用音轨开头约 6 秒估算响度，无需下载整首。"
+              >
+                <ChartNoAxesColumn size={14} aria-hidden="true" />
+                <span className="ui-icon-label">音轨响度统一</span>
               </button>
               <button
                 type="button"
@@ -866,7 +903,7 @@ export const PlayerBar: React.FC<PlayerBarProps> = ({
                   type="button"
                   role="menuitem"
                   className="player-more-item"
-                  onClick={() => void handleSwitchSource(alt.id)}
+                  onClick={() => void playVersion(snapshot.currentVersionId, alt.id)}
                 >
                   <span className="player-more-item-left">
                     {alt.sourceKind === "local_imported" ? (
@@ -894,7 +931,7 @@ export const PlayerBar: React.FC<PlayerBarProps> = ({
         </div>
       </div>
     </footer>
-  );
+  </>);
 };
 
 

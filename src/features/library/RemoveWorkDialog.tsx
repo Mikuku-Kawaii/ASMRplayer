@@ -75,7 +75,7 @@ export function RemoveWorkDialog({ work, onConfirm, onClose }: {
   return createPortal(<div className="library-dialog-backdrop" onClick={event => { if (event.target === event.currentTarget && !pending) onClose(); }}>
     <div className="modal-card library-remove-dialog" ref={dialog} role="dialog" aria-modal="true" aria-labelledby={titleId} aria-describedby={descriptionId}
       aria-busy={pending} tabIndex={-1} onKeyDown={event => event.stopPropagation()}>
-      <header className="library-remove-header"><h2 id={titleId}>从音频库移除作品</h2>
+      <header className="library-remove-header"><h2 id={titleId}>移除这部作品的记录？</h2>
         <button type="button" className="btn-icon" aria-label="关闭移除确认" title="关闭移除确认 (Esc)" disabled={pending} onClick={onClose}><X size={18} /></button>
       </header>
 <div className="dialog-body">
@@ -96,7 +96,7 @@ export function RemoveWorkDialog({ work, onConfirm, onClose }: {
 <footer className="library-remove-footer dialog-actions">
         <button ref={cancel} type="button" className="btn btn-ghost" disabled={pending} onClick={onClose}>取消</button>
         <button type="button" className={`btn ${deleteFiles ? "btn-danger btn-danger-solid" : "btn-primary"}`} disabled={pending} onClick={() => void confirm()}><Trash2 size={14} /><span className="ui-icon-label">
-          {pending ? "正在移除…" : deleteFiles ? "移除并删除下载文件" : "移除作品索引"}
+          {pending ? "正在移除…" : deleteFiles ? "移除并删除下载文件" : "仅移除记录"}
         </span></button>
       </footer>
     </div>

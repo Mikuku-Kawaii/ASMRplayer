@@ -134,6 +134,71 @@ impl WindowPlacementService {
         self.runtime.lock().mini = mini;
     }
 
+    /// Only the full window contributes to placement history. A drawer change
+    /// resizes the current mini window without re-entering it or resetting pinning.
+    pub fn switch_mini_window(
+        &self,
+        window: &tauri::WebviewWindow,
+        mini: bool,
+        expanded: bool,
+        pinned: bool,
+    ) -> tauri::Result<()> {
+        use tauri::LogicalSize;
+
+        let was_mini = self.runtime.lock().mini;
+        if !mini {
+            window.set_always_on_top(pinned)?;
+            window.set_resizable(true)?;
+            window.set_min_size(Some(LogicalSize::new(960.0, 640.0)))?;
+            if !self.restore(window) {
+                window.set_size(LogicalSize::new(1280.0, 820.0))?;
+            }
+            self.set_mini_mode(false);
+            return Ok(());
+        }
+
+        let previous_pin = window.is_always_on_top()?;
+        let zoom = super::interface_scale::read(&self.db).unwrap_or(1.0);
+        if !was_mini {
+            self.capture(window);
+            self.set_mini_mode(true);
+        }
+        let result = (|| {
+            if !was_mini {
+                if window.is_maximized()? {
+                    window.unmaximize()?;
+                }
+                window.set_min_size(Some(LogicalSize::new(320.0 * zoom, 84.0 * zoom)))?;
+                window.set_always_on_top(pinned)?;
+                window.set_resizable(false)?;
+            }
+            let height = if expanded { 210.0 } else { 88.0 };
+            let size = LogicalSize::new(340.0 * zoom, height * zoom);
+            let origin = window.outer_position()?;
+            if let Some(monitor) = window.current_monitor()? {
+                let area = monitor.work_area();
+                let position = mini_origin(
+                    origin,
+                    size.to_physical(monitor.scale_factor()),
+                    area.position,
+                    area.size,
+                );
+                if position != origin {
+                    window.set_position(position)?;
+                }
+            }
+            window.set_size(size)
+        })();
+        if result.is_err() && !was_mini {
+            let _ = window.set_resizable(true);
+            let _ = window.set_min_size(Some(LogicalSize::new(960.0, 640.0)));
+            let _ = window.set_always_on_top(previous_pin);
+            self.restore(window);
+            self.set_mini_mode(false);
+        }
+        result
+    }
+
     pub fn capture(&self, window: &tauri::WebviewWindow) {
         {
             let state = self.runtime.lock();
@@ -224,7 +289,9 @@ impl WindowPlacementService {
             saved
         };
         // Never hold runtime across native calls: native move/size events can reenter capture.
-        let _ = window.unmaximize();
+        if window.is_maximized().unwrap_or(false) {
+            let _ = window.unmaximize();
+        }
         let _ = window.set_position(tauri::PhysicalPosition::new(saved.x, saved.y));
         let _ = window.set_size(tauri::PhysicalSize::new(saved.width, saved.height));
         if saved.maximized {
@@ -233,6 +300,20 @@ impl WindowPlacementService {
         self.runtime.lock().restoring = false;
         true
     }
+}
+
+fn mini_origin(
+    origin: tauri::PhysicalPosition<i32>,
+    size: tauri::PhysicalSize<u32>,
+    top_left: tauri::PhysicalPosition<i32>,
+    available: tauri::PhysicalSize<u32>,
+) -> tauri::PhysicalPosition<i32> {
+    let right = top_left.x + available.width.saturating_sub(size.width) as i32;
+    let bottom = top_left.y + available.height.saturating_sub(size.height) as i32;
+    tauri::PhysicalPosition::new(
+        origin.x.clamp(top_left.x, right),
+        origin.y.clamp(top_left.y, bottom),
+    )
 }
 
 fn describe(monitor: &tauri::Monitor) -> MonitorDescriptorDto {
@@ -250,6 +331,23 @@ fn describe(monitor: &tauri::Monitor) -> MonitorDescriptorDto {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn mini_window_stays_visible_when_expanded_on_a_scaled_secondary_display() {
+        use tauri::{PhysicalPosition as Pos, PhysicalSize as Size};
+        let start = Pos::new(-1920, 40);
+        let area = Size::new(1920, 1000);
+        let pos = Pos::new(-510, 908);
+        assert_eq!(mini_origin(pos, Size::new(510, 132), start, area), pos);
+        assert_eq!(
+            mini_origin(pos, Size::new(510, 315), start, area),
+            Pos::new(-510, 725)
+        );
+        assert_eq!(
+            mini_origin(Pos::new(-2010, 20), Size::new(510, 315), start, area),
+            start
+        );
+    }
 
     fn monitor(name: &str, x: i32) -> MonitorDescriptorDto {
         MonitorDescriptorDto {
@@ -278,6 +376,110 @@ mod tests {
         let db = Database::open_and_migrate(&dir.path().join("data"), &dir.path().join("cache"))
             .unwrap();
         (dir, db)
+    }
+
+    /// Exercises real DPI conversion and native flags without opening a user's profile.
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore = "requires a Windows desktop and WebView2"]
+    fn mini_player_webview_round_trip() {
+        let (dir, db) = database();
+        let service = WindowPlacementService::new(db);
+        let context = tauri::test::mock_context(tauri::test::noop_assets());
+        let app = tauri::Builder::default()
+            .any_thread()
+            .build(context)
+            .unwrap();
+        let window = tauri::WebviewWindowBuilder::new(
+            &app,
+            "mini-test",
+            tauri::WebviewUrl::External("about:blank".parse().unwrap()),
+        )
+        .data_directory(dir.path().join("webview"))
+        .visible(false)
+        .skip_taskbar(true)
+        .decorations(false)
+        .inner_size(980.0, 660.0)
+        .build()
+        .unwrap();
+        let handle = app.handle().clone();
+        let check = std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let initial = window.inner_size().unwrap();
+                let rounded = || {
+                    use windows::Win32::Graphics::Gdi::{
+                        CreateRectRgn, DeleteObject, GetWindowRgn, PtInRegion,
+                    };
+                    let size = window.outer_size().unwrap();
+                    let hwnd = window.hwnd().unwrap();
+                    unsafe {
+                        let region = CreateRectRgn(0, 0, 0, 0);
+                        let cut = GetWindowRgn(hwnd, region).0 != 0
+                            && !PtInRegion(region, 0, 0).as_bool()
+                            && PtInRegion(region, size.width as i32 / 2, size.height as i32 - 2)
+                                .as_bool()
+                            && !PtInRegion(region, size.width as i32 - 1, size.height as i32 - 1)
+                                .as_bool();
+                        let _ = DeleteObject(region.into());
+                        cut
+                    }
+                };
+                let check_size = |w: f64, h: f64| {
+                    let size = window
+                        .inner_size()
+                        .unwrap()
+                        .to_logical::<f64>(window.scale_factor().unwrap());
+                    assert!(
+                        (size.width - w).abs() <= 1.0 && (size.height - h).abs() <= 1.0,
+                        "{size:?}"
+                    );
+                    assert!(!window.is_visible().unwrap());
+                    assert!(!rounded(), "unexpected rounded region for {size:?}");
+                };
+                service
+                    .switch_mini_window(&window, true, false, true)
+                    .unwrap();
+                check_size(340.0, 88.0);
+                assert!(window.is_always_on_top().unwrap());
+                window.set_always_on_top(false).unwrap();
+                service
+                    .switch_mini_window(&window, true, true, false)
+                    .unwrap();
+                check_size(340.0, 210.0);
+                assert!(!window.is_always_on_top().unwrap());
+                service
+                    .switch_mini_window(&window, true, false, false)
+                    .unwrap();
+                check_size(340.0, 88.0);
+                service
+                    .switch_mini_window(&window, false, false, false)
+                    .unwrap();
+                assert_eq!(window.inner_size().unwrap(), initial);
+                assert!(!rounded());
+                assert!(window.is_resizable().unwrap());
+                super::super::interface_scale::save(&service.db, 1.5, |_| Ok(())).unwrap();
+                service
+                    .switch_mini_window(&window, true, false, true)
+                    .unwrap();
+                check_size(510.0, 132.0);
+                service
+                    .switch_mini_window(&window, true, true, true)
+                    .unwrap();
+                check_size(510.0, 315.0);
+                service
+                    .switch_mini_window(&window, false, false, false)
+                    .unwrap();
+                assert_eq!(window.inner_size().unwrap(), initial);
+                assert!(!rounded());
+                assert!(!window.is_visible().unwrap());
+            }));
+            handle.exit(0);
+            result
+        });
+        app.run_return(|_, _| {});
+        if let Err(panic) = check.join().unwrap() {
+            std::panic::resume_unwind(panic);
+        }
     }
 
     #[test]

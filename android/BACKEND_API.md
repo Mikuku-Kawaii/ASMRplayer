@@ -8,7 +8,9 @@ AN007.R25 的 `TonePreset` 仅修改 highPass/cutoffHz/deEsser/air/warm 并解�
 
 `DspConfig.leveler` 与 `normalize` 为独立开关，默认关闭；`targetLufs` 默认 −23、范围 −30…−16，`maxBoostDb` 默认 6、范围 0…12。旧 DSP/耳机方案解码缺失字段时采用默认值。仍通过 `SET_DSP` 与服务唯一音频链应用。
 
-同应用 `ANALYZE_LOUDNESS` 强制重测当前版本、`CANCEL_LOUDNESS` 取消；`GET_DSP` / 耳机状态响应增加 `loudnessStatus`、`loudnessBusy`、`loudnessProgress`（未知为 −1）、`normalizationGainDb`。`LoudnessSession` 持有任务，按版本代次拒绝过期结果；解码和缓存位于 IO 线程，播放线程只接收原子增益快照。缓存不写入耳机配置或 Room，切轨清零后只应用当前来源的有效完整测量。行为与边界见 [响度均衡说明](../docs/releases/ANDROID_LOUDNESS.md)。
+同应用 `ANALYZE_LOUDNESS` 强制重测当前版本，`CANCEL_LOUDNESS` 取消。`GET_DSP` / 耳机状态响应包括 `loudnessStatus`、`loudnessBusy`、`loudnessProgress`（未知为 −1）、`normalizationGainDb`。`LoudnessSession` 持有任务，按版本代次拒绝过期结果。解码和缓存位于 IO 线程，播放线程只接收原子增益快照。切轨清零后仅采用来源匹配的本地整轨测量或在线开头约 6 秒估算。测量结果不写入耳机配置或 Room。
+
+播放服务通过 Media3 的 `nextMediaItemIndex` 跟随实际队列。剩余时间进入 30 秒或短音轨过半时，使用 `VersionDataSource` 预读下一首在线音轨约 10 秒，与正常播放共用按账号、来源及版本区分的分片缓存。即使关闭全部音效也会预读。详见[响度与切歌说明](../docs/releases/ANDROID_LOUDNESS.md)。
 
 Compose 页面通过 `PlayerViewModel`、`CollectionTools` 和 `MaintenanceTools` 接入统一数据与服务接口。不要在 UI 中另建 Room、播放器或定时器推进队列。前端适配模型统一从本接口取得作品、收藏与分级，避免另建临时 JSON 作为第二份资料库。
 
@@ -34,7 +36,13 @@ AN007.R31：本应用控制器通过 `LibraryPlayback.SEEK_POSITION` 提交 `ver
 | `importDocument(uri, title)` | suspend；只导入已由 OpenDocument 授权的单文件，不扫描父目录。返回稳定 versionId/sourceId。 |
 | `position(versionId)`, `bookmarks(versionId)`, `addBookmark(versionId, positionMs, note)`, `removeBookmark(id)` | suspend 查询/命令与书签 Flow；全部绑定版本 ID。当前播放位置的书签优先使用服务命令。 |
 
-作品 → 音轨 → 版本 → 来源四层 ID；相对路径在同一 root ID 下重扫/换 URI 保持身份。文件重命名或改变作品分组会产生新身份，不按相似名称合并。目录队列应只选择同一 `groupPath` 和用户选择的格式版本，避免把 WAV/MP3 重复连播。自动字幕关联仅在候选唯一时进行；未自动绑定的字幕在 `assets(workId)`，可让用户明确绑定。
+作品 → 音轨 → 版本 → 来源四层 ID。同一 root ID 下相对路径未变时，重扫或更换 URI 保持身份。文件重命名或改变作品分组会产生新身份，不按相似名称合并。自动字幕关联仅在候选唯一时进行，未自动绑定的字幕在 `assets(workId)`，可让用户明确绑定。
+
+### 作品内的目录顺序
+
+`FilePreferences.continuation` 保存全局默认模式。`WorkOrderStore` 以作品 ID 在本机保存模式覆盖、按格式和相对路径组成的目录键顺序、手动加入和跳过项。`mode = null` 时跟随全局，清空顺序和勾选差异可恢复自动排序。
+
+`FolderSequence.plan(versions, prefs, edits, start)` 只处理目录和音轨元数据。默认 `Off` 选一个目录和格式。`Preferred` 按目录结构、标题、效果音、格式和可用时长识别重复版本，仅补充缺失音轨，`includeBonus` 控制特典。`All` 包含所有可用版本。显式点选的起始音轨保留在队列中。播放时将 `ids` 和起始索引一次交给服务，在线地址仍由数据源在需要时解析。
 
 ## 本地分类、收藏与收听记录（AN007.C 底层）
 
@@ -66,7 +74,7 @@ AN007.R14 将作品 `inLibrary` 与 `favorite` 分开：普通音频库只列主
 
 | API | 语义 |
 | --- | --- |
-| `play(controller, versionIds, index=0, resume=true)` | 最多 500 条，服务解析来源并替换运行队列。恢复该版本未完成进度；完成过的版本从零重播。迟到解析不能覆盖更新请求。 |
+| `play(controller, versionIds, index=0, resume=true)` | 每次最多 2,000 个稳定版本 ID，服务解析来源并替换运行队列。未完成版本恢复进度，已完成版本从零重播。迟到解析不能覆盖更新请求。 |
 | `state(controller)` | 返回服务扩展快照 Bundle。`ready`, `versionId`, `abVersionId`, 可选 `aMs/bMs/deadlineMs`, `endOfTrack`, `unavailableVersionIds`, `warning`。位置/时长/播放状态仍读 MediaController。 |
 | `setAb(controller, versionId, aMs, bMs)` | 必须当前稳定版本、可 seek，0 ≤ A < B ≤ 时长；两个 null 清除。切换版本清除活动循环。 |
 | `setSleep(controller, deadlineEpochMs?, endOfTrack=false)` | 两个模式互斥；null + false 取消。绝对 UTC epoch 毫秒，服务持有截止；播完本轨暂停，不推进下一轨。 |
@@ -82,9 +90,9 @@ AN007.R14 将作品 `inLibrary` 与 `favorite` 分开：普通音频库只列主
 | API | 调用与结果 |
 | --- | --- |
 | `account.state` | StateFlow 提供 `apiBase`、`hasToken`、缓存作用域与已登录的 `accountName`。 |
-| `account.setApiBase(origin)` | HTTPS origin，不带路径/query/用户信息；切换来源后重新加载列表。不同 origin 分开保存 Token，旧库的来源引用仍使用原 origin。 |
-| `account.login(origin, name, password)` | 向当前官方镜像的 `POST /api/auth/me` 提交官网账号名和密码。登录成功后按来源保存账号名与加密令牌。密码只用于当次请求。 |
-| `account.setToken(tokenOrNull)` | 手动设置当前来源的 Bearer Token，由 Android Keystore AES-GCM 加密保存。传 null 或空串会清除该来源的账号名和令牌。 |
+| `account.setApiBase(origin)` | HTTPS origin，不带路径、查询参数或用户信息。切换后重新加载列表。仅 `OFFICIAL_BASES` 的四个精确地址使用同一份登录，其他地址按来源隔离。旧库的媒体引用保留原 origin。 |
+| `account.login(origin, name, password)` | 向当前官方镜像的 `POST /api/auth/me` 提交账号名和密码。密码仅用于当次请求。官方镜像共同指向同一个加密凭据，保留原加密时的来源绑定。升级优先采用当前镜像的已登录账号，存在多个候选且当前未登录时由用户切回目标镜像。 |
+| `account.setToken(tokenOrNull)` | 由 Android Keystore AES-GCM 加密保存。官方镜像共用新保存的令牌，旧版手动填写的令牌仍按原地址读取。传 null 或空串清除当前凭据，退出官方账号后切换镜像不会恢复旧账号。 |
 | `accountLibrary.preview()` | 使用当前账号逐页读取「我的收藏」以及自建、已收藏的播放列表。按站内作品 ID 合并，返回待加入的作品和库中已有数量。关闭或拒绝预览时直接丢弃结果。 |
 | `accountLibrary.confirm(preview)` | 核对账号、来源及库中最新状态，在一个 Room 事务中加入缺少的作品并返回新增数量。首次打开或播放在线作品时再加载音轨目录。 |
 | `browse(query="", page=1, order="release", ascending=false)` | 返回 `OnlinePage(items, page, pageSize, total)`。order 支持 popular、recommend、release、dl_count、rate_average_2dp、id、create_date 和 review_count。使用本地库的 NSFW 及未分级偏好，total 是来源总数，过滤后本页可能不足 pageSize。 |
@@ -93,7 +101,7 @@ AN007.R14 将作品 `inLibrary` 与 `favorite` 分开：普通音频库只列主
 | `importWork(id, addToLibrary=true)` | 导入或刷新版本及附件引用，返回 `ImportedOnlineWork(workId, versionIds, assetIds, coverAssetId)`。临时播放/加入队列/喜欢操作传 false，只缓存播放资料；主动入库和下载传 true。false 不会移除已有入库状态。保留喜欢、分级、进度、书签和下载附件；来源消失只标记在线引用不可用。 |
 | `assets(workId)` | Flow<List<RemoteAsset>>：id/workId/relativePath/kind/format/byteSize/available；kind 为 subtitle/image/cover，available 只表示上次刷新时远端存在。不是本地下载完成状态，不能据此显示离线可用。 |
 
-播放顺序：`val imported = backend.online.importWork(id, addToLibrary=false)`，再 `LibraryPlayback.play(controller, selectedVersionIds)`；选择同一目录与目标格式，避免不同格式重复连播。音频库列表经 `library.collections.catalog()` 过滤 `inLibrary`；`library.works` 仍提供所有缓存记录，供当前队列、详情及历史解析。`library.setMembership(workId, value)` 只变更入库标记，不删除媒体、喜欢、进度、书签或队列。来源作品 ID + origin、远端文件 ID + 相对路径构成稳定身份；不按相似标题强行合并。
+在线播放先调用 `backend.online.importWork(id, addToLibrary=false)`，按目录计划把路径映射到稳定版本 ID，调用 `LibraryPlayback.play(controller, selectedVersionIds)`。音频库列表经 `library.collections.catalog()` 过滤 `inLibrary`。`library.works` 仍提供所有缓存记录，供当前队列、详情及历史解析。`library.setMembership(workId, value)` 只变更入库标记，不删除媒体、喜欢、进度、书签或队列。来源作品 ID + origin、远端文件 ID + 相对路径构成稳定身份，不按相似标题强行合并。
 
 在线详情按来源、账号范围和作品 ID 暂存在进程内，五分钟内复用，过期时页面可先显示已有详情并异步刷新；显式刷新重新获取。发现页停稳后最多顺序预取两部可见作品的完整详情，点开正在预取的作品时复用同一请求。详情的播放和入库操作可复用同批作品目录。在线作品的部分本地记录仅在目录加载失败后作为回退显示。切换内容分级后重新检查展示权限。
 
@@ -137,6 +145,8 @@ Android 14+ 使用用户发起的数据传输 JobScheduler；23–33 使用 Work
 在线发现、来源 Token 配置、附件选择/字幕绑定及下载管理页面已由 `OnlineTools` 与 Compose 接线。`OnlineTools` 只协调请求和操作：查询以来源/搜索/筛选/详情身份取消旧结果，读取真实 tasks，不执行下载循环。封面预览通过现有 HttpTransport 限流与降采样读取，不附带 Token；显式离线缓存仍由 DownloadRepository 执行。
 
 ## 字幕接口
+
+`backend.playbackSubtitles.observe(version, work)` 按版本共享字幕加载、来源与偏好变化、单路重试结果。播放页和 `PlaybackService` 释放最后一个订阅后停止观察。`backend.floatingSubtitles` 保存本机悬浮字幕开关与相对位置。仅用户开启且已获系统悬浮窗权限时，服务才会在后台播放中按 ExoPlayer 的实际位置显示原文与译文。锁屏、内容筛选隐藏、暂停、回到应用和服务销毁都会撤下窗口。
 
 `backend.subtitles.sources(versionId)` / `preference(versionId)` 为 Flow。`attach(versionId, uri, name, persistGrant=true)` 从 OpenDocument 导入；绑定已扫描 asset 时传 false，使用已有树授权。先验证格式后落库。支持 UTF-8、带 BOM 的 UTF-16，SRT/VTT/LRC/ASS/SSA；不静默猜测传统编码。
 
@@ -229,7 +239,7 @@ Room/KSP 固定为 2.8.4 / 2.2.20-2.0.4，沿用 FluxManga 已验证的版本组
 - Room schema 5 添加 `catalog_metadata`，通过 `MIGRATION_4_5` 增量迁移。在线导入/显式刷新写入社团、声优、标签、简介、发行日期和字幕标记；`PlayerScreenState.metadata` 提供生命周期内的缓存快照。该表属于可重新抓取的元数据缓存，不改变资料包 v2，不将该缓存表加入资料包；恢复旧资料后可从详情刷新。
 - `LibraryQuery` 增加 tags / voices（AND、忽略大小写）、circle、subtitleOnly、offlineOnly、rating 和 favorite（0 不限、1 已喜欢、2 未喜欢）。关键词也匹配社团和声优；offlineOnly 仅匹配当前标记可用的本地/已下载来源，点击播放仍再次验证文件。字幕包括已知远端字幕标记或本地可用字幕。收藏页同时保持 favoritesOnly，不绕过全局内容过滤。
 - `BrowseFilters` 构造来源支持的 `$tag:` / `$-tag:` / `$va:` / `$circle:` / `$age:` 查询，并独立传 subtitle 参数。热门作品在关键词为空时 POST 到 `/api/recommender/popular`，提交关键词后使用作品搜索。推荐作品始终 POST 到 `/api/recommender/recommend-for-user`，携带页码、页大小、筛选条件及 `recommenderUuid`。访客标识按站点保存在本机，已登录账号使用 `/api/auth/me` 返回的推荐标识。两种榜单请求失败时均支持重试。标签建议来自当前来源 `/api/tags/`，失败时保留当前结果中的标签建议并允许手动输入条件。
-- `LibraryPlayback.ENQUEUE` 自定义命令传 `versionIds` 与 `next`，在服务中解析稳定身份并追加，不替换当前音轨、位置或播放/暂停状态。加入前后检查队列上限 500，迟到解析不能覆盖后续请求。普通循环模式使用 MediaController.repeatMode，由服务持久化，恢复不会自动播放。
+- `LibraryPlayback.ENQUEUE` 自定义命令传 `versionIds` 与 `next`，在服务中解析稳定身份并追加，不替换当前音轨、位置或播放/暂停状态。每次最多传入 2,000 个稳定版本 ID。迟到解析不能覆盖后续请求。普通循环模式使用 MediaController.repeatMode，由服务持久化，恢复不会自动播放。
 - `PlayerViewModel.playGroup(ids, fromStart, startVersion)` 按选中分组播放，继续收听保持完整组队列并定位最近未完成的版本。`OnlineTools.act` 支持 play/restart/next/enqueue/favorite-track 及原有保存/下载操作，成功回调在导入与命令提交后触发，用于页面跳转；离开详情仍取消未提交任务。
 - `DetailTools` 管理详情附件、字幕预览、显式关联、远端信息刷新及下载反馈，不持有播放器。纯台词 UI 只消费当前稳定版本的字幕与服务位置；切换版本时不展示上一轨台词。
 

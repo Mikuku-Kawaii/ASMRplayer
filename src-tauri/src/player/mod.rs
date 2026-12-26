@@ -10,7 +10,8 @@ use tokio::sync::mpsc;
 pub mod amll;
 pub mod libmpv_ffi;
 pub mod smtc;
-pub use amll::AmllBroadcastHub;
+pub(crate) mod stream_cache;
+pub use amll::WinIslandSync;
 pub use smtc::NativeSmtcController;
 
 use libmpv_ffi::{
@@ -72,6 +73,7 @@ fn audio_output_failure(error: i32, device_busy: bool) -> Option<AppError> {
 
 struct ActiveLibMpv {
     ctx_raw: usize,
+    stream_slot: Option<Arc<stream_cache::Slot>>,
     stop_flag: Arc<AtomicBool>,
     alive_flag: Arc<AtomicBool>,
     event_thread: Option<std::thread::JoinHandle<()>>,
@@ -378,6 +380,11 @@ impl MpvController {
         }
 
         let ctx_raw = ctx as usize;
+        let stream_slot = api.mpv_stream_cb_add_ro.and_then(|register| unsafe {
+            if (api.mpv_client_api_version)() < ((1 << 16) | 106) { return None; }
+            stream_cache::Slot::register(ctx, register)
+        });
+        let streams = stream_slot.clone();
         let stop_flag = Arc::new(AtomicBool::new(false));
         let alive_flag = Arc::new(AtomicBool::new(true));
         let stop_for_thread = stop_flag.clone();
@@ -431,6 +438,7 @@ impl MpvController {
                             if !ev.data.is_null() {
                                 let ef = unsafe { &*(ev.data as *const mpv_event_end_file) };
                                 let reason = match ef.reason {
+                                    MPV_END_FILE_REASON_EOF if streams.as_ref().is_some_and(|s| s.failed()) => "error",
                                     MPV_END_FILE_REASON_EOF => "eof",
                                     MPV_END_FILE_REASON_STOP => "stop",
                                     MPV_END_FILE_REASON_QUIT => "quit",
@@ -539,6 +547,7 @@ impl MpvController {
 
         *guard = Some(ActiveLibMpv {
             ctx_raw,
+            stream_slot,
             stop_flag,
             alive_flag,
             event_thread: Some(event_thread),
@@ -627,9 +636,21 @@ impl MpvController {
         volume: f64,
         af_graph: &str,
     ) -> AppResult<()> {
+        self.load_with_prefix(target, headers, paused, volume, af_graph, None).await
+    }
+
+    pub(crate) async fn load_with_prefix(
+        &self, target: &str, headers: &[(String, String)], paused: bool, volume: f64,
+        af_graph: &str, prefix: Option<Arc<stream_cache::CachedAudio>>,
+    ) -> AppResult<()> {
         *self.af_graph.lock() = af_graph.to_string();
         *self.requested_volume.lock() = volume.clamp(0.0, MAX_MPV_VOLUME);
         self.ensure_started().await?;
+        let cached_uri = self.inner.lock().await.as_ref()
+            .and_then(|active| active.stream_slot.as_ref())
+            .and_then(|slot| slot.install(prefix));
+        let headers = if cached_uri.is_some() { &[][..] } else { headers };
+        let target = cached_uri.as_deref().unwrap_or(target);
         let fields: Vec<String> = headers
             .iter()
             .map(|(k, v)| format!("{}: {}", k, v))

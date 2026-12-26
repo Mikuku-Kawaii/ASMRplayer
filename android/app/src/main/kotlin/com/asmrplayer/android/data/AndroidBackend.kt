@@ -16,6 +16,8 @@ class AndroidBackend private constructor(context: Context) {
     val library = LibraryRepository(context, database, online::resolve)
     val queueGroups = QueueGroupRepository(database)
     val subtitles = SubtitleRepository(context, database, online.provider)
+    internal val playbackSubtitles = com.asmrplayer.android.subtitles.PlaybackSubtitles(this)
+    internal val floatingSubtitles = com.asmrplayer.android.subtitles.FloatingSubtitleSettings(context)
     val downloads = DownloadRepository(context, database, online.provider)
     val backups = com.asmrplayer.android.backup.BackupRepository(context, database)
     val sync by lazy { com.asmrplayer.android.sync.SyncRepository(context, database, online) }

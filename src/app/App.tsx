@@ -8,7 +8,7 @@ import { ContentModeBadge } from "./ContentModeBadge";
 import { version as appVersion } from "../../package.json";
 import React, { useEffect, useState, useRef, useCallback } from "react";
 import {
-  ChevronDown, ExternalLink,
+  ChevronDown, ExternalLink, ListChecks,
   Headphones,
   Globe,
   Heart,
@@ -20,11 +20,7 @@ import {
   Copy,
   X,
   Pin,
-  Play,
-  Pause,
-  SkipBack,
-  SkipForward,
-  Maximize2,
+  PictureInPicture2,
   CloudDownload,
   FolderOpen,
   Subtitles,
@@ -74,6 +70,12 @@ type NavPage =
   | "tasks"
   | "downloads"
   | "settings";
+
+const navigation = [
+  { group: "浏览", items: [["library", "我的音频库", Headphones], ["online", "在线浏览", Globe]] },
+  { group: "个人", items: [["favorites", "我的喜欢", Heart], ["recent", "最近收听", Clock], ["playlists", "我的歌单", ListMusic]] },
+  { group: "管理", items: [["tasks", "任务中心", ListChecks], ["settings", "设置与诊断", Settings]] },
+] as const;
 
 export const App: React.FC = () => <ShortcutProvider><AppShell /></ShortcutProvider>;
 
@@ -138,8 +140,11 @@ const AppShell: React.FC = () => {
 
   // Mini-Player mode & Desktop Island & Immersive Playback Stage state
   const [isIslandOpen, setIsIslandOpen] = useState<boolean>(false);
-  const [isMiniMode, setIsMiniMode] = useState<boolean>(false);
-  const [isMiniDrawerOpen, setIsMiniDrawerOpen] = useState<boolean>(false);
+  const [miniMode, setMiniMode] = useState<"full" | "compact" | "expanded">("full");
+  const isMiniMode = miniMode !== "full";
+  const [miniPinned, setMiniPinned] = useState(true);
+  const windowChange = useRef(false);
+  const miniTrigger = useRef<HTMLButtonElement>(null);
   const [isImmersiveOpen, setIsImmersiveOpen] = useState<boolean>(false);
   const [immersiveCoverUrl, setImmersiveCoverUrl] = useState<string | null>(
     null
@@ -177,7 +182,7 @@ const AppShell: React.FC = () => {
   }, []);
 
   const mainRef = useRef<HTMLElement | null>(null);
-  usePageScroll(mainRef, selectedWorkId ? `detail:${selectedWorkId}` : activeNav === "settings" ? null : activeNav);
+  usePageScroll(mainRef, selectedWorkId ? `detail:${selectedWorkId}` : activeNav === "settings" || activeNav === "playlists" ? null : activeNav);
   const detailHistoryRef = useRef<
     Array<{ workId: string | null; online?: boolean; scrollTop: number; nav?: NavPage }>
   >([]);
@@ -428,6 +433,7 @@ const AppShell: React.FC = () => {
         scrollTop: mainRef.current?.scrollTop ?? 0,
         nav: activeNav,
       });
+      if (mainRef.current) mainRef.current.scrollTop = 0;
       setSelectedWorkId(workId);
       setSelectedWorkIsOnline(online);
     },
@@ -479,6 +485,7 @@ const AppShell: React.FC = () => {
   );
 
   const handleSelectNav = useCallback((page: NavPage, field?: string) => {
+    if (mainRef.current) mainRef.current.scrollTop = 0;
     setSettingsField(field);
     setIsImmersiveOpen(false);
     detailHistoryRef.current = [];
@@ -517,6 +524,12 @@ const AppShell: React.FC = () => {
   useEffect(() => {
     const keydown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.repeat || event.isComposing || event.keyCode === 229 || !shortcutsReady || shortcutTargetBlocked(event.target)) return;
+      if (event.code === "Escape" && drawerTab !== "none" && event.target instanceof Element
+        && event.target.closest("[data-drawer-trigger]")) {
+        event.preventDefault();
+        setDrawerTab("none");
+        return;
+      }
       if (event.code === "Escape" && isImmersiveOpen) { event.preventDefault(); setIsImmersiveOpen(false); return; }
       // Native button/link activation must retain Space/Enter and normal navigation.
       if (event.target instanceof Element && event.target.closest('button, a, [role="button"]') && !event.ctrlKey && !event.altKey) return;
@@ -527,7 +540,7 @@ const AppShell: React.FC = () => {
     };
     window.addEventListener("keydown", keydown);
     return () => window.removeEventListener("keydown", keydown);
-  }, [bindings, executeCommand, isImmersiveOpen, shortcutsReady]);
+  }, [bindings, drawerTab, executeCommand, isImmersiveOpen, shortcutsReady]);
 
   useEffect(() => {
     let disposed = false;
@@ -563,33 +576,23 @@ const AppShell: React.FC = () => {
     }
   };
 
-  const handleToggleMiniMode = async (nextMini: boolean) => {
-    setIsMiniMode(nextMini);
-    if (!nextMini) {
-      setIsMiniDrawerOpen(false);
-    } else {
-      setIsAlwaysOnTop(true);
-    }
+  const setMiniWindow = async (mode: "full" | "compact" | "expanded") => {
+    if (windowChange.current) return;
+    const miniMode = mode !== "full";
+    const expandedHeight = mode === "expanded";
+    const pinned = miniMode ? (!isMiniMode || miniPinned) : isAlwaysOnTop;
+    windowChange.current = true;
     try {
       await callCommand<boolean>("window_set_mini_mode", {
-        miniMode: nextMini,
-        expandedQueue: false,
+        miniMode, expandedHeight, alwaysOnTop: pinned,
       });
-    } catch {
-      // Non-Tauri environment fallback
-    }
-  };
-
-  const handleToggleMiniDrawer = async () => {
-    const nextOpen = !isMiniDrawerOpen;
-    setIsMiniDrawerOpen(nextOpen);
-    try {
-      await callCommand<boolean>("window_set_mini_mode", {
-        miniMode: true,
-        expandedQueue: nextOpen,
-      });
-    } catch {
-      // Non-Tauri environment fallback
+      if (miniMode) setMiniPinned(pinned);
+      setMiniMode(mode);
+      if (!miniMode) requestAnimationFrame(() => miniTrigger.current?.focus({ preventScroll: true }));
+    } catch (error) {
+      setGlobalError(normalizeAppError(error));
+    } finally {
+      windowChange.current = false;
     }
   };
 
@@ -627,15 +630,18 @@ const AppShell: React.FC = () => {
   };
 
   const handleToggleAlwaysOnTop = async () => {
-    const nextPin = !isAlwaysOnTop;
-    setIsAlwaysOnTop(nextPin);
+    if (windowChange.current) return;
+    windowChange.current = true;
     try {
-      const confirmed = await callCommand<boolean>("window_set_always_on_top", {
-        alwaysOnTop: nextPin,
+      const pinned = await callCommand<boolean>("window_set_always_on_top", {
+        alwaysOnTop: !(isMiniMode ? miniPinned : isAlwaysOnTop),
       });
-      setIsAlwaysOnTop(confirmed);
-    } catch {
-      // Non-Tauri environment fallback
+      if (isMiniMode) setMiniPinned(pinned);
+      else setIsAlwaysOnTop(pinned);
+    } catch (error) {
+      setGlobalError(normalizeAppError(error));
+    } finally {
+      windowChange.current = false;
     }
   };
 
@@ -660,15 +666,6 @@ const AppShell: React.FC = () => {
 
   const activeImmersiveCueIdx = immersiveCues.reduce((active, cue, i) => cue.startMs <= snapshot.positionMs ? i : active, -1);
   const subtitleFollow = useSubtitleFollow(activeImmersiveCueIdx, snapshot.currentVersionId, isImmersiveOpen);
-  const currentActiveCue =
-    activeImmersiveCueIdx >= 0 ? immersiveCues[activeImmersiveCueIdx] : null;
-  const miniProgressPct =
-    snapshot.durationMs && snapshot.durationMs > 0
-      ? Math.max(
-          0,
-          Math.min(100, (snapshot.positionMs / snapshot.durationMs) * 100)
-        )
-      : 0;
   const canReturnToDetail = detailHistoryRef.current.some(
     (entry) => entry.workId !== null
   );
@@ -682,7 +679,7 @@ const AppShell: React.FC = () => {
       <UpdateDialogHost update={update} run={runUpdate} enabled={!isMiniMode && !commandSearchOpen && !releaseHistoryOpen} />
       {commandSearchOpen && <CommandPalette onClose={() => setCommandSearchOpen(false)} onExecute={executeCommand} disabledReason={commandDisabledReason} />}
       <ErrorBanner
-        error={globalError}
+        error={isMiniMode ? null : globalError}
         onRestartEngine={
           snapshot.state === "error" || globalError?.code?.startsWith("MPV_")
             ? () => void handleRestartEngine()
@@ -690,231 +687,6 @@ const AppShell: React.FC = () => {
         }
         onDismiss={() => setGlobalError(null)}
       />
-
-      {/* 网易云风格紧凑矩形迷你悬浮窗 (340px × 88px / 展开抽屉态 340px × 210px, 圆角封面 + 实时内联字幕 + 悬停控制层 + 底部进度细条) */}
-      {isMiniMode && (
-        <section
-          className={`mini-player-shell ${
-            isMiniDrawerOpen ? "is-expanded" : ""
-          }`}
-          aria-label="迷你悬浮窗播放器"
-          data-tauri-drag-region
-        >
-          <div className="mini-player-main" data-tauri-drag-region>
-            <div
-              className="mini-player-cover-wrap"
-              onClick={() => void handleToggleMiniMode(false)}
-              title="点击封面展开完整主窗口"
-            >
-              {immersiveCoverUrl ? (
-                <img
-                  src={immersiveCoverUrl}
-                  alt={snapshot.currentWorkTitle ?? "封面"}
-                  className="mini-player-cover"
-                  referrerPolicy="no-referrer"
-                />
-              ) : (
-                <div className="mini-player-cover-fallback">
-                  <Headphones size={22} />
-                </div>
-              )}
-            </div>
-
-            <div className="mini-player-meta" data-tauri-drag-region>
-              <div className="mini-player-track" data-tauri-drag-region>
-                {snapshot.currentTrackTitle ?? "尚未加载音轨"}
-              </div>
-              <div
-                className="mini-player-subtitle tabular-nums"
-                data-tauri-drag-region
-              >
-                {currentActiveCue?.text ||
-                  (snapshot.currentWorkTitle
-                    ? `${snapshot.currentWorkTitle} · ${formatDurationMs(
-                        snapshot.positionMs
-                      )} / ${formatDurationMs(snapshot.durationMs)}`
-                    : "ASMR Player · 迷你助眠模式")}
-              </div>
-            </div>
-
-            <div className="mini-player-controls">
-              <button
-                type="button"
-                className="btn-icon-sm"
-                onClick={() =>
-                  void callCommand<PlaybackSnapshot>("step_queue", {
-                    delta: -1,
-                  }).then(applySnapshot)
-                }
-                aria-label="迷你窗上一首"
-                title="上一首"
-              >
-                <SkipBack size={14} />
-              </button>
-              <button
-                type="button"
-                className="btn-play-main mini-play-btn"
-                onClick={() =>
-                  void callCommand<PlaybackSnapshot>("toggle_pause").then(
-                    applySnapshot
-                  )
-                }
-                aria-label="迷你窗播放或暂停"
-                title={snapshot.state === "playing" ? "暂停" : "播放"}
-              >
-                {snapshot.state === "playing" ? (
-                  <Pause size={15} />
-                ) : (
-                  <Play size={15} />
-                )}
-              </button>
-              <button
-                type="button"
-                className="btn-icon-sm"
-                onClick={() =>
-                  void callCommand<PlaybackSnapshot>("step_queue", {
-                    delta: 1,
-                  }).then(applySnapshot)
-                }
-                aria-label="迷你窗下一首"
-                title="下一首"
-              >
-                <SkipForward size={14} />
-              </button>
-              <button
-                type="button"
-                className={`btn-icon-sm ${isMiniDrawerOpen ? "active" : ""}`}
-                onClick={() => void handleToggleMiniDrawer()}
-                aria-label="切换迷你窗字幕与队列抽屉"
-                aria-pressed={isMiniDrawerOpen}
-                title={
-                  isMiniDrawerOpen
-                    ? "收起迷你字幕与队列抽屉 (340×88)"
-                    : "展开迷你字幕与队列抽屉 (340×210)"
-                }
-              >
-                <ListMusic size={14} />
-              </button>
-              <button
-                type="button"
-                className={`btn-icon-sm ${isAlwaysOnTop ? "active" : ""}`}
-                onClick={() => void handleToggleAlwaysOnTop()}
-                aria-label="迷你窗置顶开关"
-                aria-pressed={isAlwaysOnTop}
-                title={isAlwaysOnTop ? "取消迷你窗置顶" : "置顶迷你窗"}
-              >
-                <Pin size={13} />
-              </button>
-              <button
-                type="button"
-                className="btn-icon-sm"
-                onClick={() => void handleToggleMiniMode(false)}
-                aria-label="还原完整主窗口"
-                title="退出迷你模式并还原主窗口"
-              >
-                <Maximize2 size={14} />
-              </button>
-            </div>
-          </div>
-
-          {isMiniDrawerOpen && (
-            <div
-              className="mini-player-drawer"
-              aria-label="迷你窗内嵌字幕与队列列表"
-            >
-              {immersiveCues.length > 0 ? (
-                <ul className="mini-drawer-list">
-                  {immersiveCues.slice(0, 12).map((cue, idx) => (
-                    <li key={cue.index} className="mini-drawer-item">
-                      <button
-                        type="button"
-                        className={`mini-drawer-btn ${
-                          idx === activeImmersiveCueIdx ? "is-active" : ""
-                        }`}
-                        onClick={() =>
-                          void callCommand<PlaybackSnapshot>("seek_ms", {
-                            positionMs: cue.startMs,
-                          }).then(applySnapshot)
-                        }
-                      >
-                        <span className="tabular-nums mini-drawer-time">
-                          {formatDurationMs(cue.startMs)}
-                        </span>
-                        <span className="mini-drawer-text">{cue.text}</span>
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-              ) : snapshot.queue.length > 0 ? (
-                <ul className="mini-drawer-list">
-                  {snapshot.queue.map((item, idx) => (
-                    <li
-                      key={`${item.versionId}-${idx}`}
-                      className="mini-drawer-item"
-                    >
-                      <button
-                        type="button"
-                        className={`mini-drawer-btn ${
-                          item.versionId === snapshot.currentVersionId
-                            ? "is-active"
-                            : ""
-                        }`}
-                        onClick={() =>
-                          void callCommand<PlaybackSnapshot>("play_version", {
-                            versionId: item.versionId,
-                            preferredSourceId: null,
-                          }).then(applySnapshot)
-                        }
-                      >
-                        <span className="tabular-nums mini-drawer-time">
-                          {String(idx + 1).padStart(2, "0")}
-                        </span>
-                        <span className="mini-drawer-text">
-                          {item.trackTitle}
-                        </span>
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-              ) : (
-                <div className="mini-drawer-empty">
-                  暂无同步字幕或待播队列项
-                </div>
-              )}
-            </div>
-          )}
-
-          <div
-            className="mini-player-progress-track"
-            role="slider"
-            aria-label="迷你窗播放进度条"
-            aria-valuemin={0}
-            aria-valuemax={snapshot.durationMs ?? 0}
-            aria-valuenow={snapshot.positionMs}
-            tabIndex={0}
-            onClick={(e) => {
-              if (!snapshot.durationMs || snapshot.durationMs <= 0) return;
-              const rect = e.currentTarget.getBoundingClientRect();
-              const ratio = Math.max(
-                0,
-                Math.min(
-                  1,
-                  (e.clientX - rect.left) / Math.max(1, rect.width)
-                )
-              );
-              const targetMs = Math.round(ratio * snapshot.durationMs);
-              void callCommand<PlaybackSnapshot>("seek_ms", {
-                positionMs: targetMs,
-              }).then(applySnapshot);
-            }}
-          >
-            <div
-              className="mini-player-progress-fill"
-              style={{ width: `${miniProgressPct.toFixed(1)}%` }}
-            />
-          </div>
-        </section>
-      )}
 
       <header
         className="app-titlebar"
@@ -930,6 +702,10 @@ const AppShell: React.FC = () => {
 
         <div className="titlebar-controls">
           <div className="titlebar-control-group titlebar-utilities" role="group" aria-label="辅助窗口功能">
+            <button type="button" className="titlebar-btn" ref={miniTrigger}
+              onClick={() => void setMiniWindow("compact")} aria-label="切换到迷你播放器" title="切换到迷你播放器">
+              <PictureInPicture2 size={16} aria-hidden="true" />
+            </button>
             <button
               type="button"
               className={`titlebar-btn ${isIslandOpen ? "active-island" : ""}`}
@@ -984,7 +760,7 @@ const AppShell: React.FC = () => {
       </header>
 
       <div className="app-upper">
-        <nav className="left-sidebar" aria-label="主导航">
+        <nav id="desktop-navigation" className="left-sidebar" aria-label="主导航">
           <div className="brand-header">
             <BrandButton onError={setGlobalError} />
             <div className="brand-identity">
@@ -993,71 +769,19 @@ const AppShell: React.FC = () => {
             </div>
           </div>
 
-          <ul className="nav-list">
-            <li>
-              <button
-                type="button"
-                className={`nav-btn ${
-                  activeNav === "library" && !selectedWorkId ? "active" : ""
-                }`}
-                onClick={() => handleSelectNav("library")}
-              >
-                <Headphones size={17} />
-                <span>我的音频库</span>
-              </button>
-            </li>
-            <li>
-              <button
-                type="button"
-                className={`nav-btn ${
-                  activeNav === "online" && !selectedWorkId ? "active" : ""
-                }`}
-                onClick={() => handleSelectNav("online")}
-              >
-                <Globe size={17} />
-                <span>在线浏览</span>
-              </button>
-            </li>
-            <li>
-              <button
-                type="button"
-                className={`nav-btn ${
-                  activeNav === "favorites" && !selectedWorkId ? "active" : ""
-                }`}
-                onClick={() => handleSelectNav("favorites")}
-              >
-                <Heart size={17} />
-                <span>喜欢</span>
-              </button>
-            </li>
-            <li>
-              <button
-                type="button"
-                className={`nav-btn ${
-                  activeNav === "recent" && !selectedWorkId ? "active" : ""
-                }`}
-                onClick={() => handleSelectNav("recent")}
-              >
-                <Clock size={17} />
-                <span>最近收听</span>
-              </button>
-            </li>
-            <li><button type="button" className={`nav-btn ${activeNav === "playlists" && !selectedWorkId ? "active" : ""}`} onClick={() => handleSelectNav("playlists")}><ListMusic size={17}/><span>歌单</span></button></li>
-            <li><button type="button" className={`nav-btn ${["tasks","downloads"].includes(activeNav) && !selectedWorkId ? "active" : ""}`} onClick={() => handleSelectNav("tasks")}>
-              <ListMusic size={17}/><span>任务中心{deviceSync.status?.resume ? " · 接续" : ""}</span></button></li>
-            <li>
-              <button
-                type="button"
-                className={`nav-btn ${
-                  activeNav === "settings" && !selectedWorkId ? "active" : ""
-                }`}
-                onClick={() => handleSelectNav("settings")}
-              >
-                <Settings size={17} />
-                <span>设置与诊断</span>
-              </button>
-            </li>
-          </ul>
+          {navigation.map(({ group, items }) => <ul className="nav-list" aria-label={group} key={group}>
+            {items.map(([page, label, Icon]) => {
+              const active = page === activeNav || (page === "tasks" && activeNav === "downloads");
+              const caption = page === "tasks" && deviceSync.status?.resume ? "任务中心 · 接续" : label;
+              return <li key={page}>
+                <button type="button" className={`nav-btn${active ? " active" : ""}`}
+                  aria-label={caption} aria-current={active ? (selectedWorkId ? "location" : "page") : undefined}
+                  onClick={() => handleSelectNav(page)}>
+                  <Icon size={18} aria-hidden="true" /><span>{caption}</span>
+                </button>
+              </li>;
+            })}
+          </ul>)}
           <ReleaseHistoryHost enabled={!isMiniMode && !commandSearchOpen} onOpenChange={setReleaseHistoryOpen} />
           {update?.latestVersion && !update.dismissed && ["available", "ready"].includes(update.phase) && (
             <button type="button" className="btn btn-secondary update-nav-notice" onClick={openUpdateDialog}>
@@ -1214,10 +938,12 @@ const AppShell: React.FC = () => {
           </section>
         )}
 
-        <main className={`main-content ${activeNav === "settings" && !selectedWorkId ? "is-settings-page" : ""}`} ref={mainRef}>
+        <main className={`main-content ${!selectedWorkId && activeNav === "settings" ? "is-settings-page" : !selectedWorkId && activeNav === "playlists" ? "is-playlists-page" : ""}`} ref={mainRef}>
           {selectedWorkId && (
             <WorkDetailView
               workId={selectedWorkId}
+              playback={snapshot}
+              sourceLabel={navigation.flatMap(group => [...group.items]).find(([page]) => page === (activeNav === "downloads" ? "tasks" : activeNav))?.[1]}
               online={selectedWorkIsOnline}
               focusVersionId={bookmarkVersion}
               onBack={handleBackFromDetail}
@@ -1329,7 +1055,8 @@ const AppShell: React.FC = () => {
                 onError={setGlobalError}
               />
             ) : activeNav === "playlists" ? (
-              <Playlists onSnapshotChange={applySnapshot} onOpenWork={handleSelectWork}/>
+              <Playlists onSnapshotChange={applySnapshot} onOpenWork={handleSelectWork} queue={snapshot.queue}
+                currentVersionId={snapshot.currentVersionId} currentWorkId={snapshot.currentWorkId} playing={snapshot.state === "playing"}/>
             ) : activeNav === "tasks" || activeNav === "downloads" ? (
               <TaskCenter sync={deviceSync.status} syncError={deviceSync.error} syncBusy={syncBusy}
                 resume={()=>void syncOperation("resume")} dismissResume={()=>void syncOperation("dismissResume")} runSync={()=>void syncOperation("sync")}
@@ -1379,7 +1106,17 @@ const AppShell: React.FC = () => {
         onOpenWorkDetail={handleOpenWorkDetail}
         isImmersiveOpen={isImmersiveOpen}
         onToggleImmersive={() => setIsImmersiveOpen((v) => !v)}
-        onToggleMiniMode={() => void handleToggleMiniMode(!isMiniMode)}
+        onToggleMiniMode={() => void setMiniWindow("compact")}
+        miniWindow={isMiniMode ? {
+          expanded: miniMode === "expanded",
+          pinned: miniPinned,
+          cues: immersiveCues,
+          cueIndex: activeImmersiveCueIdx,
+          error: globalError?.message,
+          onExpand: expanded => void setMiniWindow(expanded ? "expanded" : "compact"),
+          onRestore: () => void setMiniWindow("full"),
+          onPin: () => void handleToggleAlwaysOnTop(),
+        } : undefined}
         isIslandOpen={isIslandOpen}
         onToggleIsland={handleToggleIsland}
         onError={setGlobalError}

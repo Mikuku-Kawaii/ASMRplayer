@@ -5,6 +5,19 @@ use std::{
     time::Instant,
 };
 
+const DEFAULT_REGION_MS: i64 = 12_000;
+const REQUEST_SAMPLES: usize = 20 * 16_000;
+
+// Haas supplies its own frame-aligned phrase boundaries. Give it the complete
+// playback block instead of resetting the decoder partway through a sentence.
+pub fn region_ms(model: &str) -> i64 {
+    if model == "haas_ja" {
+        super::speech_segments::CHUNK_MS
+    } else {
+        DEFAULT_REGION_MS
+    }
+}
+
 pub struct Region<'a> {
     pub samples: &'a [f32],
     pub offset_ms: i64,
@@ -230,11 +243,7 @@ fn attempt(
     cancelled(cancel)?;
     // Backend-owned settings accompany every result. Unsupported metrics remain None.
     if result.config.is_null() {
-        result.config = if region.model.starts_with("sensevoice") {
-            serde_json::json!({"backend":"sherpa-onnx-1.12.20","provider":if region.model == "sensevoice_fp16" {"cuda"} else {"cpu"},"language":region.language,"sample_rate":16000,"feature_dim":80,"decoding_method":"greedy_search","use_itn":true,"num_threads":2,"vad":false,"text_prompt_supported":false,"decoder_diagnostics":null})
-        } else {
-            serde_json::json!({"backend":region.model,"decoder_diagnostics":null})
-        };
+        result.config = serde_json::json!({"backend": region.model, "decoder_diagnostics": null});
     }
     token_pause_segments(&mut result, &region.samples[begin..end]);
     let prompt = result
@@ -255,6 +264,116 @@ fn attempt(
         repetition_ratio,
     })
 }
+
+fn padded_window(region: &Region<'_>, begin: usize, end: usize) -> (usize, usize) {
+    let padding = region
+        .context_samples
+        .min(8 * 16_000)
+        .min(REQUEST_SAMPLES.saturating_sub(end - begin) / 2);
+    (
+        begin.saturating_sub(padding),
+        (end + padding).min(region.samples.len()),
+    )
+}
+
+fn retry_attempt(
+    region: &Region<'_>,
+    begin: usize,
+    end: usize,
+    cancel: &AtomicBool,
+    transcribe: &mut impl FnMut(&[f32], bool) -> AppResult<RecognitionEvidence>,
+) -> AppResult<AsrAttempt> {
+    let started = Instant::now();
+    match attempt(region, begin, end, true, cancel, transcribe) {
+        Err(err) if !cancel.load(Ordering::SeqCst) => Ok(AsrAttempt {
+            start_ms: region.offset_ms + begin as i64 / 16,
+            end_ms: region.offset_ms + end as i64 / 16,
+            prompt: String::new(),
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            audio: activity(&region.samples[begin..end]),
+            result: RecognitionEvidence {
+                config: serde_json::json!({"inference_error":err.message,"backend":region.model}),
+                ..Default::default()
+            },
+            signals: vec!["retry_failed".into()],
+            repetition_ratio: None,
+        }),
+        result => result,
+    }
+}
+
+/// Compare either a whole region or one phrase inside it. Text overlap alone
+/// must never justify importing speech from outside the owned audio.
+fn compare_context(
+    retry: &mut AsrAttempt,
+    owned: &AsrAttempt,
+    target: std::ops::Range<i64>,
+    original: &str,
+) -> bool {
+    let timed = reliable_segments(&retry.result, retry.end_ms - retry.start_ms);
+    let mut anchored = false;
+    let mut spills = false;
+    let mut text = String::new();
+    if timed {
+        for s in &retry.result.segments {
+            let start = retry.start_ms + (s.start * 1000.) as i64;
+            let end = retry.start_ms + (s.end * 1000.) as i64;
+            if start >= target.end || end <= target.start {
+                continue;
+            }
+            if start < owned.start_ms || end > owned.end_ms {
+                spills = true;
+            } else {
+                anchored = true;
+                text.push_str(&s.text);
+            }
+        }
+        if (!anchored || spills) && !retry.result.text.trim().is_empty() {
+            retry.signals.push("context_outside_owned_audio".into());
+        }
+    }
+    if compact(if timed { &text } else { &retry.result.text }) != compact(original) {
+        retry.signals.push("context_disagreement".into());
+    }
+    timed && anchored && !spills && !retry.result.text.trim().is_empty()
+}
+
+/// A long block may have no room for padding. Compare just the boundary
+/// phrase, retaining its original timing and never importing adjacent text.
+fn check_haas_edge(
+    region: &Region<'_>,
+    cue: &mut AssessedCue,
+    cancel: &AtomicBool,
+    transcribe: &mut impl FnMut(&[f32], bool) -> AppResult<RecognitionEvidence>,
+) -> AppResult<()> {
+    let first = (cue.start_ms - region.offset_ms) as usize * 16;
+    let last = ((cue.end_ms - region.offset_ms) as usize * 16).min(region.end);
+    let (begin, end) = padded_window(region, first, last);
+    if begin >= region.begin && end <= region.end {
+        cue.record.pending_audio_review = true;
+        cue.record.note = "片段到达识别边界，缺少额外上下文，请听音核对".into();
+        return Ok(());
+    }
+    let mut retry = retry_attempt(region, begin, end, cancel, transcribe)?;
+    if !retry.signals.iter().any(|s| s == "retry_failed")
+        && !compare_context(
+            &mut retry,
+            &cue.record.attempts[0],
+            cue.start_ms..cue.end_ms,
+            &cue.text,
+        )
+        && retry.signals.is_empty()
+    {
+        retry.signals.push("context_missing_timing".into());
+    }
+    if !retry.signals.is_empty() {
+        cue.record.pending_audio_review = true;
+        cue.record.note = "边界复识别未能确认台词，已保留原始识别，请听音核对".into();
+    }
+    cue.record.attempts.push(retry);
+    Ok(())
+}
+
 pub fn recognize(
     region: Region<'_>,
     cancel: &AtomicBool,
@@ -263,7 +382,7 @@ pub fn recognize(
     cancelled(cancel)?;
     if region.begin >= region.end
         || region.end > region.samples.len()
-        || region.end - region.begin > 192000
+        || region.end - region.begin > region_ms(region.model) as usize * 16
         || region.offset_ms < 0
         || region.samples.iter().any(|sample| !sample.is_finite())
     {
@@ -288,6 +407,7 @@ pub fn recognize(
                 model: region.model.into(),
                 language: region.language.into(),
                 selected_attempt: 0,
+                continuation_attempt: None,
                 pending_audio_review: false,
                 confirmed_no_speech: true,
                 human_confirmed: false,
@@ -321,77 +441,61 @@ pub fn recognize(
     let timing_problem = !initial.result.segments.is_empty()
         && !reliable_segments(&initial.result, initial.end_ms - initial.start_ms);
     let fragment = compact(&initial.result.text).chars().count() <= 3;
-    let boundary = region.begin > 0
+    let left_context = region.begin > 0
         && region.samples[region.begin.saturating_sub(3840)..region.begin]
             .iter()
-            .any(|v| *v != 0.)
-        || region.end < region.samples.len()
-            && region.samples[region.end..(region.end + 3840).min(region.samples.len())]
-                .iter()
-                .any(|v| *v != 0.);
+            .any(|v| *v != 0.);
+    let right_context = region.end < region.samples.len()
+        && region.samples[region.end..(region.end + 3840).min(region.samples.len())]
+            .iter()
+            .any(|v| *v != 0.);
+    let boundary = left_context || right_context;
+    let haas = region.model == "haas_ja";
+    let check_edges = haas
+        && end_ms - start_ms > DEFAULT_REGION_MS
+        && !initial.result.segments.is_empty()
+        && !timing_problem
+        && !empty;
     let mut attempts = vec![initial];
     let mut selected = 0;
     let mut retry_failed = false;
     let mut context_spill = false;
     let mut context_disagrees = false;
-    if suspicious || empty || fragment || boundary || timing_problem {
-        // The PCM cache may be wider, but every backend request stays <= 20s.
-        let padding = region.context_samples.min(128000)
-            .min(320000usize.saturating_sub(region.end-region.begin) / 2);
-        let begin = region
-            .begin
-            .saturating_sub(padding);
-        let end = (region.end + padding).min(region.samples.len());
-        let retry_started = Instant::now();
-        match attempt(&region, begin, end, true, cancel, &mut transcribe) {
-            Ok(mut retry) => {
-                let reliable = reliable_segments(&retry.result, retry.end_ms - retry.start_ms);
-                let ownership: Vec<_> = retry.result.segments.iter().map(|s| {
-                    let begin = retry.start_ms + (s.start * 1000.) as i64;
-                    let end = retry.start_ms + (s.end * 1000.) as i64;
-                    // Text overlap is not an audio anchor: a repeated word may
-                    // belong to a different sentence entirely. Never accept a
-                    // segment crossing ownership merely because it quotes the core.
-                    (begin < end_ms && end > start_ms,
-                        begin >= start_ms && end <= end_ms)
-                }).collect();
-                let owns = ownership.iter().any(|(overlaps, anchored)| *overlaps && *anchored);
-                let spills = ownership.iter().any(|(overlaps, anchored)| *overlaps && !*anchored);
-                if reliable && (!owns || spills) && !retry.result.text.trim().is_empty() {
-                    context_spill = true;
-                    retry.signals.push("context_outside_owned_audio".into());
-                }
-                let owned_text: String = retry.result.segments.iter().zip(&ownership)
-                    .filter(|(_, (overlaps, contained))| *overlaps && *contained)
-                    .map(|(s, _)| s.text.as_str()).collect();
-                context_disagrees = compact(if reliable { &owned_text } else { &retry.result.text })
-                    != compact(&attempts[0].result.text);
-                if context_disagrees { retry.signals.push("context_disagreement".into()); }
-                // A changed result is usable only with decoder timing and fewer risk signals.
-                // Agreement alone does not clear an existing suspicion.
-                if reliable
-                    && owns
-                    && !spills
-                    && !retry.result.text.trim().is_empty()
-                    && retry.signals.iter().filter(|s| s.as_str() != "context_disagreement").count() < attempts[0].signals.len().max(1)
-                    && (suspicious || empty || fragment || timing_problem)
-                {
-                    selected = 1;
-                }
-                attempts.push(retry);
+    // A second identical, unprompted Haas decode cannot provide new evidence.
+    let (begin, end) = padded_window(&region, region.begin, region.end);
+    if !check_edges
+        && (suspicious || empty || fragment || boundary || timing_problem)
+        && (!haas || (begin, end) != (region.begin, region.end))
+    {
+        let mut retry = retry_attempt(&region, begin, end, cancel, &mut transcribe)?;
+        retry_failed = retry.signals.iter().any(|s| s == "retry_failed");
+        if !retry_failed {
+            let anchored = compare_context(
+                &mut retry,
+                &attempts[0],
+                start_ms..end_ms,
+                &attempts[0].result.text,
+            );
+            context_spill = retry
+                .signals
+                .iter()
+                .any(|s| s == "context_outside_owned_audio");
+            context_disagrees = retry.signals.iter().any(|s| s == "context_disagreement");
+            // A changed result is usable only with decoder timing and fewer risk signals.
+            // Agreement alone does not clear an existing suspicion.
+            let risks = retry
+                .signals
+                .iter()
+                .filter(|s| s.as_str() != "context_disagreement")
+                .count();
+            if anchored
+                && risks < attempts[0].signals.len().max(1)
+                && (suspicious || empty || fragment || timing_problem)
+            {
+                selected = 1;
             }
-            Err(err) if !cancel.load(Ordering::SeqCst) => {
-                retry_failed = true;
-                attempts.push(AsrAttempt {
-                    start_ms: region.offset_ms+begin as i64/16, end_ms:region.offset_ms+end as i64/16,
-                    prompt:String::new(), elapsed_ms:retry_started.elapsed().as_millis() as u64,
-                    audio:activity(&region.samples[begin..end]),
-                    result:RecognitionEvidence {config:serde_json::json!({"inference_error":err.message,"backend":region.model}),..Default::default()},
-                    signals:vec!["retry_failed".into()],repetition_ratio:None,
-                });
-            }
-            Err(e) => return Err(e),
         }
+        attempts.push(retry);
     }
     let chosen = &attempts[selected];
     let timed = reliable_segments(&chosen.result, chosen.end_ms - chosen.start_ms);
@@ -400,7 +504,7 @@ pub fn recognize(
         || context_disagrees && selected == 0
         || chosen.result.text.trim().is_empty()
         || retry_failed
-        || (fragment || boundary) && !timed
+        || (fragment || boundary || haas) && !timed
         || !chosen.result.segments.is_empty() && !timed
         || chosen.signals.iter().any(|s| {
             s == "unexpected_language"
@@ -422,6 +526,7 @@ pub fn recognize(
         language: region.language.into(),
         attempts: attempts.clone(),
         selected_attempt: selected,
+        continuation_attempt: None,
         pending_audio_review: unresolved,
         confirmed_no_speech: false,
         human_confirmed: false,
@@ -451,15 +556,27 @@ pub fn recognize(
             record,
         });
     }
+    if check_edges && boundary {
+        let last = cues.len() - 1;
+        for (i, cue) in cues.iter_mut().enumerate() {
+            // Match Haas's 480 ms pause threshold. Interior phrases already
+            // have context and must not inherit a neighbour's review flag.
+            let left = i == 0 && left_context && cue.start_ms - start_ms <= 480;
+            let right = i == last && right_context && end_ms - cue.end_ms <= 480;
+            if left || right {
+                check_haas_edge(&region, cue, cancel, &mut transcribe)?;
+            }
+        }
+    }
     Ok(cues)
 }
 
 /// Decode every sample, splitting at digital pauses where possible. Energy never rejects a region.
-pub fn regions(samples: &[f32]) -> Vec<(usize, usize)> {
+pub fn regions(samples: &[f32], model: &str) -> Vec<(usize, usize)> {
     let mut result = Vec::new();
     let mut begin = 0;
     while begin < samples.len() {
-        let limit = (begin + 12 * 16000).min(samples.len());
+        let limit = (begin + region_ms(model) as usize * 16).min(samples.len());
         let end = if limit == samples.len() {
             limit
         } else {
@@ -525,6 +642,135 @@ mod tests {
             ..text(value)
         }
     }
+
+    #[test]
+    fn haas_keeps_a_phrase_across_the_old_cut_and_keeps_other_models_unchanged() {
+        let audio = vec![0.0001; 24 * 16000];
+        let core = &audio[32000..352000];
+        assert_eq!(regions(core, "haas_ja"), vec![(0, 320000)]);
+        for model in ["kotoba_whisper", "fixture"] {
+            assert_eq!(regions(core, model), vec![(0, 192000), (192000, 320000)]);
+        }
+        let mut input = region(&audio);
+        input.model = "haas_ja";
+        input.offset_ms = 18000;
+        input.begin = 32000;
+        input.end = 352000;
+        let mut calls = 0;
+        let cues = recognize(input, &AtomicBool::new(false), |samples, retry| {
+            calls += 1;
+            assert_eq!(samples.len(), 320000);
+            assert!(!retry);
+            Ok(timed("明日も晴れるといいね。", 11.12, 14.4))
+        })
+        .unwrap();
+        assert_eq!((calls, cues.len()), (1, 1));
+        assert_eq!((cues[0].start_ms, cues[0].end_ms), (31120, 34400));
+        assert_eq!(cues[0].text, "明日も晴れるといいね。");
+        assert!(!cues[0].record.pending_audio_review);
+    }
+
+    #[test]
+    fn haas_checks_only_exposed_edges_and_does_not_move_a_neighbour_into_the_block() {
+        let audio = vec![0.01; 24 * 16000];
+        let mut input = region(&audio);
+        input.model = "haas_ja";
+        input.offset_ms = 18000;
+        input.begin = 32000;
+        input.end = 352000;
+        let mut calls = Vec::new();
+        let cues = recognize(input, &AtomicBool::new(false), |samples, retry| {
+            calls.push((samples.len(), retry));
+            Ok(match calls.len() {
+                1 => RecognitionEvidence {
+                    segments: vec![
+                        timed("おはよう。", 0.16, 1.36).segments.remove(0),
+                        timed("今日は晴れ。", 11.04, 14.48).segments.remove(0),
+                        timed("またね。", 18.32, 19.92).segments.remove(0),
+                    ],
+                    ..text("おはよう。今日は晴れ。またね。")
+                },
+                2 => timed("おはよう。", 2., 3.2),
+                3 => timed("またね。次の話。", 2., 5.),
+                _ => panic!("unbounded retry"),
+            })
+        })
+        .unwrap();
+        assert_eq!(
+            calls,
+            vec![(320000, false), (5200 * 16, true), (5600 * 16, true)]
+        );
+        assert_eq!(cues.len(), 3);
+        assert_eq!(cues[0].record.attempts[1].start_ms, 18160);
+        assert!(!cues[0].record.pending_audio_review);
+        assert_eq!(cues[1].record.attempts.len(), 1);
+        assert!(!cues[1].record.pending_audio_review);
+        assert_eq!(cues[2].text, "またね。");
+        assert_eq!(cues[2].end_ms, 39920);
+        assert_eq!(cues[2].record.selected_attempt, 0);
+        assert!(cues[2].record.pending_audio_review);
+        assert!(cues[2].record.attempts[1]
+            .signals
+            .iter()
+            .any(|s| s == "context_outside_owned_audio"));
+    }
+
+    #[test]
+    fn haas_never_repeats_the_same_full_window_or_overruns_the_worker() {
+        let audio = vec![0.005; 36 * 16000];
+        for result in [text(""), timed("長い文章です。", 0., 20.)] {
+            let mut input = region(&audio);
+            input.model = "haas_ja";
+            input.begin = 8 * 16000;
+            input.end = 28 * 16000;
+            input.context_samples = 8 * 16000;
+            let mut calls = 0;
+            let cues = recognize(input, &AtomicBool::new(false), |pcm, _| {
+                calls += 1;
+                assert_eq!(pcm.len(), 320000);
+                Ok(result.clone())
+            })
+            .unwrap();
+            assert_eq!(calls, 1);
+            assert!(cues[0].record.pending_audio_review);
+        }
+        let mut oversized = region(&audio[..320001]);
+        oversized.model = "haas_ja";
+        assert!(recognize(oversized, &AtomicBool::new(false), |_, _| panic!()).is_err());
+    }
+
+    #[test]
+    fn haas_edge_retry_respects_budget_failure_and_cancellation() {
+        let audio = vec![0.005; 36 * 16000];
+        for cancel_retry in [false, true] {
+            let cancel = AtomicBool::new(false);
+            let mut input = region(&audio);
+            input.model = "haas_ja";
+            input.begin = 8 * 16000;
+            input.end = 28 * 16000;
+            input.context_samples = 8 * 16000;
+            let mut calls = 0;
+            let result = recognize(input, &cancel, |pcm, retry| {
+                calls += 1;
+                assert!(pcm.len() <= 320000);
+                if retry {
+                    cancel.store(cancel_retry, Ordering::SeqCst);
+                    return Err(AppError::new(ErrorCode::MediaDecodeFailed, "fixture"));
+                }
+                Ok(timed("続きのお話です。", 8., 20.))
+            });
+            assert_eq!(calls, 2);
+            if cancel_retry {
+                assert!(result.is_err());
+            } else {
+                let cues = result.unwrap();
+                assert_eq!(cues[0].text, "続きのお話です。");
+                assert!(cues[0].record.pending_audio_review);
+                assert_eq!(cues[0].record.attempts[1].signals[0], "retry_failed");
+            }
+        }
+    }
+
     #[test]
     fn digital_silence_is_explicit_and_does_not_invoke_any_model() {
         let audio = vec![0.; 16000];
@@ -583,7 +829,7 @@ mod tests {
             (0.0000001, 800, "んー"),
         ] {
             let audio = vec![amplitude; length];
-            assert_eq!(regions(&audio), vec![(0, length)]);
+            assert_eq!(regions(&audio, "fixture"), vec![(0, length)]);
             let output = recognize(region(&audio), &AtomicBool::new(false), |_, _| {
                 Ok(text(phrase))
             })
@@ -767,7 +1013,7 @@ mod tests {
     fn segmentation_has_no_unowned_samples_or_volume_gate() {
         let mut audio = vec![0.0000001; 320000];
         audio[140000..150000].fill(0.);
-        let chunks = regions(&audio);
+        let chunks = regions(&audio, "fixture");
         assert_eq!(chunks[0].0, 0);
         assert_eq!(chunks.last().unwrap().1, audio.len());
         assert!(chunks.windows(2).all(|p| p[0].1 == p[1].0));

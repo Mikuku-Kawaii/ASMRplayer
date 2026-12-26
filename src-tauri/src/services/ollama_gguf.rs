@@ -89,11 +89,7 @@ impl RecognitionService {
         let path = if let Some(path) = local {
             path
         } else {
-            let cache = self
-                .directory
-                .parent()
-                .ok_or_else(|| invalid("模型目录无效"))?
-                .join("translation-downloads");
+            let cache = self.models_dir.join("translation-downloads");
             tokio::fs::create_dir_all(&cache).await.map_err(io_error)?;
             let client = reqwest::Client::builder()
                 .https_only(true)

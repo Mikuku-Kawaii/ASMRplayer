@@ -3,10 +3,10 @@ import { listen } from "@tauri-apps/api/event";
 import { callCommand, isTauriRuntime, normalizeAppError } from "../lib/api";
 
 export const themePresets = [
-  { value: "ink_blue", label: "墨蓝", colors: ["#171A21", "#1E222B", "#B4D5FD", "#DEE3EB", "#AAB3C2"] },
-  { value: "wisteria", label: "藤紫", colors: ["#15131C", "#211E2A", "#B5A0FF", "#F0EDFF", "#BBB5D1"] },
-  { value: "berry", label: "莓粉", colors: ["#171218", "#231C25", "#F18BB5", "#F7EDF4", "#CBB7C6"] },
-  { value: "amber", label: "琥珀烛光 · 深夜助眠", colors: ["#151210", "#211C18", "#E5B887", "#F5ECE3", "#B8ABA0"] },
+  { value: "ink_blue", label: "墨蓝" },
+  { value: "wisteria", label: "藤紫" },
+  { value: "berry", label: "莓粉" },
+  { value: "amber", label: "琥珀烛光 · 深夜助眠" },
 ] as const;
 export type ThemePreset = typeof themePresets[number]["value"] | "ink_blue_light" | "ink_blue_system";
 const CACHE_KEY = "asmr-theme-preset";

@@ -1,14 +1,11 @@
 import { useLayoutEffect, useRef, useState, type CSSProperties } from "react";
-import { X } from "lucide-react";
-import { ContentDialog } from "./ContentDialog";
 import { fitCardTags } from "./fitCardTags";
 
 /** Two measured rows, with the remaining tags available through the final pill. */
-export function WorkCardTags({ tags, onTag }: { tags: string[]; onTag: (tag: string) => void }) {
+export function WorkCardTags({ tags, onTag, onExpand, inline = false }: { inline?: boolean; onExpand: () => void; tags: string[]; onTag: (tag: string) => void }) {
   const root = useRef<HTMLDivElement>(null);
   const measures = useRef<HTMLDivElement>(null);
   const [layout, setLayout] = useState<{ count: number; tagWidth: number } | null>(null);
-  const [open, setOpen] = useState(false);
   useLayoutEffect(() => {
     const element = root.current, probes = measures.current;
     if (!element || !probes) return;
@@ -36,7 +33,7 @@ export function WorkCardTags({ tags, onTag }: { tags: string[]; onTag: (tag: str
     for (const node of probes.children) observer?.observe(node);
     let disposed = false;
     void document.fonts?.ready.then(() => { if (!disposed) measure(); });
-    window.addEventListener("resize", measure);
+    if (!observer) window.addEventListener("resize", measure);
     return () => { disposed = true; observer?.disconnect(); window.removeEventListener("resize", measure); };
   }, [tags]);
   if (!tags.length) return null;
@@ -46,21 +43,14 @@ export function WorkCardTags({ tags, onTag }: { tags: string[]; onTag: (tag: str
     style={layout ? { "--work-card-tag-max-width": `${layout.tagWidth}px` } as CSSProperties : undefined}>
     <div ref={measures} className="work-card-tag-measures" aria-hidden="true">
       {tags.map((tag, index) => <span key={`tag-${index}`} data-tag-measure className="tag-pill tag-pill-btn"><span className="ui-tag-label">{tag}</span></span>)}
-      {tags.map((_, index) => <span key={`count-${index}`} data-count-measure className="tag-pill tag-pill-btn"><span className="ui-tag-label">+{index + 1}</span></span>)}
+      {tags.map((_, index) => <span key={`count-${index}`} data-count-measure className="tag-pill tag-pill-btn tag-count"><span className="ui-tag-label">+{index + 1}</span></span>)}
     </div>
-    {tags.slice(0, visible).map(tag => <button key={tag} type="button" className="tag-pill tag-pill-btn" title={`筛选标签: ${tag}`} onClick={() => onTag(tag)}>
+    {tags.slice(0, visible).map((tag, index) => <button key={index} type="button" className="tag-pill tag-pill-btn" aria-label={inline ? `搜索标签 ${tag}` : undefined} title={`筛选标签: ${tag}`} onClick={() => onTag(tag)}>
       <span className="ui-tag-label">{tag}</span>
     </button>)}
-    {hidden > 0 && <button type="button" className="tag-pill tag-pill-btn" aria-label={`+${hidden}，查看其余标签`}
-      title={tags.slice(visible).join("、")} aria-haspopup="dialog" aria-expanded={open} onClick={() => setOpen(true)}>
+    {hidden > 0 && <button type="button" className="tag-pill tag-pill-btn tag-count" aria-label={`+${hidden}，查看其余标签`}
+      title={tags.slice(visible).join("、")} aria-haspopup={inline ? undefined : "dialog"} onClick={onExpand}>
       <span className="ui-tag-label">+{hidden}</span>
     </button>}
-    {open && <ContentDialog label="全部作品标签" onClose={() => setOpen(false)}>
-      <header className="modal-header"><h3>全部作品标签</h3><button type="button" className="btn-icon" aria-label="关闭标签" title="关闭标签" onClick={() => setOpen(false)}><X size={18} aria-hidden="true" /></button></header>
-<div className="dialog-body">
-      <div className="work-card-tag-dialog-list">{tags.map(tag => <button key={tag} type="button" className="tag-pill tag-pill-btn" title={`筛选标签: ${tag}`}
-        onClick={() => { setOpen(false); onTag(tag); }}><span className="ui-tag-label">{tag}</span></button>)}</div>
-    </div>
-</ContentDialog>}
   </div>;
 }

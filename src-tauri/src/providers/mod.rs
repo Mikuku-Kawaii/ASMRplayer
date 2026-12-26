@@ -314,6 +314,13 @@ pub fn parse_work_info_json(body: &str) -> AppResult<ProviderWork> {
 }
 
 pub fn parse_tracks_v2_json(source_work_id: &str, body: &str) -> AppResult<Vec<ProviderLeafNode>> {
+    parse_work_tree(source_work_id, body, &mut |_| {})
+}
+
+/// Keep empty and non-audio folders visible without changing media identifiers.
+pub(crate) fn parse_work_tree(
+    source_work_id: &str, body: &str, folder: &mut dyn FnMut(&str),
+) -> AppResult<Vec<ProviderLeafNode>> {
     let v: Value = serde_json::from_str(body).map_err(|e| {
         AppError::new(
             ErrorCode::ProviderSchemaChanged,
@@ -334,6 +341,7 @@ pub fn parse_tracks_v2_json(source_work_id: &str, body: &str) -> AppResult<Vec<P
         nodes: &[Value],
         dir_parts: &[String],
         out: &mut Vec<ProviderLeafNode>,
+        folder: &mut dyn FnMut(&str),
     ) {
         for node in nodes {
             let ntype = node
@@ -348,10 +356,11 @@ pub fn parse_tracks_v2_json(source_work_id: &str, body: &str) -> AppResult<Vec<P
                 .to_string();
 
             if ntype == "folder" {
+                let mut next_parts = dir_parts.to_vec();
+                next_parts.push(title);
+                folder(&next_parts.join("/"));
                 if let Some(children) = node.get("children").and_then(|c| c.as_array()) {
-                    let mut next_parts = dir_parts.to_vec();
-                    next_parts.push(title);
-                    walk_nodes(source_work_id, children, &next_parts, out);
+                    walk_nodes(source_work_id, children, &next_parts, out, folder);
                 }
                 continue;
             }
@@ -432,7 +441,7 @@ pub fn parse_tracks_v2_json(source_work_id: &str, body: &str) -> AppResult<Vec<P
         }
     }
 
-    walk_nodes(source_work_id, arr, &[], &mut out);
+    walk_nodes(source_work_id, arr, &[], &mut out, folder);
     Ok(out)
 }
 

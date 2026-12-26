@@ -62,8 +62,9 @@ export function StorageSettings({ page = "all" }: { page?: "all" | "media" | "ma
   const offline = overview?.entries.filter(e => e.category === "offline") ?? [];
   const filtered = offline.filter(e => e.path.toLowerCase().includes(query.toLowerCase()));
   const renderGroup = (group: "media" | "maintenance", title: string, groupCategories: typeof categories) => <section className="settings-card settings-group-card storage-settings" data-settings-group={group === "media" ? "storage-media" : "storage-cache"} hidden={page !== "all" && page !== group} aria-label={title}>
-    <div className="storage-heading"><div className="setting-label-help"><h3><HardDrive size={18} /><span className="ui-icon-label">{title}</span></h3><HelpHint label="存储统计与清理" text={<>只统计受管理文件的逻辑大小，实际磁盘释放量可能不同。清理需要先预览；导入目录、本地原件与正在使用的文件保留。</>} /></div>
+    <div className="settings-group-header"><div className="setting-label-help"><h3><HardDrive size={18} /><span className="ui-icon-label">{title}</span></h3><HelpHint label="存储统计与清理" text={<>只统计受管理文件的逻辑大小，实际磁盘释放量可能不同。清理需要先预览；导入目录、本地原件与正在使用的文件保留。</>} /></div>
       <button type="button" className="btn btn-ghost btn-sm" disabled={busy} onClick={() => void run(refresh)}><RefreshCw size={14} /><span className="ui-icon-label">{busy && !preview ? "正在读取…" : "刷新用量"}</span></button></div>
+    <div className="settings-group-body settings-data-body">
     {overview && <>
       <div className="setting-label-help"><span>统计范围</span><HelpHint label="统计范围" text={<>数据库内另有 {formatBytes(overview.databaseMetadataBytes)} 的站点元数据与目录树（保留，不纳入文件清理）；数据库、日志及内存缓存不计入上方用量。无法访问或未登记的文件不估算大小。</>} /></div><div className="storage-categories">{groupCategories.map(c => {
         const entries = overview.entries.filter(e => e.category === c.id);
@@ -90,6 +91,7 @@ export function StorageSettings({ page = "all" }: { page?: "all" | "media" | "ma
     </>}
     {result && groupCategories.some(item => item.id === category) && <div className="storage-result"><p role="status">已删除 {result.deletedCount} 个文件，释放约 {formatBytes(result.freedBytes)}；跳过 {result.skipped.length} 个文件。</p>
       {!!result.skipped.length && <details className="storage-details"><summary>查看跳过原因</summary><ul>{result.skipped.map((s,i) => <li key={i}>{s}</li>)}</ul></details>}</div>}
+    </div>
   </section>;
   return <>
     {error && !preview && <ErrorNotice message={error} />}

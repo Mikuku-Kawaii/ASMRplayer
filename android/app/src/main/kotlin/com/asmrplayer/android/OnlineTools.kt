@@ -32,7 +32,9 @@ internal val OnlineScreenState.hasMore: Boolean get() = page?.let {
 
 /** UI orchestration only. Repository owns credentials, stable media identities and download execution. */
 @OptIn(ExperimentalCoroutinesApi::class)
-class OnlineTools(context: Context, private val scope: CoroutineScope, private val enqueue:(List<String>,Boolean)->Unit = {_,_->}, private val feedback: ((String,String?,(() -> Unit)?) -> Unit)? = null, private val playlist:(List<String>)->Unit = {}, private val collection:(String,String?,String?)->Unit = {_,_,_->}, private val play: (List<String>, Boolean, String?) -> Unit) {
+class OnlineTools(context: Context, private val scope: CoroutineScope, private val enqueue:(List<String>,Boolean)->Unit = {_,_->}, private val feedback: ((String,String?,(() -> Unit)?) -> Unit)? = null, private val playlist:(List<String>)->Unit = {}, private val collection:(String,String?,String?)->Unit = {_,_,_->},
+    private val workQueue: ((List<VersionDetail>) -> List<String>)? = null,
+    private val play: (List<String>, Boolean, String?) -> Unit) {
     private val backend = AndroidBackend.get(context)
     private val mutable = MutableStateFlow(OnlineScreenState(account = backend.online.account.state.value))
     val state = mutable.asStateFlow()
@@ -111,8 +113,10 @@ class OnlineTools(context: Context, private val scope: CoroutineScope, private v
                         val importedIds = imported.versionIds.toHashSet()
                         val versions = backend.library.versions(imported.workId).first().filter { it.available && it.id in importedIds }
                         val first = versions.firstOrNull() ?: error("没有可用音轨")
-                        val ids = versions.filter { it.groupPath == first.groupPath && it.format == first.format }.map { it.id }
-                        require(ids.size <= 500)
+                        val ids = if (action != CardAction.Download && workQueue != null) workQueue.invoke(versions)
+                            else versions.filter { it.groupPath == first.groupPath && it.format == first.format }.map { it.id }
+                        if (action == CardAction.Download) require(ids.size <= 500)
+                        require(ids.isNotEmpty())
                         if (account != backend.online.account.state.value) return@launch
                         when (action) {
                             CardAction.Play -> play(ids, false, null)
@@ -296,7 +300,8 @@ class OnlineTools(context: Context, private val scope: CoroutineScope, private v
                     }
                     "play", "restart", "enqueue", "next", "download", "favorite-track", "playlist" -> {
                         val orderedPaths = paths.distinct()
-                        require(orderedPaths.size in 1..500)
+                        require(orderedPaths.isNotEmpty())
+                        if (action !in setOf("play", "restart", "enqueue", "next")) require(orderedPaths.size <= 500)
                         val ids = orderedPaths.map { imported.versionsByPath.getValue(it) }
                         when (action) {
                             "play", "restart" -> {

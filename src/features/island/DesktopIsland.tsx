@@ -6,6 +6,7 @@ import { useIslandExpansion } from "./useIslandExpansion";
 import { IslandSeekBar } from "./IslandSeekBar";
 import { useTypography } from "../../app/TypographyProvider";
 import { preferredSubtitleLines } from "../lyrics/subtitleDisplay";
+import { useFittedSubtitle } from "../lyrics/useFittedSubtitle";
 import { PlayerLibraryActions } from "../player/PlayerLibraryActions";
 import { Play, Pause, SkipBack, SkipForward, Volume2, Volume1, Disc3, ExternalLink, EyeOff, Eye, X, ChevronUp, ChevronLeft, MoreHorizontal, RotateCcw } from "lucide-react";
 import {
@@ -18,6 +19,19 @@ import {
 // Keep these bounds aligned with services/island.rs; the host clamps all requests.
 const COMPACT_MIN_WIDTH = 200;
 const COMPACT_MAX_WIDTH = 640;
+function IslandCue({ primary, secondary, preview, appearance }: {
+  primary: string; secondary?: string; preview?: boolean; appearance: string;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  useFittedSubtitle(ref, `${primary}\n${secondary ?? ""}`, `${appearance}:${preview}`);
+  return <div ref={ref} className={`island-cue island-text-transition${secondary ? "" : " island-compact-text"}`}>
+    {secondary ? <>
+      <div className="island-sub-primary">{primary}</div>
+      <div key={preview ? "title" : "translation"} className="island-sub-secondary" data-subtitle-preview={preview ? "" : undefined}>{secondary}</div>
+    </> : primary}
+  </div>;
+}
+
 const initialLayout: IslandLayout = { revision: 0, form: "compact", scale: 1, width: COMPACT_MIN_WIDTH, height: 42, radius: 21, animate: false };
 export function DesktopIsland() {
   const { value: typography, fontRevision } = useTypography();
@@ -187,7 +201,8 @@ export function DesktopIsland() {
     ? lines[1] || workTitle || "选择音轨开始收听"
     : workTitle && fileName !== workTitle ? fileName : "";
   const textIdentity = `${snapshot.currentVersionId}:${hasSubtitles ? cue?.index ?? "gap" : "title"}:${privacy}`;
-  const [compactText, setCompactText] = useState({ text: primaryText, identity: textIdentity });
+  const appearance = `${layout.fontSize}:${layout.fontWeight}:${typography.font}:${fontRevision}`;
+  const [compactText, setCompactText] = useState({ text: primaryText, identity: textIdentity, cue: !!subtitleText });
   useLayoutEffect(() => {
     if (layout.revision <= 0) return;
     // React can commit before WebView2 receives the new host bounds/DPI. Keep
@@ -241,9 +256,9 @@ export function DesktopIsland() {
     // the same React commit. Privacy masking must never wait for the host.
     if (privacy || error || (form === "compact" && layout.width === compactWidth.current)) {
       setCompactText(previous => previous.text === primaryText && previous.identity === textIdentity
-        ? previous : { text: primaryText, identity: textIdentity });
+        ? previous : { text: primaryText, identity: textIdentity, cue: !!subtitleText });
     }
-  }, [primaryText, textIdentity, privacy, error, form, layout.width]);
+  }, [primaryText, textIdentity, subtitleText, privacy, error, form, layout.width]);
   function adjustVolume(delta: number) {
     // Serialize rapid clicks so each step starts from the last confirmed host volume.
     volumeQueue.current = volumeQueue.current.then(async () => {
@@ -312,17 +327,20 @@ export function DesktopIsland() {
         style={{ transitionDuration: layout.animate === false ? "0ms" : undefined }}>{[1, 2, 3, 4, 5, 6].map(n => <span key={n} className={`island-bar bar-${n}`} />)}</div>
       <div className="island-compact-text-motion" aria-hidden={form !== "compact" ? true : undefined}
         style={{ transitionDuration: layout.animate === false ? "0ms" : undefined }}>
-        <ScrollingText className="island-compact-text" text={privacy ? primaryText : compactText.text} identity={privacy ? textIdentity : compactText.identity} loop={!hasSubtitles} active={form === "compact" && !avoided} />
+        {compactText.cue && !privacy
+          ? <IslandCue key={compactText.identity} primary={compactText.text} appearance={appearance} />
+          : <ScrollingText className="island-compact-text" text={privacy ? primaryText : compactText.text} identity={privacy ? textIdentity : compactText.identity} loop={!hasSubtitles} active={form === "compact" && !avoided} />}
       </div>
       <div key={form} className={`island-content island-content-${form}`} style={{ width: layout.width - 2, height: layout.height - 2 }}>
       {form === "expanded" && <>
         <div className="island-header">
           <div aria-hidden="true" />
           <div className="island-subtitles-stage">
-            <ScrollingText className="island-sub-primary" text={expandedTitle} identity={textIdentity} loop={!hasSubtitles} />
-            {secondaryText && (!privacy && !hasSubtitles
-              ? <ScrollingText className="island-sub-secondary" text={secondaryText} identity={`${textIdentity}:filename`} loop />
-              : <div key={`${textIdentity}:${secondaryText}`} className="island-sub-secondary island-text-transition" title={secondaryText}>{secondaryText}</div>)}
+            {subtitleText ? <IslandCue key={textIdentity} primary={expandedTitle} secondary={secondaryText}
+              preview={!lines[1]} appearance={appearance} /> : <>
+              <ScrollingText className="island-sub-primary" text={expandedTitle} identity={textIdentity} loop={!hasSubtitles} />
+              {secondaryText && <ScrollingText className="island-sub-secondary" text={secondaryText} identity={`${textIdentity}:filename`} loop />}
+            </>}
           </div>
           <button type="button" className="island-btn-icon" aria-label="收起灵动岛" aria-description="收起灵动岛 (Esc)" onClick={() => changeForm("compact")}><ChevronUp size={16} /></button>
         </div>

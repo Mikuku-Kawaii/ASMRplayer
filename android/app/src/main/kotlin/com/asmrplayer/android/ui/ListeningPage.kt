@@ -16,10 +16,14 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
@@ -28,11 +32,14 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -54,7 +61,7 @@ internal fun FullPlayer(state:PlayerScreenState,model:PlayerViewModel,open:(Stri
     val hidden=hiddenCurrent(state)
     val prefs=LocalContext.current.getSharedPreferences("listening-ui",0)
     var lyrics by rememberSaveable{mutableStateOf(false)}
-    var playbackSettings by remember{mutableStateOf(false)}
+    var playbackSettings by rememberSaveable{mutableStateOf(false)}
     var sheet by rememberSaveable { mutableStateOf<String?>(null) }
     var note by rememberSaveable { mutableStateOf("") }
     var savedBookmark by remember { mutableStateOf<String?>(null) }
@@ -85,6 +92,9 @@ internal fun FullPlayer(state:PlayerScreenState,model:PlayerViewModel,open:(Stri
             if(lyrics)detectTapGestures(onTap={lyrics=false})
         }) {
             ImmersiveArtwork(artwork.image,state.lowEffects,Modifier.matchParentSize())
+            if (coverOpacity < 1f && artwork.image != null && !state.lowEffects) {
+                Box(Modifier.matchParentSize().drawBehind { drawRect(Color.Black, alpha = .32f * (1f - coverOpacity)) })
+            }
             val wide=maxWidth>=840.dp || (maxWidth>=600.dp && maxHeight<500.dp)
             // Extend the artwork toward the header and lyric excerpt without moving content slots.
             val upwardExtension=if(wide)0.dp else 24.dp
@@ -133,16 +143,18 @@ internal fun FullPlayer(state:PlayerScreenState,model:PlayerViewModel,open:(Stri
                     if (!lyrics || coverOpacity > 0f) Column(Modifier.fillMaxSize().zIndex(if (lyrics) 0f else 1f)
                         .graphicsLayer { alpha = coverOpacity }
                         .then(if (lyrics) Modifier.clearAndSetSemantics {} else Modifier), verticalArrangement=Arrangement.Bottom) {
-                        Box(Modifier.weight(1f).fillMaxWidth().clickable(enabled=!lyrics,interactionSource=coverTouch,indication=null){lyrics=true}.semantics{contentDescription="点击封面展开台本"},contentAlignment=Alignment.Center) {
-                            if(artwork.image==null&&!artwork.loading)AppGlyph(Glyph.Audio,Modifier.size(56.dp),ink.copy(alpha=.45f))
-                        }
-                        Column(Modifier.fillMaxWidth().then(if (hasLyrics) Modifier.clickable(interactionSource=excerptTouch, indication=null) { lyrics=true } else Modifier)
-                            .padding(horizontal=28.dp, vertical=10.dp), horizontalAlignment=Alignment.CenterHorizontally) {
-                            when {
-                                hidden -> Text("内容已隐藏")
-                                data.subtitleBusy -> LoadingRing()
-                                hasLyrics -> key(data.versionId) { SubtitleExcerpt(requireNotNull(data.subtitles), position) }
-                                else -> Text(if (data.subtitleError != null) "台本读取失败" else "暂无台本", style=MaterialTheme.typography.bodySmall)
+                        Column(Modifier.weight(1f).fillMaxWidth()) {
+                            Box(Modifier.weight(1f).fillMaxWidth().clickable(enabled=!lyrics,interactionSource=coverTouch,indication=null){lyrics=true}.semantics{contentDescription="点击封面展开台本"},contentAlignment=Alignment.Center) {
+                                if(artwork.image==null&&!artwork.loading)AppGlyph(Glyph.Audio,Modifier.size(56.dp),ink.copy(alpha=.45f))
+                            }
+                            Column(Modifier.fillMaxWidth().then(if (hasLyrics) Modifier.clickable(interactionSource=excerptTouch, indication=null) { lyrics=true } else Modifier)
+                                .padding(horizontal=28.dp, vertical=10.dp), horizontalAlignment=Alignment.CenterHorizontally) {
+                                when {
+                                    hidden -> Text("内容已隐藏")
+                                    data.subtitleBusy -> LoadingRing()
+                                    hasLyrics -> key(data.versionId) { SubtitleExcerpt(requireNotNull(data.subtitles), position) }
+                                    else -> Text(if (data.subtitleError != null) "台本读取失败" else "暂无台本", style=MaterialTheme.typography.bodySmall)
+                                }
                             }
                         }
                         if (!wide) workInfo(Modifier.padding(horizontal=20.dp))
@@ -186,6 +198,7 @@ internal fun FullPlayer(state:PlayerScreenState,model:PlayerViewModel,open:(Stri
             }
             SettingsLink("播放速度","${state.speed}×"){playbackSettings=false;sheet="speed"}
             SettingsLink("当前音轨标记","查看、定位或编辑"){playbackSettings=false;sheet="bookmarks"}
+            FloatingSubtitleToggle(model.floatingSubtitles, hidden, data)
             SettingsLink("字幕与字号","来源、字号与时间对齐"){playbackSettings=false;sheet="subtitle"}
             SettingsLink("A–B 循环",if(state.session.abVersionId!=null)"循环已开启" else "设置循环范围"){playbackSettings=false;sheet="ab"}
             SettingsLink("下载管理",""){playbackSettings=false;open("downloads")}
@@ -354,33 +367,74 @@ private fun LyricsStage(state:PlayerScreenState,data:LibraryToolsState,model:Pla
                     previous = if (follow) index else -1
                     if (follow && index >= 0) list.followLyric(index, motion && adjacent)
                 }
-                LazyColumn(Modifier.fillMaxSize(), state=list,
-                    contentPadding=PaddingValues(start=28.dp,end=28.dp,top=anchor,bottom=(maxHeight-anchor).coerceAtLeast(0.dp)),
-                    verticalArrangement=Arrangement.spacedBy(16.dp),horizontalAlignment=Alignment.Start) {
-                items(cues.size,key={it}){i->val cue=cues[i];val active=cue in playingCues
-                    val emphasis by animateFloatAsState(if(active)1f else if(kotlin.math.abs(i-index)<=1).86f else .72f,if(motion)tween(160) else snap(),label="lyric emphasis")
-                    val seek={data.versionId?.let{model.seekBookmark(it,(cue.startMs+offset).coerceAtLeast(0))};Unit}
-                    Column(Modifier.fillMaxWidth().padding(vertical=6.dp).graphicsLayer { alpha=emphasis },horizontalAlignment=Alignment.Start) {
-                        LyricLine(cue.text,size,MaterialTheme.colorScheme.onSurface,state.seekable,seek,close)
-                        if (!translated) {
-                            val paired = remember(cue, translation, translationOffset) {
-                                translation?.overlapping(cue.startMs, cue.endMs, translationOffset).orEmpty()
-                            }
-                            paired.forEach { line ->
-                                val time = position - offset - translationOffset
-                                val waiting = active && follow && time < line.startMs
-                                val spoken = time >= line.startMs && time < line.endMs
-                                val opacity by animateFloatAsState(if (waiting) 0f else if (spoken) 1f else .78f,
-                                    if (motion) tween(160) else snap(), label="译文亮度")
-                                Box(Modifier.padding(top=4.dp).graphicsLayer { alpha=opacity }
-                                    .then(if (waiting) Modifier.clearAndSetSemantics {} else Modifier)) {
-                                    LyricLine(line.text, size*.8f, MaterialTheme.colorScheme.onSurfaceVariant,
-                                        state.seekable && !waiting, seek, close)
+                // Measure at the reading size once. Focus scales the whole bilingual block
+                // from the leading edge, so moving to the next cue never changes line breaks.
+                val readingSize = size + 4f
+                val restScale = size / readingSize
+                val contextAlpha = if (follow) .54f else .72f
+                val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+                val pivot = TransformOrigin(if (rtl) 1f else 0f, .5f)
+                val ink = MaterialTheme.colorScheme.onSurface
+                val marker = lerp(ink, Color(0xFFFF779B), .45f)
+                LazyColumn(
+                    Modifier.fillMaxSize(), state = list,
+                    contentPadding = PaddingValues(start = 12.dp, end = 28.dp, top = anchor, bottom = maxHeight - anchor),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    items(cues.size, key = { it }) { i ->
+                        val cue = cues[i]
+                        val active = cue in playingCues
+                        val focus by animateFloatAsState(
+                            if (active) 1f else 0f, if (motion) tween(180) else snap(), label = "当前句"
+                        )
+                        val seek = {
+                            data.versionId?.let { model.seekBookmark(it, (cue.startMs + offset).coerceAtLeast(0)) }
+                            Unit
+                        }
+                        Column(
+                            Modifier.fillMaxWidth().padding(vertical = 6.dp)
+                                .drawBehind {
+                                    if (focus <= 0f) return@drawBehind
+                                    val width = 4.dp.toPx()
+                                    val height = readingSize.sp.toPx()
+                                    val x = if (rtl) this.size.width - width else 0f
+                                    drawRoundRect(marker, Offset(x, height * .18f), Size(width, height),
+                                        CornerRadius(width / 2), alpha = focus)
+                                }
+                                .padding(start = 16.dp)
+                                .graphicsLayer {
+                                    transformOrigin = pivot
+                                    scaleX = restScale + (1f - restScale) * focus
+                                    scaleY = scaleX
+                                }
+                        ) {
+                            LyricLine(cue.text, readingSize, ink, active, state.seekable, seek, close,
+                                modifier = Modifier.graphicsLayer { alpha = contextAlpha + (1f - contextAlpha) * focus })
+                            if (!translated) {
+                                val paired = remember(cue, translation, translationOffset) {
+                                    translation?.overlapping(cue.startMs, cue.endMs, translationOffset).orEmpty()
+                                }
+                                paired.forEach { line ->
+                                    val time = position - offset - translationOffset
+                                    val waiting = active && follow && time < line.startMs
+                                    val spoken = time >= line.startMs && time < line.endMs
+                                    val opacity by animateFloatAsState(
+                                        when {
+                                            waiting -> 0f
+                                            active && spoken -> 1f
+                                            active -> .68f
+                                            else -> contextAlpha
+                                        }, if (motion) tween(160) else snap(), label = "译文亮度"
+                                    )
+                                    Box(Modifier.padding(top = 4.dp).graphicsLayer { alpha = opacity }
+                                        .then(if (waiting) Modifier.clearAndSetSemantics {} else Modifier)) {
+                                        LyricLine(line.text, readingSize * .8f, MaterialTheme.colorScheme.onSurfaceVariant,
+                                            active && spoken, state.seekable && !waiting, seek, close, weight = FontWeight.Medium)
+                                    }
                                 }
                             }
                         }
                     }
-                }
                 }
                 if (!follow) FilledTonalButton(onClick = { follow = true }, modifier = Modifier.align(Alignment.BottomCenter).padding(8.dp)) {
                     Text("回到当前句")
@@ -392,11 +446,14 @@ private fun LyricsStage(state:PlayerScreenState,data:LibraryToolsState,model:Pla
 
 /** Only the text lines seek. Whitespace inside a wrapped text box also returns to the cover. */
 @Composable
-private fun LyricLine(text:String,size:Float,color:Color,seekable:Boolean,seek:()->Unit,close:()->Unit) {
+private fun LyricLine(
+    text: String, size: Float, color: Color, active: Boolean, seekable: Boolean, seek: () -> Unit, close: () -> Unit,
+    modifier: Modifier = Modifier, weight: FontWeight = FontWeight.SemiBold
+) {
     var layout by remember(text,size){mutableStateOf<TextLayoutResult?>(null)}
     val currentSeek by rememberUpdatedState(seek)
     val currentClose by rememberUpdatedState(close)
-    Text(text,Modifier.pointerInput(text,seekable){
+    Text(text,modifier.pointerInput(text,seekable){
         detectTapGestures { point ->
             val result=layout
             val line=result?.getLineForVerticalPosition(point.y)
@@ -404,6 +461,13 @@ private fun LyricLine(text:String,size:Float,color:Color,seekable:Boolean,seek:(
                 point.x>=result.getLineLeft(line)&&point.x<=result.getLineRight(line)
             if(onText){if(seekable)currentSeek()}else currentClose()
         }
-    }.semantics { if(seekable){role=Role.Button;onClick(label="播放这一句"){currentSeek();true}} },
-        onTextLayout={layout=it},textAlign=TextAlign.Start,fontSize=size.sp,lineHeight=(size*1.5f).sp,fontWeight=FontWeight.Medium,color=color)
+    }.semantics {
+        selected = active
+        if (seekable) {
+            role = Role.Button
+            onClick(label = "播放这一句") { currentSeek(); true }
+        }
+    }, onTextLayout = { layout = it }, textAlign = TextAlign.Start, fontSize = size.sp,
+        lineHeight = (size * 1.36f).sp, fontWeight = weight, color = color,
+        style = LocalTextStyle.current.copy(lineBreak = LineBreak.Heading))
 }

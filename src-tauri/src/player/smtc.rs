@@ -253,7 +253,7 @@ mod imp {
         /// so external SMTC lyric consumers (`WinIsland`, etc.) detect `has_track_changed == true` on the next
         /// `sync_state` tick and reload newly written `.lrc` subtitles.
         pub fn pulse_title_for_lyrics_reload(&self, state: &SmtcDisplayStateDto) {
-            if !state.enabled || state.mode == "disabled" || state.title.trim().is_empty() {
+            if !state.enabled || state.mode != "full" || state.clear_all_called || state.title.trim().is_empty() {
                 return;
             }
             if let Ok(updater) = self.smtc.DisplayUpdater() {

@@ -1,5 +1,15 @@
 import type { EditableSubtitleDocument, SubtitleTaskDto } from "../../lib/recognition";
 
+export function recognitionTime(task: SubtitleTaskDto) {
+  const elapsed = task.recognitionElapsedMs;
+  if (elapsed == null || !Number.isFinite(elapsed) || elapsed < 0) return "";
+  const tenths = Math.round(elapsed / 100);
+  const minutes = Math.floor(tenths / 600);
+  const seconds = ((tenths % 600) / 10).toFixed(1);
+  const label = (task.tracksTotal ?? 0) > 1 ? "批量识别总用时" : "识别用时";
+  return `${label} ${minutes ? `${minutes} 分 ` : ""}${seconds} 秒`;
+}
+
 // The service currently reports phase strings, not typed units. Unknown phases
 // stay generic rather than guessing that audio chunks are subtitle cues.
 export function subtitleTaskUnit(phase: string) {

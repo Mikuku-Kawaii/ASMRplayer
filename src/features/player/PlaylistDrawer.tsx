@@ -1,18 +1,14 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowDown, ArrowLeft, ArrowUp, ListMusic, ListPlus, Pencil, Play, Plus, Trash2, X } from "lucide-react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ListMusic, Plus, X } from "lucide-react";
 import { ContentDialog, dialogAutofocus } from "../../components/ContentDialog";
 import { ErrorNotice } from "../../components/ErrorNotice";
 import { Toast } from "../../components/Toast";
-import { formatDurationMs, normalizeAppError, type PlaybackSnapshot } from "../../lib/api";
-import { markPlaylistUsed, playlistCommand, requestPlaylist, watchPlaylists, type CollectionCard, type Playlist, type PlaylistTrack } from "./playlists";
+import { callCommand, formatDurationMs, normalizeAppError, type PlaybackSnapshot } from "../../lib/api";
+import { markPlaylistUsed, playlistCommand, recentPlaylists, watchPlaylists, type Playlist, type PlaylistTrack } from "./playlists";
+
+import { PlaylistBrowser, PlaylistDetail } from "./PlaylistView";
 
 interface Choice { id: string; title: string; detail?: string; coverRef?: string | null }
-function Artwork({ items }: { items: {coverRef?: string | null}[] }) {
-  const covers = [...new Set(items.flatMap(item => item.coverRef ? [item.coverRef] : []))].slice(0, 4);
-  return <div className={`playlist-artwork ${covers.length > 1 ? "mosaic" : ""}`} aria-hidden="true">
-    {covers.length ? covers.map(ref => <img key={ref} src={ref} alt="" referrerPolicy="no-referrer" />) : <ListMusic size={32} />}
-  </div>;
-}
 export function MemberPicker({ title, choices, existing = [], initial = [], name, loading, error, busy, onClose, onSubmit, verb = "添加", max = 500 }: {
   title: string; choices: Choice[]; existing?: string[]; initial?: string[]; name?: string; loading?: boolean; error?: string; busy?: boolean; max?:number;
   onClose: () => void; onSubmit: (ids: string[], name: string) => void; verb?: string;
@@ -48,10 +44,6 @@ export function originWorks(tracks: PlaylistTrack[]): Choice[] {
 function trackChoice(track: PlaylistTrack): Choice {
   return {id:track.versionId,title:track.title,coverRef:track.coverRef,detail:[track.workTitle,track.versionLabel,track.durationMs ? formatDurationMs(track.durationMs) : "",!track.available ? "暂不可用" : ""].filter(Boolean).join(" · ")};
 }
-function workChoice(work:CollectionCard): Choice {
-  const progress=work.completed ? "已听完" : work.lastPositionMs ? `听到 ${formatDurationMs(work.lastPositionMs)}` : "未收听";
-  return {...work,detail:work.available ? progress : "暂不可用"};
-}
 function LibraryMemberPicker({group,busy,error,onClose,onAdd}:{group:Playlist;busy:boolean;error:string;onClose:()=>void;onAdd:(ids:string[])=>void}) {
   const [choices,setChoices]=useState<Choice[]>([]),[loading,setLoading]=useState(true),[failure,setFailure]=useState("");
   const works=group.workItems!=null;
@@ -63,86 +55,177 @@ function LibraryMemberPicker({group,busy,error,onClose,onAdd}:{group:Playlist;bu
   },[works]);
   return <MemberPicker title={works?"添加作品":"添加音轨"} choices={choices} existing={group.workItems?.map(w=>w.id) ?? group.versionIds} max={works ? Infinity : 500} busy={busy} loading={loading} error={error || failure} onClose={onClose} onSubmit={onAdd}/>;
 }
-export function Playlists({onSnapshotChange,onOpenWork}:{onSnapshotChange:(value:PlaybackSnapshot)=>void;onOpenWork?:(id:string)=>void}) {
-  const [groups,setGroups]=useState<Playlist[]>([]),[ready,setReady]=useState(false),[works,setWorks]=useState(true),[selected,setSelected]=useState<string | null>(null);
-  const [busy,setBusy]=useState(false),[error,setError]=useState(""),[notice,setNotice]=useState("");
-  const [dialog,setDialog]=useState<"name"|"remove"|"add"|"convert"|null>(null),[name,setName]=useState(""),[editing,setEditing]=useState(false);
-  const [undo,setUndo]=useState<null | {id:string; works:boolean; added:string[]}>(null);
-  const epoch=useRef(0),pending=useRef(false),drag=useRef<string | null>(null);
-  const reload=useCallback(async()=>{
-    const token=++epoch.current;
-    try {const rows=await playlistCommand<Playlist[]>("list");if(token===epoch.current){setGroups(rows);setReady(true);}}
-    catch(e){if(token===epoch.current)setError(normalizeAppError(e).message);}
-  },[]);
-  useEffect(()=>{void reload();const stop=watchPlaylists(()=>void reload());return stop;},[reload]);
-  const group=groups.find(g=>g.id===selected), label=works?"作品集":"音轨歌单", unit=works?"部作品":"首音轨";
-  const lists=groups.filter(g=>(g.workItems!=null)===works);
-  const cards=group?.works ?? [], tracks=group?.tracks ?? [];
-  const rows=works ? cards.map(workChoice) : tracks.map(trackChoice);
-  const ids=group?.workItems?.map(w=>w.id) ?? group?.versionIds ?? [];
-  function open(id:string|null) {setSelected(id);setEditing(false);setDialog(null);setError("");if(id)markPlaylistUsed(id);}
-  async function run<T = Playlist>(action:string,input:Record<string,unknown>,done?:(value:T)=>void) {
-    if(pending.current)return;
-    pending.current=true;setBusy(true);setError("");setUndo(null);setNotice("");
+type Selection = { works: boolean; id: string | null };
+type PlaylistProps = {
+  onSnapshotChange: (value: PlaybackSnapshot) => void;
+  onOpenWork?: (id: string) => void;
+  currentVersionId?: string | null;
+  currentWorkId?: string | null;
+  playing?: boolean;
+  queue?: PlaybackSnapshot["queue"];
+};
+
+export const Playlists = memo(function Playlists({ onSnapshotChange, onOpenWork, ...playback }: PlaylistProps) {
+  const [groups, setGroups] = useState<Playlist[]>([]);
+  const [ready, setReady] = useState(false);
+  const [selection, setSelection] = useState<Selection | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [dialog, setDialog] = useState<"create" | "rename" | "remove" | "add" | "convert" | null>(null);
+  const [name, setName] = useState("");
+  const [editing, setEditing] = useState(false);
+  const [playedId, setPlayedId] = useState<string>();
+  const [undo, setUndo] = useState<null | { id: string; works: boolean; added: string[] }>(null);
+  const epoch = useRef(0);
+  const pending = useRef(false);
+  const mutating = useRef(false);
+
+  const reload = useCallback(async () => {
+    const token = ++epoch.current;
     try {
-      if(action==="play" || action==="append") {
-        onSnapshotChange(await playlistCommand<PlaybackSnapshot>(action,input));
-        if(action==="append")setNotice("已加入播放队列");
+      const rows = await playlistCommand<Playlist[]>("list");
+      if (token !== epoch.current) return;
+      setGroups(rows);
+      setReady(true);
+      setSelection(previous => {
+        if (previous) return previous;
+        const recent = recentPlaylists();
+        const last = recent.map(id => rows.find(g => g.id === id)).find(Boolean);
+        const initial = last ?? rows.find(g => g.workItems == null) ?? rows[0];
+        return { works: initial?.workItems != null, id: initial?.id ?? null };
+      });
+    } catch (e) {
+      if (token === epoch.current) setError(normalizeAppError(e).message);
+    }
+  }, []);
+  useEffect(() => {
+    void reload();
+    return watchPlaylists(() => {
+      // Local changes already refresh the lists before opening the edited item.
+      if (!mutating.current) void reload();
+    });
+  }, [reload]);
+
+  const works = selection?.works ?? false;
+  const label = works ? "作品集" : "音轨歌单";
+  const lists = useMemo(() => groups.filter(g => (g.workItems != null) === works), [groups, works]);
+  const group = lists.find(g => g.id === selection?.id) ?? lists[0];
+  const workCount = groups.filter(g => g.workItems != null).length;
+  const tracks = group?.tracks ?? [];
+  const ids = group?.workItems?.map(w => w.id) ?? group?.versionIds ?? [];
+  const origins = dialog === "convert" ? originWorks(tracks) : [];
+  const creating = dialog === "create";
+  const formTitle = creating ? "新建" + label : "重命名";
+
+  // A refresh from another window can remove the selected list. Never retarget an open editor.
+  useEffect(() => {
+    if (selection && selection.id !== (group?.id ?? null)) {
+      setSelection({ works, id: group?.id ?? null });
+      setEditing(false);
+      if (dialog !== "create") setDialog(null);
+    }
+  }, [selection, group?.id, works, dialog]);
+
+  function open(id: string | null, nextWorks = works) {
+    setSelection({ id, works: nextWorks });
+    setEditing(false);
+    setDialog(null);
+    setError("");
+    if (id) markPlaylistUsed(id);
+  }
+  function show(next: NonNullable<typeof dialog>) {
+    setError("");
+    setDialog(next);
+    if (next === "create" || next === "rename") setName(next === "create" ? "" : group?.name ?? "");
+  }
+  async function run<T = Playlist>(action: string, input: Record<string, unknown>, done?: (value: T) => void) {
+    if (pending.current) return;
+    pending.current = true;
+    setBusy(true); setError(""); setUndo(null); setNotice("");
+    try {
+      if (action === "play" || action === "append" || action === "appendTrack") {
+        const snapshot = action === "appendTrack"
+          ? await callCommand<PlaybackSnapshot>("append_to_queue", { versionId: input.versionId, preferredSourceId: null })
+          : await playlistCommand<PlaybackSnapshot>(action, input);
+        onSnapshotChange(snapshot);
+        if (action === "play") setPlayedId(String(input.id));
+        else setNotice("已加入播放队列");
       } else {
-        const value=await playlistCommand<T>(action,input);await reload();done?.(value);
+        mutating.current = true;
+        const value = await playlistCommand<T>(action, input);
+        mutating.current = false;
+        await reload();
+        done?.(value);
       }
-    } catch(e){setError(normalizeAppError(e).message);}
-    finally{setBusy(false);pending.current=false;}
+    } catch (e) {
+      setError(normalizeAppError(e).message);
+    } finally {
+      mutating.current = false;
+      pending.current = false;
+      setBusy(false);
+    }
   }
-  function move(id:string,target:number) {
-    if(group && ids.indexOf(id)!==target)void run("changeMembers",{id:group.id,...(works?{workItems:[]}:{}),itemId:id,target,expected:ids});
+
+  function move(id: string, target: number) {
+    if (group && ids.indexOf(id) !== target) {
+      void run("changeMembers", { id: group.id, ...(works ? {workItems: []} : {}), itemId: id, target, expected: ids });
+    }
   }
-  const playable=(p:Playlist)=>(p.workItems!=null?p.works:p.tracks)?.some(row=>row.available);
-  const origins=dialog==="convert"?originWorks(tracks):[];
-  return <section className="playlists-panel playlists-page" aria-label="歌单" aria-busy={busy}>
-    <div className="playlist-toolbar">{group?<button className="btn btn-ghost" onClick={()=>open(null)}><ArrowLeft size={16}/>{label}</button>:<h2>歌单</h2>}
-      <span className="playlist-toolbar-spacer"/>
-      {!group && <button className="btn btn-primary" disabled={busy} onClick={()=>{setName("");setDialog("name");}}><Plus size={16}/>新建{label}</button>}</div>
-    {!dialog && error && <ErrorNotice message={error}/>}
-    {!group && <><div className="playlist-tabs" role="group" aria-label="歌单类型">{[true,false].map(value=><button key={String(value)} aria-pressed={value===works} onClick={()=>{setWorks(value);open(null);}}>{value?"作品集":"音轨歌单"}</button>)}</div>
-      {!ready && !error && <p role="status">正在读取歌单…</p>}{ready && !lists.length && <div className="empty-box">{works?"还没有作品集，可从音频库或在线浏览加入整部作品。":"还没有音轨歌单，可从作品详情挑选音轨。"}</div>}
-      <div className="playlist-grid">{lists.map(p=><div className="playlist-tile" key={p.id}>
-        <button className="playlist-tile-open" onClick={()=>open(p.id)} aria-label={`打开${label} ${p.name}`}><Artwork items={works?p.works ?? []:p.tracks}/><strong title={p.name}>{p.name}</strong><small>{p.workItems?.length ?? p.versionIds.length} {unit}</small></button>
-        <button className="btn-icon" disabled={busy || !playable(p)} aria-label={`播放${label} ${p.name}`} onClick={()=>void run("play",{id:p.id})}><Play size={18}/></button>
-      </div>)}</div></>}
-    {group && <><div className="playlist-summary"><Artwork items={works?cards:tracks}/><div><h2>{group.name}</h2><p>{ids.length} {unit}{!works && tracks.some(t=>!t.available) ? ` · ${tracks.filter(t=>!t.available).length} 首暂不可用` : ""}</p></div></div>
-      <div className="playlist-actions">
-        <button className="btn btn-primary" disabled={busy || !playable(group)} onClick={()=>void run("play",{id:group.id})}><Play size={16}/>播放全部</button>
-        <button className="btn btn-secondary" disabled={busy || !playable(group)} onClick={()=>void run("append",{id:group.id})}><ListPlus size={16}/>加入队列</button>
-        <button className="btn btn-secondary" disabled={busy} onClick={()=>setDialog("add")}><Plus size={16}/>{works?"添加作品":"添加音轨"}</button>
-        {!works && <button className="btn btn-ghost" disabled={busy || !tracks.some(t=>t.workId)} onClick={()=>setDialog("convert")}>整理为作品集</button>}
-        <button className="btn btn-ghost" disabled={busy} aria-pressed={editing} onClick={()=>setEditing(!editing)}><Pencil size={15}/>{editing?"完成":"编辑"}</button>
-      </div>
-      {editing && <div className="playlist-actions"><button className="btn btn-ghost btn-sm" onClick={()=>{setName(group.name);setDialog("name");}}>重命名</button>
-        {[-1,1].map(delta=><button className="btn btn-ghost btn-sm" key={delta} disabled={busy || !lists[lists.indexOf(group)+delta]} onClick={()=>void run("update",{id:group.id,groupDelta:delta})}>{delta<0?"上移":"下移"}{label}</button>)}
-        <button className="btn btn-ghost btn-sm danger-text" onClick={()=>setDialog("remove")}><Trash2 size={15}/>删除{label}</button></div>}
-      {!rows.length && <p className="empty-box">还没有{works?"作品":"音轨"}</p>}
-      <ol className="playlist-tracks">{rows.map((row,i)=><li key={row.id} draggable={editing && !busy}
-        onDragStart={()=>{drag.current=row.id;}} onDragOver={e=>{if(editing)e.preventDefault();}} onDrop={e=>{e.preventDefault();if(editing && drag.current)move(drag.current,i);drag.current=null;}} onDragEnd={()=>{drag.current=null;}}>
-        <span className="playlist-track-number">{i+1}</span>
-        {works && row.coverRef && <img className="playlist-work-thumb" alt="" src={row.coverRef} referrerPolicy="no-referrer"/>}
-        <button className="playlist-track-open" disabled={busy || (works ? !(cards[i]?.openable ?? cards[i]?.available) || !onOpenWork : !tracks[i]?.available)}
-          onClick={()=>works ? onOpenWork?.(row.id) : void run("play",{id:group.id,startVersionId:row.id})}><strong title={row.title}>{row.title}</strong><small>{row.detail}</small></button>
-        {editing ? <div className="playlist-track-tools">{[-1,1].map(delta=><button className="btn-icon" aria-label={`${delta<0?"上移":"下移"} ${row.title}`} disabled={busy || !rows[i+delta]} key={delta} onClick={()=>move(row.id,i+delta)}>{delta<0?<ArrowUp size={15}/>:<ArrowDown size={15}/>}</button>)}
-          <button className="btn-icon" aria-label={`移出 ${row.title}`} disabled={busy} onClick={()=>void run("changeMembers",{id:group.id,remove:[row.id],...(works?{workItems:[]}:{})})}><X size={15}/></button></div>
-          : !works && tracks[i]?.available && <button className="btn-icon" aria-label={`加入音轨歌单 ${row.title}`} onClick={()=>requestPlaylist({versionIds:[row.id]})}><ListPlus size={16}/></button>}
-      </li>)}</ol></>}
-    {dialog==="name" && <ContentDialog size="compact" label={group?"重命名":`新建${label}`} busy={busy} onClose={()=>setDialog(null)}><form className="dialog-form" onSubmit={e=>{e.preventDefault();void run(group?"update":"create",{id:group?.id,name:name.trim(),...(!group && works?{workItems:[]}:{})},p=>open(group?.id ?? p.id));}}>
-      <header className="modal-header"><h3>{group?"重命名":`新建${label}`}</h3></header><div className="dialog-body"><label className="playlist-name-form">{label}名称<input ref={dialogAutofocus} className="input-text" maxLength={80} value={name} onChange={e=>setName(e.target.value)}/></label>{error && <ErrorNotice message={error}/>}</div>
-      <footer className="modal-actions"><button type="button" className="btn btn-ghost" disabled={busy} onClick={()=>setDialog(null)}>取消</button><button className="btn btn-primary" disabled={busy || !name.trim()}>保存</button></footer></form></ContentDialog>}
+
+  return <section className="playlists-page" aria-label="我的歌单" aria-busy={busy}>
+    <PlaylistBrowser lists={lists} playedId={playedId} selected={group?.id} works={works} counts={[workCount, groups.length - workCount]}
+      {...playback} busy={busy} ready={ready} create={() => show("create")} open={open}
+      play={id => void run("play", { id })} switchType={next => {
+        if (next !== works) open(groups.find(g => (g.workItems != null) === next)?.id ?? null, next);
+      }}/>
+    <div className="pl-content">
+      {!dialog && error && <ErrorNotice message={error}>
+        {!ready && <button className="btn btn-secondary" onClick={() => { setError(""); void reload(); }}>重试</button>}
+      </ErrorNotice>}
+      {!ready ? !error && <p className="pl-placeholder" role="status">正在读取歌单…</p>
+        : !group ? <div key={label} className="pl-placeholder">
+          <span className="pl-cover pl-stack" aria-hidden="true"><ListMusic /></span>
+          <h3>还没有{label}</h3>
+          <p>{works ? "从音频库或在线浏览加入整部作品。" : "从作品详情挑选音轨，按喜欢的顺序播放。"}</p>
+          <button className="pl-action primary" disabled={busy} onClick={() => show("create")}><Plus size={16}/>新建{label}</button>
+        </div>
+        : <PlaylistDetail key={group.id} group={group} {...playback} busy={busy} editing={editing} edit={setEditing}
+          play={versionId => void run("play", { id: group.id, ...(versionId ? { startVersionId: versionId } : {}) })}
+          append={versionId => versionId ? void run("appendTrack", { versionId }) : void run("append", { id: group.id })}
+          add={() => show("add")} convert={() => show("convert")} rename={() => show("rename")} remove={() => show("remove")}
+          atStart={lists[0] === group} atEnd={lists[lists.length - 1] === group}
+          moveGroup={groupDelta => void run("update", { id: group.id, groupDelta })}
+          move={move} removeItem={id => void run("changeMembers", { id: group.id, remove: [id], ...(works ? {workItems: []} : {}) })}
+          openWork={onOpenWork}/>}
+    </div>
+    {(creating || (dialog === "rename" && group)) && <ContentDialog size="compact" label={formTitle} busy={busy} onClose={() => setDialog(null)}>
+      <form className="dialog-form" onSubmit={e => {
+        e.preventDefault();
+        if (!name.trim()) return;
+        if (creating) void run("create", { name: name.trim(), ...(works ? { workItems: [] } : {}) }, p => open(p.id));
+        else if (group) void run("update", { id: group.id, name: name.trim() }, () => open(group.id));
+      }}>
+        <header className="modal-header"><h3>{formTitle}</h3></header>
+        <div className="dialog-body">
+          <label className="playlist-name-form">{label}名称<input ref={dialogAutofocus} className="input-text" maxLength={80}
+            value={name} onChange={e => setName(e.target.value)}/></label>
+          {error && <ErrorNotice message={error}/>}
+        </div>
+        <footer className="modal-actions">
+          <button type="button" className="btn btn-ghost" disabled={busy} onClick={() => setDialog(null)}>取消</button>
+          <button className="btn btn-primary" disabled={busy || !name.trim()}>保存</button>
+        </footer>
+      </form>
+    </ContentDialog>}
     {dialog==="remove" && group && <ContentDialog size="compact" label={`删除${label}`} busy={busy} onClose={()=>setDialog(null)}><header className="modal-header"><h3>删除「{group.name}」？</h3></header><div className="dialog-body">音频库中的内容会保留。{error && <ErrorNotice message={error}/>}</div><footer className="modal-actions"><button className="btn btn-ghost" disabled={busy} onClick={()=>setDialog(null)}>取消</button><button className="btn btn-danger" disabled={busy} onClick={()=>void run("delete",{id:group.id},()=>open(null))}>删除</button></footer></ContentDialog>}
     {dialog==="add" && group && <LibraryMemberPicker group={group} busy={busy} error={error} onClose={()=>setDialog(null)} onAdd={items=>void run<string[]>("changeMembers",{id:group.id,...(works?{workItems:items.map(id=>({id}))}:{versionIds:items})},added=>{
       setDialog(null);markPlaylistUsed(group.id);setNotice(`已加入「${group.name}」`);setUndo(added.length?{id:group.id,works,added}:null);
     })}/>}
     {dialog==="convert" && group && <MemberPicker title="整理为作品集" max={Infinity} name={group.name.slice(0,74)+" · 作品集"} choices={origins} initial={origins.map(w=>w.id)} verb="另存为作品集" busy={busy} error={error} onClose={()=>setDialog(null)}
-      onSubmit={(items,newName)=>void run("create",{name:newName,workItems:items.map(id=>({id}))},p=>{setWorks(true);open(p.id);setNotice("已另存为作品集，原音轨歌单已保留");})}/>}
+      onSubmit={(items,newName)=>void run("create",{name:newName,workItems:items.map(id=>({id}))},p=>{open(p.id, true);setNotice("已另存为作品集，原音轨歌单已保留");})}/>}
     {notice && <Toast message={notice} onClose={()=>{setNotice("");setUndo(null);}}>
       {undo && <button className="btn btn-ghost btn-sm" onClick={()=>void run("changeMembers",{id:undo.id,remove:undo.added,...(undo.works?{workItems:[]}:{})},()=>{setNotice("");setUndo(null);})}>撤销</button>}
     </Toast>}
   </section>;
-}
+});

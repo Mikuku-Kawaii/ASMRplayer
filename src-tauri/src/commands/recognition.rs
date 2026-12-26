@@ -1,7 +1,7 @@
 use super::AppState;
 use crate::{
     domain::{AppError, AppResult, ErrorCode},
-    services::recognition::{AvailableModel, RecognitionSettings, RecognitionSnapshot},
+    services::recognition::{AvailableModel, CloudProvider, RecognitionSettings, RecognitionSnapshot},
 };
 use tauri::State;
 
@@ -148,10 +148,6 @@ pub async fn export_subtitle_document(
 }
 
 #[tauri::command]
-pub async fn download_recognition_runtime(state: State<'_, AppState>) -> AppResult<()> {
-    state.recognition.start_runtime()
-}
-#[tauri::command]
 pub async fn delete_recognition_model(state: State<'_, AppState>, engine: String) -> AppResult<()> {
     if matches!(state.subtitle_tasks.snapshot().state.as_str(), "running" | "cancelling") {
         return Err(crate::domain::AppError::new(crate::domain::ErrorCode::InvalidInput, "请先取消识别或翻译任务再删除模型"));
@@ -166,16 +162,6 @@ pub async fn delete_ollama_model(state: State<'_, AppState>, base: String, model
         return Err(crate::domain::AppError::new(crate::domain::ErrorCode::InvalidInput, "请先取消识别或翻译任务再删除模型"));
     }
     state.recognition.delete_ollama_model(base, model).await
-}
-#[tauri::command]
-pub fn download_sensevoice_fp16(state: State<'_, AppState>) -> AppResult<()> {
-    state.recognition.start_sensevoice_fp16()
-}
-#[tauri::command]
-pub async fn check_sensevoice_gpu(state: State<'_, AppState>) -> AppResult<String> {
-    let service = state.recognition.clone();
-    tauri::async_runtime::spawn_blocking(move || service.check_sensevoice_gpu()).await
-        .map_err(|_| crate::domain::AppError::new(crate::domain::ErrorCode::InternalError, "GPU 检测任务失败"))?
 }
 #[tauri::command]
 pub fn get_subtitle_task(
@@ -255,17 +241,41 @@ pub async fn save_recognition_settings(
 }
 #[tauri::command]
 pub fn save_deepseek_key(state: State<'_, AppState>, key: String) -> AppResult<()> {
-    state.recognition.save_key(key)
+    state.recognition.save_key(CloudProvider::DeepSeek, key)
 }
 #[tauri::command]
 pub fn clear_deepseek_key(state: State<'_, AppState>) -> AppResult<()> {
-    state.recognition.clear_key()
+    state.recognition.clear_key(CloudProvider::DeepSeek)
 }
 #[tauri::command]
 pub async fn check_deepseek_connection(
     state: State<'_, AppState>,
 ) -> AppResult<Vec<AvailableModel>> {
     state.recognition.check_deepseek().await
+}
+#[tauri::command]
+pub fn save_gemini_key(state: State<'_, AppState>, key: String) -> AppResult<()> {
+    state.recognition.save_key(CloudProvider::Gemini, key)
+}
+#[tauri::command]
+pub fn clear_gemini_key(state: State<'_, AppState>) -> AppResult<()> {
+    state.recognition.clear_key(CloudProvider::Gemini)
+}
+#[tauri::command]
+pub async fn check_gemini_connection(state: State<'_, AppState>) -> AppResult<Vec<AvailableModel>> {
+    state.recognition.check_gemini().await
+}
+#[tauri::command]
+pub fn save_openai_key(state: State<'_, AppState>, key: String) -> AppResult<()> {
+    state.recognition.save_key(CloudProvider::OpenAI, key)
+}
+#[tauri::command]
+pub fn clear_openai_key(state: State<'_, AppState>) -> AppResult<()> {
+    state.recognition.clear_key(CloudProvider::OpenAI)
+}
+#[tauri::command]
+pub async fn check_openai_connection(state: State<'_, AppState>) -> AppResult<Vec<AvailableModel>> {
+    state.recognition.check_openai().await
 }
 #[tauri::command]
 pub async fn check_ollama_connection(
@@ -279,29 +289,15 @@ pub async fn install_ollama(state: State<'_, AppState>, base: String) -> AppResu
     state.recognition.ollama_installer.start(base)
 }
 #[tauri::command]
-pub async fn download_recognition_model(state: State<'_, AppState>) -> AppResult<()> {
-    state.recognition.start_recognition(None)
-}
-#[tauri::command]
-pub fn download_whisper_model(state: State<'_, AppState>) -> AppResult<()> {
-    state.recognition.start_whisper()
-}
-#[tauri::command]
 pub fn download_ct2_model(state: State<'_, AppState>, engine: String) -> AppResult<()> {
-    state.recognition.start_ct2(engine)
+    // Retain the existing IPC names for the embedded Python model manager.
+    state.recognition.start_python_model(engine)
 }
 #[tauri::command]
 pub async fn check_ct2_model(state: State<'_, AppState>, engine: String) -> AppResult<String> {
     let service=state.recognition.clone();
-    tauri::async_runtime::spawn_blocking(move ||service.check_ct2(&engine)).await
+    tauri::async_runtime::spawn_blocking(move ||service.check_python_model(&engine)).await
         .map_err(|_|crate::domain::AppError::new(crate::domain::ErrorCode::InternalError,"识别模型检测失败"))?
-}
-#[tauri::command]
-pub async fn import_recognition_model(
-    state: State<'_, AppState>,
-    directory: String,
-) -> AppResult<()> {
-    state.recognition.start_recognition(Some(directory.into()))
 }
 #[tauri::command]
 pub async fn download_translation_model(state: State<'_, AppState>) -> AppResult<()> {

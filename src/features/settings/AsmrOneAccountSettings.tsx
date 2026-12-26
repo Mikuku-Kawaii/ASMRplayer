@@ -52,6 +52,7 @@ export function AsmrOneAccountSettings({ settings, onChange, chooseMirror }: {
       {!account && <span className="settings-field-hint">{settings.hasAuthToken ? "已设置令牌" : "未登录"}</span>}
     </div>
     <div className="settings-group-body">
+    {allowed && <p className="settings-field-hint">切换官方镜像会保留登录。退出登录对所有官方镜像生效。</p>}
     {account && !editing ? <div className="settings-row">
       <label htmlFor="setting-site-account">站点账号</label>
       <div className="input-with-btn">

@@ -177,7 +177,8 @@ fun PlayerApp(model: PlayerViewModel, playerRequest: Int = 0, refraction: Boolea
         val backdrop=rememberGlassBackdrop(refraction)
         val depth = routes.size
         val density=LocalDensity.current
-        val dockVisible=route==null&&WindowInsets.ime.getBottom(density)==0
+        val playlistDetail = route?.startsWith("queue-group:") == true
+        val dockVisible = (route == null || playlistDetail) && WindowInsets.ime.getBottom(density) == 0
         val detailRoute=route?.startsWith("audio:")==true||route?.startsWith("online:")==true
         val detailMini=detailRoute&&state.queue.isNotEmpty()&&WindowInsets.ime.getBottom(density)==0
         val dockState = remember { androidx.compose.animation.core.MutableTransitionState(dockVisible || detailMini) }
@@ -205,11 +206,12 @@ fun PlayerApp(model: PlayerViewModel, playerRequest: Int = 0, refraction: Boolea
               val detailRoute = route?.startsWith("audio:") == true || route?.startsWith("online:") == true
               val title = routeTitle(route)
               val navigationInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-              val bottom = if (route == null || detailRoute) navigationInset + 24.dp + controlHeight +
-                  (if (route == null && state.queue.isNotEmpty() && !shortWide) controlHeight + 12.dp else 0.dp) + 16.dp else 24.dp
+              val playlistRoute = route?.startsWith("queue-group:") == true
+              val bottom = if (route == null || detailRoute || playlistRoute) navigationInset + 24.dp + controlHeight +
+                  (if ((route == null || playlistRoute) && state.queue.isNotEmpty() && !shortWide) controlHeight + 12.dp else 0.dp) + 16.dp else 24.dp
               Column(Modifier.widthIn(max=if(immersive) 1600.dp else if(route==null||detailRoute)1200.dp else 720.dp).fillMaxSize()
                 .then(if(immersive) Modifier else Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top+WindowInsetsSides.Horizontal)))) {
-                if (route != null && !immersive && !detailRoute) RouteHeader(title, ::back)
+                if (route != null && !immersive && !detailRoute && !playlistRoute) RouteHeader(title, ::back)
                 if(state.opening && route != null) CircularProgressIndicator(Modifier.size(24.dp))
                 if (route == null) {
                     HorizontalPager(state = pager, modifier = Modifier.weight(1f).fillMaxWidth().imePadding(),
@@ -222,7 +224,7 @@ fun PlayerApp(model: PlayerViewModel, playerRequest: Int = 0, refraction: Boolea
                             // Offscreen neighbors stay ready to draw but expose their controls only once selected.
                             val accessibility = if (page == tab) Modifier else Modifier.clearAndSetSemantics { }
                             Column(Modifier.fillMaxSize().then(accessibility).testTag("home-page-${page.name}")) {
-                                if (page == Destination.Discover || page == Destination.Queue) {
+                                if (page == Destination.Discover) {
                                     HomeHeader {
                                         Text(page.title, Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleLarge, maxLines = 1)
                                         GlyphButton(Glyph.Settings, "设置", { open("settings") })
@@ -264,7 +266,7 @@ fun PlayerApp(model: PlayerViewModel, playerRequest: Int = 0, refraction: Boolea
                         route=="file-preferences" -> FilePreferencesPage(state,model)
                         route=="content-settings" -> ContentPreferencesPage(state,model)
                         route=="queue-current" -> QueuePage(state,model,24.dp,locateCurrent=true,directControls=true)
-                        route?.startsWith("queue-group:")==true -> SavedQueuePage(route.substringAfter(":"),state,model,24.dp,::back,::open)
+                        route?.startsWith("queue-group:")==true -> SavedQueuePage(route.substringAfter(":"),state,model,bottom,::back,::open)
                         route=="history" -> HistoryPage(state,model,::open)
                         route=="backup" -> BackupPage(model.maintenance,chooseDirectory)
                         route=="sync" -> SyncPage(model)
@@ -308,7 +310,10 @@ fun PlayerApp(model: PlayerViewModel, playerRequest: Int = 0, refraction: Boolea
                 .windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom+WindowInsetsSides.Horizontal))
                 .padding(horizontal=16.dp,vertical=12.dp)) {
                 val navigation: @Composable (Modifier) -> Unit = { modifier ->
-                    LiquidNavigation(backdrop, state.lowEffects, pager, ::chooseTab,
+                    LiquidNavigation(backdrop, state.lowEffects, pager, { next ->
+                        if (playlistDetail) routes = emptyList()
+                        chooseTab(next)
+                    },
                         modifier.heightIn(min = controlHeight).onSizeChanged(measureControl))
                 }
                 val player: @Composable (Modifier) -> Unit = { modifier ->
@@ -328,7 +333,7 @@ fun PlayerApp(model: PlayerViewModel, playerRequest: Int = 0, refraction: Boolea
         NoticeOverlay()
         UpdateReminder(
             update = update,
-            canShow = lifecycleState == Lifecycle.State.RESUMED && dockVisible &&
+            canShow = lifecycleState == Lifecycle.State.RESUMED && route == null && dockVisible &&
                 filterPage == null && !pager.isScrollInProgress && !importDialog && !streamDialog &&
                 !incoming.visible && !downloadPlan.visible && playlistTarget == null,
             startUpdate = {

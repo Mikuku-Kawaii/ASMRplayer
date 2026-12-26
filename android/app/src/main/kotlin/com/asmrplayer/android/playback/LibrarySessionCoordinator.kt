@@ -167,7 +167,8 @@ internal class LibrarySessionCoordinator(
     }
 
     private suspend fun requestedVersions(args: Bundle): List<String> {
-        val group = args.getString("playlistId") ?: return requireNotNull(args.getStringArrayList("versionIds")).also { require(it.size <= 500) }
+        val group = args.getString("playlistId") ?: return requireNotNull(args.getStringArrayList("versionIds"))
+            .also { require(it.size <= MAX_PLAYBACK_VERSIONS) }
         return backend.playlistVersions(group, FilePreferences(EffectPreference.from(args.getString("effects")), AudioFormatPreference.from(args.getString("format"))))
     }
 
@@ -331,6 +332,9 @@ internal class LibrarySessionCoordinator(
     }
     private fun clearAb() { abVersion = null; a = null; b = null; updatePauseAtEnd() }
     private fun updatePauseAtEnd() { player.pauseAtEndOfMediaItems = endOfTrack || abVersion != null }
+    fun stopsBeforeNext(remainingMs: Long) = deadline?.let {
+        it - System.currentTimeMillis() <= remainingMs / player.playbackParameters.speed
+    } == true
     private fun snapshot(): SessionRecord {
         val queue = (0 until player.mediaItemCount).map { player.getMediaItemAt(it).mediaId }
         val persistent = queue.filter { it in stableIds }

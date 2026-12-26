@@ -57,16 +57,6 @@ export function IslandDisplaySettings() {
         })}
       </div>
     </div>
-    <SettingsDisclosure title="屏幕与外观" description="选择显示屏幕，调整灵动岛大小、字号与字重" defaultOpen>
-    <div className="settings-row">
-      <span className="setting-label-help"><span id="island-subtitle-preference-label">字幕优先级</span><HelpHint label="字幕优先级" text="优先显示所选语言；只有一种字幕时显示现有内容。展开后另一种语言显示在下方。" /></span>
-      <div className="settings-segmented-control" role="group" aria-labelledby="island-subtitle-preference-label">
-        {([{value:"chinese",label:"优先中文字幕"},{value:"original",label:"优先原文字幕"}] as const).map(({value,label}) => {
-          const selected = value === (preferences?.layout.subtitlePreference ?? "original");
-          return <button key={value} type="button" className="btn btn-secondary" aria-pressed={!!preferences && selected} disabled={!preferences || pending} onClick={() => { if (!selected) void change({subtitlePreference:value}); }}>{label}</button>;
-        })}
-      </div>
-    </div>
     <div className="settings-row">
       <span className="setting-label-help"><label htmlFor="island-monitor">显示屏幕</label><HelpHint label={"显示屏幕"} text={<>大小、字号与字重按灵动岛当前所在屏幕自动保存。每块屏幕首次使用时沿用原设置，调整一次后即可分别记住；切换或重新连接时恢复该屏幕的设置。断开所选屏幕时使用主屏幕及其设置，已断开屏幕的设置仍保留。</>} /></span>
       <div className="island-display-actions">
@@ -79,6 +69,17 @@ export function IslandDisplaySettings() {
         <button type="button" className="btn btn-ghost" disabled={pending} onClick={() => void refresh()}>刷新屏幕</button>
       </div>
     </div>
+    <SettingsDisclosure title="灵动岛文字与大小" description="字幕优先级、窗口大小、字号和字重">
+    <div className="settings-row">
+      <span className="setting-label-help"><span id="island-subtitle-preference-label">字幕优先级</span><HelpHint label="字幕优先级" text="优先显示所选语言；只有一种字幕时显示现有内容。展开后另一种语言显示在下方。" /></span>
+      <div className="settings-segmented-control" role="group" aria-labelledby="island-subtitle-preference-label">
+        {([{value:"chinese",label:"优先中文字幕"},{value:"original",label:"优先原文字幕"}] as const).map(({value,label}) => {
+          const selected = value === (preferences?.layout.subtitlePreference ?? "original");
+          return <button key={value} type="button" className="btn btn-secondary" aria-pressed={!!preferences && selected} disabled={!preferences || pending} onClick={() => { if (!selected) void change({subtitlePreference:value}); }}>{label}</button>;
+        })}
+      </div>
+    </div>
+
     {([["compactScale", "缩小状态大小"], ["expandedScale", "展开状态大小"]] as const).map(([key, label]) => {
       const value = preferences?.[key] ?? 1;
       return <div className="settings-row" key={key}>

@@ -43,6 +43,8 @@ pub fn run() {
         Err(error) => { eprintln!("{error}"); return; }
     };
     tauri::Builder::default()
+        .manage(services::work_files::Catalog::default())
+        .register_asynchronous_uri_scheme_protocol("workfile", services::work_files::serve)
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.unminimize();
@@ -111,6 +113,11 @@ pub fn run() {
             playback.attach_app_handle(app.handle().clone());
             if let Some(island_win) = app.get_webview_window("island") {
                 island.prepare_window(&island_win).map_err(|e| e.message)?;
+            }
+            for label in ["desktop-lyrics", "desktop-lyrics-menu"] {
+                if let Some(win) = app.get_webview_window(label) {
+                    services::overlay_window::prepare(&win).map_err(|e| e.message)?;
+                }
             }
             if let Some(main_win) = app.get_webview_window("main") {
                 main_win.set_zoom(services::interface_scale::read(&db).map_err(|e| e.message)?)?;
@@ -259,6 +266,16 @@ pub fn run() {
         })
         .on_window_event(|window, event| match event {
             WindowEvent::Focused(true) if window.label() == "main" => { window.state::<AppState>().device_sync.foreground(); }
+            WindowEvent::ScaleFactorChanged { .. } if window.label() == "desktop-lyrics" => {
+                if let Some(state) = window.app_handle().try_state::<AppState>() {
+                    let lyrics = state.desktop_lyrics.clone();
+                    tauri::async_runtime::spawn_blocking(move || {
+                        if let Err(error) = lyrics.refresh_viewport() {
+                            eprintln!("Desktop lyrics DPI layout: {error}");
+                        }
+                    });
+                }
+            }
             WindowEvent::ScaleFactorChanged { .. } if window.label() == "island" => {
                 if let Some(state) = window.app_handle().try_state::<AppState>() {
                     let island = state.island.clone();
@@ -348,7 +365,6 @@ pub fn run() {
             commands::recognition::read_online_script,
             commands::recognition::read_local_script,
             commands::recognition::export_script_alignment,
-            commands::recognition::download_recognition_runtime,
             commands::recognition::get_subtitle_task,
             commands::recognition::start_subtitle_task,
             commands::recognition::cancel_subtitle_task,
@@ -361,17 +377,18 @@ pub fn run() {
             commands::recognition::save_deepseek_key,
             commands::recognition::clear_deepseek_key,
             commands::recognition::check_deepseek_connection,
+            commands::recognition::save_gemini_key,
+            commands::recognition::clear_gemini_key,
+            commands::recognition::check_gemini_connection,
+            commands::recognition::save_openai_key,
+            commands::recognition::clear_openai_key,
+            commands::recognition::check_openai_connection,
             commands::recognition::check_ollama_connection,
             commands::recognition::install_ollama,
-            commands::recognition::download_recognition_model,
-            commands::recognition::download_whisper_model,
             commands::recognition::download_ct2_model,
             commands::recognition::check_ct2_model,
-            commands::recognition::download_sensevoice_fp16,
             commands::recognition::delete_recognition_model,
             commands::recognition::delete_ollama_model,
-            commands::recognition::check_sensevoice_gpu,
-            commands::recognition::import_recognition_model,
             commands::recognition::download_translation_model,
             commands::recognition::download_translation_model_alternative,
             commands::recognition::import_translation_gguf,
@@ -379,10 +396,14 @@ pub fn run() {
             commands::get_interface_scale,
             commands::get_file_preferences,
             commands::set_file_preferences,
+            commands::work_playback_order,
             commands::set_interface_scale,
             commands::get_window_maximized,
             commands::get_desktop_lyrics_settings,
             commands::update_desktop_lyrics_settings,
+            commands::get_lyrics_sync_status,
+            commands::set_lyrics_sync,
+            commands::add_lyrics_to_brim_deck,
             commands::desktop_lyrics_ready,
             commands::desktop_lyrics_reset_position,
             commands::desktop_lyrics_save_position,
@@ -420,6 +441,8 @@ pub fn run() {
             commands::remove_smart_collection,
             commands::query_smart_collection,
             commands::get_work_detail,
+            services::work_files::list_work_files,
+            services::work_files::read_work_text,
             commands::toggle_favorite,
             commands::get_media_affinity,
             commands::toggle_version_favorite,
@@ -532,6 +555,7 @@ pub fn run() {
             commands::update_dsp_config,
             commands::apply_dsp_preset,
             commands::set_loudness_normalization,
+            commands::set_track_normalization,
             commands::import_autoeq_text,
             commands::clear_autoeq_bands,
             commands::save_custom_dsp_preset,
@@ -645,9 +669,6 @@ fn run_smoke_test(work_dir: &str, data_dir_str: &str) -> Result<(), String> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() == 4 && args[1] == "--sensevoice-gpu-worker" {
-        std::process::exit(services::sensevoice_gpu::worker_main(std::path::Path::new(&args[2]), &args[3]));
-    }
     if args.len() >= 4 && args[1] == "--smoke-test" {
         match run_smoke_test(&args[2], &args[3]) {
             Ok(()) => std::process::exit(0),

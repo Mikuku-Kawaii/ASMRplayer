@@ -87,13 +87,7 @@ internal class VersionDataSource private constructor(
         val uri = Uri.parse(resolved.uri)
         if (uri.scheme != "asmr") return attach(local.createDataSource()).open(dataSpec.withUri(uri))
 
-        val key = runBlocking {
-            val dao = backend.database.library()
-            val remote = requireNotNull(dao.remote(id))
-            val sourceInfo = requireNotNull(dao.source(resolved.sourceId))
-            LibraryIndex.id(id, remote.origin, backend.online.account.cacheScope(remote.origin), remote.remoteFileId,
-                remote.format, remote.byteSize.toString(), sourceInfo.modifiedMs.toString())
-        }
+        val key = runBlocking { streamKey(backend, id, resolved.sourceId) }
         return openCached(dataSpec, key)
     }
 
@@ -130,10 +124,10 @@ internal class VersionDataSource private constructor(
         finally { source = null; onlineSpec = null; bytesRead = 0 }
     }
 
-    class Factory(context: Context, private val backend: AndroidBackend) : DataSource.Factory {
+    class Factory(context: Context, private val backend: AndroidBackend, preview: Boolean = false) : DataSource.Factory {
         private val app = context.applicationContext
         private val http = DefaultHttpDataSource.Factory().setUserAgent("ASMRPlayer-Android/0.1")
-            .setConnectTimeoutMs(15_000).setReadTimeoutMs(20_000)
+            .setConnectTimeoutMs(if (preview) 4_000 else 15_000).setReadTimeoutMs(if (preview) 4_000 else 20_000)
         private val local = DefaultDataSource.Factory(app, http)
         private val upstream = DataSource.Factory { StreamUpstream(backend, http) }
         private val cached by lazy {
@@ -149,10 +143,18 @@ internal class VersionDataSource private constructor(
         override fun createDataSource(): DataSource = VersionDataSource(backend, local, upstream) { cached.createDataSource() }
     }
 
-    private companion object {
+    companion object {
+        suspend fun streamKey(backend: AndroidBackend, id: String, sourceId: String): String {
+            val dao = backend.database.library()
+            val remote = requireNotNull(dao.remote(id))
+            val sourceInfo = requireNotNull(dao.source(sourceId))
+            return LibraryIndex.id(id, remote.origin, backend.online.account.cacheScope(remote.origin), remote.remoteFileId,
+                remote.format, remote.byteSize.toString(), sourceInfo.modifiedMs.toString())
+        }
+
         private val directSession = java.util.UUID.randomUUID().toString()
         private var cache: SimpleCache? = null
-        @Synchronized fun store(context: Context): SimpleCache = cache ?: SimpleCache(
+        @Synchronized private fun store(context: Context): SimpleCache = cache ?: SimpleCache(
             File(context.cacheDir, "audio-spans-v1"), LeastRecentlyUsedCacheEvictor(minOf(512L * 1024 * 1024, context.cacheDir.usableSpace / 8)),
             StandaloneDatabaseProvider(context)
         ).also { cache = it }

@@ -6,6 +6,8 @@ import { DesktopLyrics } from "./features/lyrics/DesktopLyrics";
 import { DesktopIsland } from "./features/island/DesktopIsland";
 import { isDesktopIslandWindow } from "./lib/api";
 import "./styles.css";
+import "./features/settings/settings.css";
+import "./features/player/playlists.css";
 import { TextContextMenu } from "./components/TextContextMenu";
 import { initializeTheme, ThemeProvider } from "./app/ThemeProvider";
 import { initializeTypography, TypographyProvider } from "./app/TypographyProvider";

@@ -75,7 +75,9 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
   const immersionClosing = activeTab === "none" && retain;
   const showImmersion = immersionOpen || immersionClosing;
   const closeFromDrawer = () => {
-    if (immersionOpen) playerToolsTrigger?.current?.focus({ preventScroll: true });
+    const trigger = activeTab === "queue" ? document.querySelector<HTMLElement>('[data-drawer-trigger="queue"]')
+      : activeTab === "subtitles" ? document.querySelector<HTMLElement>('[data-drawer-trigger="subtitles"]') : null;
+    (trigger ?? playerToolsTrigger?.current)?.focus({ preventScroll: true });
     onClose();
   };
   // React capture also includes menus/dialogs rendered through this drawer's portals.
@@ -115,6 +117,8 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
   const [dspConfig, setDspConfig] = useState<DspConfigDto>(
     snapshot.dspConfig ?? defaultDspConfig
   );
+  const loudnessProtection = !!(dspConfig.loudnessNormalization || dspConfig.trackNormalization);
+  const limiterActive = dspConfig.limiterEnabled || loudnessProtection;
   const [activePresetId, setActivePresetId] = useState<string | null>(
     snapshot.activeDspPresetId ?? "asmr_pure_guard"
   );
@@ -306,7 +310,9 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
       if (nextCfg.bs2bEnabled) {
         summaryParts.push("BS2B");
       }
-      if (nextCfg.limiterEnabled) {
+      if (nextCfg.loudnessNormalization) summaryParts.push("响度均衡");
+      if (nextCfg.trackNormalization) summaryParts.push("音轨响度统一");
+      if (nextCfg.limiterEnabled || nextCfg.loudnessNormalization || nextCfg.trackNormalization) {
         summaryParts.push(`防炸耳 ${nextCfg.limiterThresholdDb.toFixed(1)}dB`);
       }
     }
@@ -578,7 +584,7 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
       className={`right-drawer player-glass-panel${showImmersion ? " immersion-drawer" : ""}`}
       aria-label="右侧辅助抽屉" aria-hidden={immersionClosing}
       onKeyDown={event => {
-        if (!immersionOpen || event.key !== "Escape" || event.defaultPrevented) return;
+        if (event.key !== "Escape" || event.defaultPrevented || immersionClosing) return;
         event.preventDefault();
         event.stopPropagation();
         closeFromDrawer();
@@ -629,7 +635,7 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
             ref={showImmersion ? closeRef : undefined}
             onClick={closeFromDrawer}
             aria-label="关闭抽屉"
-            title="关闭抽屉"
+            title="关闭抽屉 (Esc)"
           >
             <X size={16} />
           </button>
@@ -647,7 +653,7 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
         <div className="drawer-body">
           {snapshot.queue.length === 0 ? (
             <div className="empty-box">
-              当前播放队列为空。可在作品详情页点击「全部加入队列」或选择单条音轨入队。
+              播放队列为空。打开作品详情，点击音轨右侧的「入队」即可添加。
             </div>
           ) : (
             <>
@@ -739,7 +745,7 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
           <div className="drawer-section">
             <h4>
               <Clock size={14} />
-              <span>睡眠定时与等响度渐弱淡出</span>
+              <span>睡眠定时与淡出</span>
             </h4>
             <div className="sleep-controls">
               <input
@@ -784,7 +790,7 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
               )}
             </div>
             <div className="sleep-fade-row">
-              <span className="text-muted">渐弱淡出时长:</span>
+              <span className="text-muted">淡出时长</span>
               <div className="sleep-fade-pills">
                 {[15, 30, 60, 0].map((sec) => (
                   <button
@@ -932,7 +938,7 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
           <div className="dsp-curve-card">
             <div className="dsp-curve-header">
               <span className="dsp-curve-title">
-                20 Hz – 20 kHz 交互式 PEQ 频响画布
+                参数均衡器 · PEQ
               </span>
               <span className="dsp-curve-summary">
                 {dspConfig.masterBypass
@@ -1091,7 +1097,7 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
           {/* 3. 防炸耳软削波峰值限制器 (Anti-Ear-Blast Lookahead Soft Limiter) */}
           <div
             className={`drawer-section dsp-module-card ${
-              dspConfig.limiterEnabled && !dspConfig.masterBypass
+              limiterActive && !dspConfig.masterBypass
                 ? "is-module-lit"
                 : "is-module-dim"
             }`}
@@ -1100,11 +1106,12 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
               <button
                 type="button"
                 className={`dsp-scope-toggle-btn dsp-module-toggle-btn ${
-                  dspConfig.limiterEnabled && !dspConfig.masterBypass
+                  limiterActive && !dspConfig.masterBypass
                     ? "is-lit"
                     : "is-dim"
                 }`}
-                aria-pressed={dspConfig.limiterEnabled}
+                aria-pressed={limiterActive}
+                disabled={loudnessProtection}
                 onClick={() =>
                   void handleUpdateDspConfig(
                     {
@@ -1116,7 +1123,7 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
                   )
                 }
                 title={
-                  dspConfig.limiterEnabled
+                  loudnessProtection ? "响度处理开启时保持峰值限幅" : dspConfig.limiterEnabled
                     ? "已开启防炸耳峰值限制器（点击关闭）"
                     : "已关闭防炸耳峰值限制器（点击开启）"
                 }
@@ -1160,7 +1167,7 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
                 min={-12.0}
                 max={-0.5}
                 step={0.5}
-                disabled={!dspConfig.limiterEnabled}
+                disabled={!limiterActive}
                 value={dspConfig.limiterThresholdDb}
                 onChange={(e) =>
                   void handleUpdateDspConfig(
@@ -1189,7 +1196,7 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
                 min={3.0}
                 max={5.0}
                 step={0.5}
-                disabled={!dspConfig.limiterEnabled}
+                disabled={!limiterActive}
                 value={dspConfig.limiterLookaheadMs}
                 onChange={(e) =>
                   void handleUpdateDspConfig(

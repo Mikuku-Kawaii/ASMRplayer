@@ -21,11 +21,16 @@ def read_exact(stream, count):
 def main():
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
-    runtime = Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else Path(__file__).resolve().parent
-    # Explicit installed CUDA path, never a shell or a model-provided executable.
-    cuda = Path(sys.argv[1]) if len(sys.argv) > 1 else runtime
+    runtime = Path(sys.argv[1]).resolve()
+    # Probe only a private Kotoba CUDA directory or an explicitly installed toolkit.
+    candidates = [runtime / "cuda"]
+    toolkit = os.environ.get("CUDA_PATH")
+    if toolkit and Path(toolkit).is_absolute():
+        candidates.append(Path(toolkit) / "bin")
+    cuda = next((p for p in candidates if (p / "cublas64_12.dll").is_file()
+                 and (p / "cudnn64_9.dll").is_file()), None)
     handles = []
-    if os.name == "nt" and cuda.is_dir():
+    if os.name == "nt" and cuda:
         handles.append(os.add_dll_directory(str(cuda)))
         os.environ["PATH"] = str(cuda) + os.pathsep + os.environ.get("PATH", "")
     import numpy as np
@@ -34,7 +39,7 @@ def main():
     model = None
     device = "CPU · INT8"
     # Probe by actual loading/inference: driver presence alone does not prove CUDA works.
-    if cuda.joinpath("cublas64_12.dll").is_file() and cuda.joinpath("cudnn64_9.dll").is_file():
+    if cuda:
         try:
             if ctranslate2.get_cuda_device_count() > 0:
                 model = WhisperModel(str(runtime / "model"), device="cuda", compute_type="int8_float16", local_files_only=True)
@@ -65,7 +70,7 @@ def main():
             emit({"text":"","tokens":[],"timestamps":[],"segments":[],"event":""})
             continue
         language = request["language"]
-        if language not in ("auto","ja","zh","en","ko"):
+        if language not in ("auto","ja"):
             raise ValueError("Invalid language")
         config = dict(task="transcribe", beam_size=5, temperature=[0.0, 0.2, 0.4],
             condition_on_previous_text=False, log_prob_threshold=-1.0,
@@ -101,5 +106,5 @@ if __name__ == "__main__":
     try:
         main()
     except Exception as exc:
-        emit({"error":"Faster-Whisper 运行失败："+str(exc)[:500]})
+        emit({"error":"Kotoba-Whisper 运行失败："+str(exc)[:500]})
         sys.exit(1)

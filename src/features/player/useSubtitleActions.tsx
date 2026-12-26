@@ -54,7 +54,7 @@ export function useSubtitleActions(versionIds: string[]) {
       const unavailable = ids.map(id => readiness.find(item => item.versionId === id)).find(item => !item || !(translate ? item.canTranslate : item.canRecognize));
       if (!ids.every(id => readiness.some(item => item.versionId === id && (translate ? item.canTranslate : item.canRecognize)))) {
         setError((translate ? unavailable?.translationError : unavailable?.recognitionError) || (translate
-          ? "翻译条件未就绪：请在设置 → 识别与翻译中检查翻译模型或 DeepSeek 配置；无原文时还需识别模型和可用音源。模型需手动下载。"
+          ? "请在设置 → 字幕翻译中检查本地模型或云端密钥和模型。没有原文时，还需在字幕识别中安装识别模型并确认音源可用。"
           : "识别条件未就绪：请在设置 → 识别与翻译中检查识别模型和运行库，并确认音源可用。模型需手动下载。"));
         return;
       }

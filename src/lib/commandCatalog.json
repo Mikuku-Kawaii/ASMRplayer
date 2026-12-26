@@ -13,7 +13,7 @@
   {"id":"immersive","label":"展开 / 收起播放页","category":"面板","keywords":"沉浸 immersive","defaultBinding":"Ctrl+KeyI"},
   {"id":"library","label":"前往我的音频库","category":"导航","keywords":"本地 library","defaultBinding":"Ctrl+Digit1"},
   {"id":"online","label":"前往在线浏览","category":"导航","keywords":"搜索 在线 online","defaultBinding":"Ctrl+Digit2"},
-  {"id":"favorites","label":"前往喜欢","category":"导航","keywords":"收藏 favorite","defaultBinding":"Ctrl+Digit3"},
+  {"id":"favorites","label":"前往我的喜欢","category":"导航","keywords":"收藏 favorite","defaultBinding":"Ctrl+Digit3"},
   {"id":"downloads","label":"前往下载任务","category":"导航","keywords":"离线 download","defaultBinding":"Ctrl+Digit4"},
   {"id":"settings","label":"打开设置","category":"导航","keywords":"快捷键 配置 settings shortcuts","defaultBinding":"Ctrl+Comma"}
 ]

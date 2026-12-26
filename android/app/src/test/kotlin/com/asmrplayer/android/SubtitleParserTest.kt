@@ -1,10 +1,32 @@
 package com.asmrplayer.android
 
 import com.asmrplayer.android.subtitles.*
+import com.asmrplayer.android.data.SubtitlePreference
+import com.asmrplayer.android.playback.floatingLine
 import org.junit.Assert.*
 import org.junit.Test
 
 class SubtitleParserTest {
+    @Test fun floatingLineKeepsLongTextAndEveryOverlappingCue() {
+        val lines = List(6) { "第${it + 1}句" } + ("长句".repeat(320) + "末尾")
+        val text = BilingualSubtitles(SubtitlePreference("v", "a", "b"),
+            SubtitleTimeline(lines.map { SubtitleCue(0, 1000, it) }),
+            SubtitleTimeline(listOf(SubtitleCue(0, 1000, "译文末尾"))))
+        assertEquals((lines + "译文末尾").joinToString("\n"), text.floatingLine(500))
+    }
+
+    @Test fun floatingTextUsesBothOffsetsAndRecomputesAfterSeeking() {
+        val text = BilingualSubtitles(SubtitlePreference("v", "a", "b", 500, 200),
+            SubtitleTimeline(listOf(SubtitleCue(100, 900, "A"), SubtitleCue(2000, 3000, "B"))),
+            SubtitleTimeline(listOf(SubtitleCue(100, 900, "译文"))))
+        assertEquals("", text.floatingLine(599))
+        assertEquals("A", text.floatingLine(600))
+        assertEquals("A\n译文", text.floatingLine(800))
+        assertEquals("A", text.floatingLine(1600))
+        assertEquals("B", text.floatingLine(2500))
+        assertEquals("", text.floatingLine(0))
+        assertEquals("译文", text.copy(original = null).floatingLine(2500))
+    }
     @Test fun bilingualPairingIncludesLateAndSpanningTranslationsButExcludesTouchingEdges() {
         val track = SubtitleTimeline(listOf(SubtitleCue(0, 600, "before"), SubtitleCue(200, 4100, "spans"),
             SubtitleCue(900, 1600, "late"), SubtitleCue(2300, 3000, "after")))

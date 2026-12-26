@@ -277,6 +277,7 @@ mod tests {
         let prefs = FilePreferences {
             effects: Effects::Without,
             format: Format::Mp3,
+            ..Default::default()
         };
         assert_eq!(
             preferred_group(&groups, &prefs, Some(&groups[1])),
@@ -366,9 +367,7 @@ pub async fn playlist_command(
             state.provider.ensure_work_online_tracks(&id, None).await?;
             detail = state.db.get_work_detail(&id)?;
         }
-        return Ok(json!(PlaybackService::select_preferred_tracks_for_work(
-            &detail
-        )
+        return Ok(json!(state.playback.work_queue(&detail)?
         .into_iter()
         .map(|(v, _)| v)
         .collect::<Vec<_>>()));

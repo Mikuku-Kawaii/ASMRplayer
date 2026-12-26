@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { fontPresets, useTypography } from "../../app/TypographyProvider";
 import { Select } from "../../components/Select";
-import { HelpHint } from "../../components/HelpHint";
+import { SettingChoices, SettingLabel } from "./PreferenceGroup";
 import { ErrorNotice } from "../../components/ErrorNotice";
 
 export function TypographySettings() {
@@ -24,23 +24,14 @@ export function TypographySettings() {
   }, [value.font]);
   return <>
     <div className="settings-row">
-      <span className="setting-label-help"><label htmlFor="interface-font">界面字体</label><HelpHint label="界面字体" text="选择即保存到当前设备，并同步主窗口与灵动岛。Noto Sans SC 已内置，无需安装或联网。微软雅黑、等线使用本机字体，未安装时回退到内置字体。桌面歌词选择“跟随界面”时同步，其他独立字体选择不变。" /></span>
+      <SettingLabel htmlFor="interface-font" title="界面字体" hint="用于主窗口和灵动岛。" />
       <Select id="interface-font" value={value.font} options={fontPresets} onValueChange={font => {
         const preset = fontPresets.find(item => item.value === font);
         if (preset) save({ ...value, font: preset.value });
       }} />
     </div>
-    <div className="settings-row">
-      <span className="setting-label-help"><label htmlFor="interface-font-weight">正文粗细</label><HelpHint label="正文粗细" text="默认中等，标题继续使用较粗字重。部分系统字体没有中等字重，会选用最接近的可用字重。灵动岛与桌面歌词保留各自的粗细设置。" /></span>
-      <Select id="interface-font-weight" value={String(value.weight)} options={[
-        { value: "400", label: "标准" }, { value: "500", label: "中等（默认）" }, { value: "600", label: "加粗" },
-      ]} onValueChange={weight => { const next = Number(weight); if (next === 400 || next === 500 || next === 600) save({ ...value, weight: next }); }} />
-    </div>
-    <div className="typography-preview" aria-label="字体预览">
-      <p>播放与设置 · 简中字形：骨、直、令、门、语</p>
-      <p>おやすみなさい。君に会えてよかった。</p>
-      <p className="tabular-nums">ASMR Player · 0123456789 · 08:24 / 32:16</p>
-    </div>
+    <SettingChoices<400 | 500 | 600> id="interface-font-weight" title="正文粗细" hint="标题保持较粗的字重。"
+      options={[[400, "标准"], [500, "中等"], [600, "加粗"]]} value={value.weight} onChange={weight => save({ ...value, weight })} />
     {available === false && <p className="text-secondary" role="status">{value.font === "noto" ? "内置字体加载失败，当前使用系统备用字体。" : "此字体未安装，当前使用备用简中字体。"}</p>}
     {error && <ErrorNotice message={error} />}
   </>;

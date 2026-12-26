@@ -34,7 +34,7 @@ export const UpdateSettings: React.FC<{ onError: (error: AppError) => void }> = 
       <SettingsSaveNote>检查开关自动保存，下次启动时使用；下载和安装需手动操作。</SettingsSaveNote>
       <div className="settings-row">
         <span className="setting-label-help"><label htmlFor="update-auto-check">启动时检查更新</label><HelpHint label={"启动时检查更新"} text={<>发现新版本时提醒，点击安装后才会退出播放器</>} /></span>
-        <input id="update-auto-check" type="checkbox" role="switch" checked={update?.autoCheck ?? false}
+        <input id="update-auto-check" className="toggle-switch" type="checkbox" role="switch" checked={update?.autoCheck ?? false}
           disabled={!update || pending || busy} onChange={e => void perform("set_update_auto_check", { enabled: e.target.checked })} />
       </div>
       <div className="update-status" role="status">

@@ -19,6 +19,7 @@ import com.asmrplayer.android.PlayerScreenState
 import com.asmrplayer.android.PlayerViewModel
 import com.asmrplayer.android.data.EffectPreference
 import com.asmrplayer.android.data.AudioFormatPreference
+import com.asmrplayer.android.data.ContinuationMode
 
 private data class SettingEntry(
     val group: String, val title: String, val summary: String, val route: String, val keywords: String = "",
@@ -35,7 +36,7 @@ private val settingsEntries=listOf(
     SettingEntry("下载与存储","下载存储与缓存","占用统计与封面缓存","storage","清理缓存 空间不足"),
     SettingEntry("播放与字幕","音效与均衡器","预设、PEQ、AutoEQ、声道与响度","effects","EQ 左右声道 响度均衡"),
     SettingEntry("播放与字幕","耳机音效偏好","保存方案、输出设备与自动切换","headphones","蓝牙 有线耳机"),
-    SettingEntry("播放与字幕","文件偏好","优先展示的效果音版本与音频格式","file-preferences","有效果音 无效果音 有音效 无音效 SE MP3 WAV"),
+    SettingEntry("播放与字幕","文件偏好","效果音、音频格式与跨文件夹持续播放","file-preferences","有效果音 无效果音 有音效 无音效 SE MP3 WAV 连播 播放顺序 特典"),
     SettingEntry("播放与字幕","字幕设置","原文、译文、导入与时间偏移","subtitle-settings","台本 时间对齐"),
     SettingEntry("界面与系统","外观","颜色预设、明暗与低效果模式","appearance",
         "主题 配色 浅色 深色 跟随系统 关闭动效 " + ColorPreset.entries.joinToString(" ") { it.label }),
@@ -95,9 +96,22 @@ internal fun FilePreferencesPage(state: PlayerScreenState, model: PlayerViewMode
                 MaintenanceHint("与效果音偏好组合使用，例如“无效果音 · MP3”。")
             }
         } }
+        item { SettingsGroup("跨文件夹持续播放") {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ContinuationMode.entries.forEach { option ->
+                        ChoiceChip(preferences.continuation == option, { model.setFilePreferences(preferences.copy(continuation = option)) }, { Text(option.label) })
+                    }
+                }
+                MaintenanceHint("按偏好持续会接着播放本作品后续章节，跳过重复版本、花絮和试听。全部持续会播放所有版本。可在作品详情的「播放顺序」单独调整。")
+                ToggleRow("按偏好持续时包含特典", null, preferences.includeBonus, true) {
+                    model.setFilePreferences(preferences.copy(includeBonus = it))
+                }
+            }
+        } }
         item { MaintenanceCard {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("优先展示 · ${preferences.summary}", style = MaterialTheme.typography.titleSmall)
+                Text("当前偏好 · ${preferences.summary}", style = MaterialTheme.typography.titleSmall)
                 MaintenanceHint("自动保存。正片优先于试听与附赠内容，再匹配效果音版本和格式；同等匹配优先继续上次目录。其他目录仍可手动选择，当前播放与下载不受影响。")
             }
         } }

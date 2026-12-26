@@ -5,14 +5,19 @@ import android.content.Context
 import android.net.Uri
 import android.os.Bundle
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.common.MediaItem
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.*
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.asmrplayer.android.data.*
 import com.asmrplayer.android.playback.*
+import com.asmrplayer.android.online.OnlineFixtureServer
 import com.asmrplayer.core.DspConfig
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
@@ -21,6 +26,7 @@ import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.*
 
 @UnstableApi
@@ -79,6 +85,151 @@ class LoudnessIntegrationTest {
             assertTrue(restored.state.profiles.single().config.normalize)
             assertFalse(restored.state.profiles.single().config.leveler)
         } finally { prefs.edit().clear().commit() }
+    }
+    @Test fun onlinePreviewReadsSixSecondsThroughPlaybackCacheWithoutDownload() = runBlocking {
+        check(context.packageName.endsWith(".uitest"))
+        val backend = AndroidBackend.get(context)
+        val previous = backend.online.account.state.value.apiBase
+        val scanner = LoudnessScanner(context)
+        val factory = VersionDataSource.Factory(context, backend, preview = true)
+        OnlineFixtureServer(durationSeconds = 36).use { server ->
+            try {
+                server.mode = "ignore-range"
+                backend.online.account.setApiBase(server.base)
+                val id = backend.online.importWork("123456").versionIds.single()
+                val uri = Uri.parse("asmr://version/$id")
+                val before = CacheMetrics.networkBytes.get()
+                val sample = scanner.preview(uri, factory) {}
+                val after = CacheMetrics.networkBytes.get()
+                assertEquals(6 * 48000L, sample.frames)
+                assertNull(sample.lufs)
+                assertTrue("bytes=${after-before}", after-before in 1L until server.bytes.size/2L)
+                assertTrue(backend.database.library().sources(id).none { it.kind == "local_downloaded" })
+                server.mode = "unauthorized"
+                assertEquals(sample, scanner.preview(uri, factory) {})
+                assertEquals(after, CacheMetrics.networkBytes.get())
+            } finally { backend.online.account.setApiBase(previous) }
+        }
+    }
+    @Test fun reorderedNextOnlineItemIsMeasuredBeforeTransitionAndOnlyAppliedToItsVersion() = runBlocking {
+        check(context.packageName.endsWith(".uitest"))
+        val backend = AndroidBackend.get(context)
+        val previous = backend.online.account.state.value.apiBase
+        val cfg = AtomicReference(DspConfig(normalize = true))
+        val gain = AtomicReference(0.0)
+        val clock = File(context.cacheDir, "level-clock.wav")
+        val player = main { ExoPlayer.Builder(context).build().apply { volume = 0f } }
+        val session = main { LoudnessSession(context, player, cfg, gain) }
+        suspend fun until(condition: () -> Boolean) {
+            withTimeout(15000) { while (!condition()) delay(50) }
+        }
+        OnlineFixtureServer(durationSeconds = 24).use { server ->
+            try {
+                server.nestedSecondTrack = true
+                backend.online.account.setApiBase(server.base)
+                val imported = backend.online.importWork("123456")
+                val versions = backend.library.versions(imported.workId).first()
+                val plan = FolderSequence.plan(versions, FilePreferences(continuation = ContinuationMode.Preferred), WorkOrder())
+                assertEquals(listOf("WAV", "WAV/录像文件"), plan.folders.map { it.path })
+                val ids = plan.ids
+                assertEquals(imported.versionIds, ids)
+                // A local silent clock isolates the probe's HTTP reads from ExoPlayer's own buffering.
+                clock.writeBytes(server.bytes)
+                fun item(id: String) = MediaItem.Builder().setMediaId(id).setUri(Uri.fromFile(clock)).build()
+                main {
+                    player.setMediaItems(listOf(item(ids[0]), item(ids[0]), item(ids[1])))
+                    player.prepare(); player.play()
+                }
+                until { main { player.isPlaying && !session.state().getBoolean("loudnessBusy") } }
+                assertEquals(0.0, gain.get(), 0.0)
+                val tone = File(context.cacheDir, "level-preview.wav")
+                try {
+                    wav(tone, 0.2, 24)
+                    tone.readBytes().copyInto(server.bytes)
+                } finally { tone.delete() }
+                val reads = CacheMetrics.streamOpens.get()
+                main { player.moveMediaItem(2, 1); player.seekTo(13_000L) }
+                until { CacheMetrics.streamOpens.get() > reads }
+                assertEquals(0.0, gain.get(), 0.0)
+                main { player.pause(); player.seekToNextMediaItem() }
+                until { main { player.currentMediaItem?.mediaId == ids[1] && !session.state().getBoolean("loudnessBusy") } }
+                assertEquals(-6.0, gain.get(), 0.01)
+                assertEquals(reads + 1, CacheMetrics.streamOpens.get())
+                main { cfg.set(DspConfig()); session.refresh() }
+                assertEquals(0.0, gain.get(), 0.0)
+            } finally {
+                main { session.close(); player.release() }
+                clock.delete()
+                backend.online.account.setApiBase(previous)
+            }
+        }
+    }
+    @Test fun preloadStartsInLastThirtySecondsWithoutEffectsAndPlaybackReusesThePrefix() = runBlocking {
+        check(context.packageName.endsWith(".uitest"))
+        val backend = AndroidBackend.get(context)
+        val previous = backend.online.account.state.value.apiBase
+        val clock = File(context.cacheDir, "preload-clock.wav")
+        val player = main { ExoPlayer.Builder(context)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(VersionDataSource.Factory(context, backend)))
+            .build().apply { volume = 0f } }
+        val session = main { LoudnessSession(context, player, AtomicReference(DspConfig()), AtomicReference(0.0)) }
+        OnlineFixtureServer(durationSeconds = 80, sampleRate = 16000).use { server ->
+            try {
+                backend.online.account.setApiBase(server.base)
+                val id = backend.online.importWork("123456").versionIds.single()
+                clock.writeBytes(server.bytes)
+                val before = CacheMetrics.networkBytes.get()
+                main {
+                    val local = MediaItem.fromUri(Uri.fromFile(clock))
+                    player.setMediaItems(listOf(local, local.buildUpon().setMediaId(id).build()))
+                    player.prepare(); player.play()
+                }
+                withTimeout(10000) { while (!main { player.isPlaying }) delay(50) }
+                delay(800)
+                main { player.repeatMode = androidx.media3.common.Player.REPEAT_MODE_ONE; player.seekTo(52_000L) }
+                delay(800)
+                assertEquals(before, CacheMetrics.networkBytes.get())
+                main { player.repeatMode = androidx.media3.common.Player.REPEAT_MODE_OFF }
+                withTimeout(12000) { while (CacheMetrics.networkBytes.get() - before < 640_000L) delay(50) }
+                delay(300)
+                val loaded = CacheMetrics.networkBytes.get() - before
+                assertTrue("read $loaded bytes", loaded in 640_000L..720_000L)
+                server.mode = "unauthorized"
+                val playback = VersionDataSource.Factory(context, backend).createDataSource()
+                try {
+                    playback.open(androidx.media3.datasource.DataSpec.Builder().setUri("asmr://version/$id").setLength(640_000L).build())
+                    val bytes = ByteArray(640_000)
+                    var at = 0
+                    while (at < bytes.size) {
+                        val count = playback.read(bytes, at, bytes.size-at)
+                        assertTrue(count > 0); at += count
+                    }
+                    assertArrayEquals(server.bytes.copyOf(bytes.size), bytes)
+                } finally { playback.close() }
+                assertEquals(before + loaded, CacheMetrics.networkBytes.get())
+
+                // Let the real playlist advance and check that the next HTTP
+                // read continues after the cached opening, including after a seek.
+                server.mode = "normal"
+                val requests = server.requests.size
+                main {
+                    player.replaceMediaItem(1, MediaItem.Builder().setMediaId(id).setUri("asmr://version/$id").build())
+                    player.seekTo(77_000L)
+                }
+                withTimeout(8000) {
+                    while (!main { player.isPlaying && player.currentMediaItemIndex == 1 && player.currentPosition > 100 }) delay(50)
+                }
+                val media = server.requests.drop(requests).filter { it.path.startsWith("/media?") }
+                assertTrue("no continuation request", media.isNotEmpty())
+                assertTrue("prefix was fetched again", media.all {
+                    (it.headers["range"]?.substringAfter("bytes=")?.substringBefore('-')?.toLongOrNull() ?: 0L) >= 640_000L
+                })
+            } finally {
+                main { session.close(); player.release() }
+                clock.delete()
+                backend.online.account.setApiBase(previous)
+            }
+        }
     }
     @Test fun serviceAppliesVersionGainWithoutChangingQueueOrPausedPosition() = runBlocking {
         val prefix = "loudness-${System.nanoTime()}"

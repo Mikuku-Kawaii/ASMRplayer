@@ -95,6 +95,7 @@ interface LibraryDao {
     suspend fun detachRootWorks(id: String)
     @Query(WORK_WITH_COVER + " ORDER BY w.title") fun observeWorks(): Flow<List<LibraryWork>>
     @Query(WORK_WITH_COVER + " WHERE w.id = :id") suspend fun work(id: String): LibraryWork?
+    @Query("SELECT rating FROM works WHERE id = :id") fun observeRating(id: String): Flow<String?>
     @Upsert suspend fun putWork(work: LibraryWork)
     @Query("UPDATE works SET inLibrary = :value WHERE id = :id") suspend fun membership(id: String, value: Boolean): Int
     @Query("SELECT * FROM bookmarks WHERE id = :id") suspend fun bookmark(id: String): Bookmark?

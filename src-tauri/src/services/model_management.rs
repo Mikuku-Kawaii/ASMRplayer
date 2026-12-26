@@ -2,22 +2,13 @@ use super::*;
 use std::collections::BTreeMap;
 
 impl RecognitionService {
-    fn model_path(&self, engine: &str) -> AppResult<PathBuf> {
-        match engine {
-            "sensevoice" => Ok(self.model_directory()),
-            "sensevoice_fp16" => Ok(self.sensevoice_fp16_directory()),
-            "whisper" => Ok(self.whisper_directory()),
-            "faster_whisper" | "kotoba_whisper" => self.ct2_directory(engine),
-            _ => Err(invalid("未知识别模型")),
-        }
-    }
     pub fn model_directories(&self) -> BTreeMap<String, String> {
-        ["sensevoice", "sensevoice_fp16", "whisper", "faster_whisper", "kotoba_whisper"]
+        super::super::subtitle_preferences::RECOGNITION_ENGINES
             .into_iter()
             .map(|id| {
                 (
                     id.into(),
-                    self.model_path(id).unwrap().to_string_lossy().into(),
+                    self.python_model_directory(id).unwrap().to_string_lossy().into(),
                 )
             })
             .collect()
@@ -46,7 +37,7 @@ impl RecognitionService {
         if slot.cancel.is_some() {
             return Err(invalid("模型下载正在进行，请先取消下载"));
         }
-        let target = self.model_path(engine)?;
+        let target = self.python_model_directory(engine)?;
         if target.exists() {
             let root = self
                 .db
@@ -136,19 +127,19 @@ mod tests {
         let db = Database::open_and_migrate(&temp.path().join("data"), &temp.path().join("cache"))
             .unwrap();
         let svc = RecognitionService::new(db.clone(), db.data_dir.clone(), "test.model.delete");
-        let directory = svc.model_directory();
+        let directory = svc.python_model_directory("haas_ja").unwrap();
         std::fs::create_dir_all(&directory).unwrap();
         std::fs::write(directory.join("model.int8.onnx"), b"fixture").unwrap();
         let keep = db.data_dir.join("user-subtitle.srt");
         std::fs::write(&keep, b"keep").unwrap();
         assert!(svc.delete_recognition_model("../").is_err());
         let lease = svc.model_access.try_read().unwrap();
-        assert!(svc.delete_recognition_model("sensevoice").is_err());
+        assert!(svc.delete_recognition_model("haas_ja").is_err());
         drop(lease);
         let _job = RecognitionService::begin(&svc.recognition, "download".into()).unwrap();
-        assert!(svc.delete_recognition_model("sensevoice").is_err());
+        assert!(svc.delete_recognition_model("haas_ja").is_err());
         RecognitionService::finish(&svc.recognition, None);
-        svc.delete_recognition_model("sensevoice").unwrap();
+        svc.delete_recognition_model("haas_ja").unwrap();
         assert!(!directory.exists());
         assert!(keep.is_file());
         assert_eq!(svc.settings().unwrap(), RecognitionSettings::default());

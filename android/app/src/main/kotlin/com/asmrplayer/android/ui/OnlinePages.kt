@@ -258,6 +258,9 @@ internal fun OnlineSourcePage(data: OnlineScreenState, tools: OnlineTools, openA
         item { MaintenanceCard("asmr.one 账号") {
             val base = data.account.apiBase
             val accountName = data.account.accountName
+            if (base in ProviderAccount.OFFICIAL_BASES) {
+                MaintenanceHint("切换官方镜像会保留登录。退出登录对所有官方镜像生效。")
+            }
             var name by remember(base) { mutableStateOf("") }
             var password by remember(base) { mutableStateOf("") }
             var relogin by remember(base) { mutableStateOf(false) }
@@ -293,6 +296,7 @@ internal fun OnlineSourcePage(data: OnlineScreenState, tools: OnlineTools, openA
         } }
         item { MaintenanceCard {
             DetailDisclosure("访问凭据", if (data.account.hasToken) "已设置 Token" else "未设置 · 可公开浏览") {
+                MaintenanceHint("官方镜像共用新保存的令牌，自定义地址单独保存。")
                 OutlinedTextField(token, { token = it }, label = { Text("站点访问令牌") }, placeholder = { Text("输入 asmr.one 账号的 Bearer Token") }, singleLine = true,
                     visualTransformation = PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                     enabled = idle && !editing, modifier = Modifier.fillMaxWidth())

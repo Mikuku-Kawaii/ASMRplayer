@@ -11,21 +11,31 @@ use crate::{
             AutoRecognitionMode, RecognitionService, RecognitionSettings, TranslationLine,
             LOCAL_BATCH_CHARS, LOCAL_BATCH_SIZE,
         },
-        speech_engine::{decode_chunk, probe_duration, SenseVoice},
+        speech_engine::{decode_chunk, probe_duration},
         speech_segments::{prefetch_chunks, CHUNK_MS},
     },
 };
 use parking_lot::Mutex;
 use serde::Serialize;
+mod phrasing;
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 type AutomaticAttempt = (u64, String, RecognitionSettings, usize, usize);
+const GEMINI_BLOCKED: &str = "Gemini 拒译";
+const OPENAI_BLOCKED: &str = "OpenAI 拒译";
+fn refusal_reason(settings: &RecognitionSettings) -> &'static str {
+    match settings.translation_provider.as_str() {
+        "openai" => OPENAI_BLOCKED,
+        "gemini" => GEMINI_BLOCKED,
+        _ => "翻译服务拒译",
+    }
+}
 #[derive(Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubtitleTaskSnapshot {
@@ -41,11 +51,30 @@ pub struct SubtitleTaskSnapshot {
     pub tracks_completed: usize,
     pub tracks_total: usize,
     pub review_pending: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recognition_elapsed_ms: Option<u64>,
 }
 #[derive(Default)]
 struct Task {
     snapshot: SubtitleTaskSnapshot,
     cancel: Option<Arc<AtomicBool>>,
+    recognition_started: Option<Instant>,
+}
+impl Task {
+    // One monotonic clock for the entire manual batch, including model loading
+    // and review. Polling from another window never restarts it.
+    fn current_snapshot(&self) -> SubtitleTaskSnapshot {
+        let mut snapshot = self.snapshot.clone();
+        if let Some(started) = self.recognition_started {
+            snapshot.recognition_elapsed_ms = Some(started.elapsed().as_millis() as u64);
+        }
+        snapshot
+    }
+    fn stop_timer(&mut self) {
+        if let Some(started) = self.recognition_started.take() {
+            self.snapshot.recognition_elapsed_ms = Some(started.elapsed().as_millis() as u64);
+        }
+    }
 }
 #[derive(Clone)]
 pub struct SubtitleTaskService {
@@ -78,7 +107,7 @@ impl SubtitleTaskService {
         }
     }
     pub fn snapshot(&self) -> SubtitleTaskSnapshot {
-        let mut snapshot=self.task.lock().snapshot.clone();
+        let mut snapshot = self.task.lock().current_snapshot();
         if let Some(id)=snapshot.version_id.as_ref() {
             if let Ok((track,work))=self.db.with_conn(|c|Ok(c.query_row("SELECT t.title,w.title FROM track_versions v JOIN tracks t ON t.id=v.track_id JOIN works w ON w.id=t.work_id WHERE v.id=?1",[id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?)) {
                 snapshot.track_title=Some(track);snapshot.work_title=Some(work);
@@ -428,7 +457,8 @@ impl SubtitleTaskService {
                 ..Default::default()
             };
             task.cancel = Some(cancel.clone());
-            task.snapshot.clone()
+            task.recognition_started = (!translate && !automatic).then(Instant::now);
+            task.current_snapshot()
         };
         let service = self.clone();
         tokio::spawn(async move {
@@ -461,6 +491,7 @@ impl SubtitleTaskService {
                 service.task.lock().snapshot.tracks_completed = index + 1;
             }
             let mut task = service.task.lock();
+            task.stop_timer();
             task.snapshot.state = if cancel.load(Ordering::SeqCst) {
                 "cancelled"
             } else if failure.is_some() {
@@ -655,6 +686,9 @@ impl SubtitleTaskService {
                 .unwrap_or(false);
         let translate = settings.auto_translation
             && !has_chinese_translation_source(&doc)
+            // A later prefetch may otherwise include a refused batch again as context.
+            && !(settings.structured_cloud() && cache_matches
+                && doc.translation_failures.values().any(|reason| reason == refusal_reason(&settings)))
             && (!translated || recognize)
             && self.recognition.translation_ready().await;
         if !translate && !recognize {
@@ -761,8 +795,9 @@ impl SubtitleTaskService {
                 let reviewed = match reviewed {
                     Ok(value) => value,
                     Err(err) => {
+                        let reason = if err.code == ErrorCode::TranslationBlocked { refusal_reason(&settings) } else { "校对请求失败" };
                         for id in targets {
-                            doc.translation_failures.insert(*id, "校对请求失败".into());
+                            doc.translation_failures.insert(*id, reason.into());
                         }
                         self.db.save_subtitle_document(&doc)?;
                         return Err(err);
@@ -851,10 +886,10 @@ impl SubtitleTaskService {
                 let context = translation_context(&doc, &targets);
                 let translations = tokio::select! {
                     result=async {
-                        if settings.translation_provider == "ollama" {
-                            self.recognition.translate_local_batch(&settings, &batch, &context).await
-                        } else {
-                            self.recognition.translate_deepseek_batch(&settings, &batch, &context).await
+                        match settings.translation_provider.as_str() {
+                            "ollama" | "gemini" | "openai" => self.recognition.translate_structured_batch(&settings, &batch, &context).await,
+                            "deepseek" => self.recognition.translate_deepseek_batch(&settings, &batch, &context).await,
+                            _ => Err(error("请选择翻译服务")),
                         }
                     }=>result,
                     _=wait_cancel(&cancel)=>return Err(error("已取消")),
@@ -862,8 +897,9 @@ impl SubtitleTaskService {
                 let translations = match translations {
                     Ok(value) => value,
                     Err(err) => {
+                        let reason = if err.code == ErrorCode::TranslationBlocked { refusal_reason(&settings) } else { "翻译请求失败" };
                         for id in &targets {
-                            doc.translation_failures.insert(*id, "翻译请求失败".into());
+                            doc.translation_failures.insert(*id, reason.into());
                         }
                         self.db.save_subtitle_document(&doc)?;
                         return Err(err);
@@ -988,64 +1024,25 @@ impl SubtitleTaskService {
         }
         self.recognition
             .require_engine_for(&preferences.recognition_engine)?;
-        let mut sensevoice = if preferences.recognition_engine == "sensevoice" {
-            Some(SenseVoice::new(
-                &self.recognition.runtime_directory(),
-                &self.recognition.model_directory(),
-                &preferences.language,
-            )?)
-        } else {
-            None
-        };
-        let mut whisper = if preferences.recognition_engine == "whisper" {
-            Some(super::whisper_engine::Whisper::new(
-                &self.recognition.whisper_directory(),
-                &preferences.language,
-                &preferences.recognition_prompt(),
-            )?)
-        } else {
-            None
-        };
-        let mut fast = if ["faster_whisper", "kotoba_whisper"]
-            .contains(&preferences.recognition_engine.as_str())
-        {
-            self.progress(
-                "识别原文 · 初始化 Faster-Whisper",
-                doc.completed_chunks.len(),
-                total,
-            );
-            let engine = super::faster_whisper::FasterWhisper::new(
-                &self
-                    .recognition
-                    .ct2_directory(&preferences.recognition_engine)?,
-                &self.recognition.sensevoice_fp16_directory(),
-                &preferences.language,
-                &preferences.recognition_prompt(),
-                cancel,
-            )?;
-            self.progress(
-                &format!("识别原文 · {}", engine.device),
-                doc.completed_chunks.len(),
-                total,
-            );
-            Some(engine)
-        } else {
-            None
-        };
-        let mut gpu = if preferences.recognition_engine == "sensevoice_fp16" {
-            self.progress(
-                "识别原文 · 初始化 CUDA FP16",
-                doc.completed_chunks.len(),
-                total,
-            );
-            Some(super::sensevoice_gpu::GpuRecognizer::new(
-                &self.recognition.sensevoice_fp16_directory(),
-                &preferences.language,
-                cancel,
-            )?)
-        } else {
-            None
-        };
+        let name = super::subtitle_preferences::engine_name(&preferences.recognition_engine)?;
+        self.progress(
+            &format!("识别原文 · 初始化 {name}"),
+            doc.completed_chunks.len(),
+            total,
+        );
+        let prompt = preferences.recognition_prompt();
+        let mut engine = super::python_asr::PythonRecognizer::new(
+            &preferences.recognition_engine,
+            &self.recognition.python_model_directory(&preferences.recognition_engine)?,
+            &preferences.language,
+            &prompt,
+            cancel,
+        )?;
+        self.progress(
+            &format!("识别原文 · {}", engine.device),
+            doc.completed_chunks.len(),
+            total,
+        );
         if !doc.reference_subtitles.is_empty() {
             if automatic {
                 return Err(error("中文字幕辅助识别仅由手动识别启动"));
@@ -1063,20 +1060,7 @@ impl SubtitleTaskService {
                 &directory,
                 cancel,
                 preferences,
-                |audio, without_prompt| {
-                    if let Some(engine) = whisper.as_mut() {
-                        engine.transcribe_comparison(audio, cancel, without_prompt)
-                    } else if let Some(engine) = fast.as_mut() {
-                        engine.transcribe_comparison(audio, cancel, without_prompt)
-                    } else if let Some(engine) = gpu.as_mut() {
-                        engine.transcribe(audio, cancel)
-                    } else {
-                        sensevoice
-                            .as_mut()
-                            .expect("validated recognition engine")
-                            .transcribe(audio)
-                    }
-                },
+                |audio, without_prompt| engine.transcribe_comparison(audio, cancel, without_prompt),
             );
         }
         let mut effective_language = preferences.language.clone();
@@ -1103,6 +1087,7 @@ impl SubtitleTaskService {
         } else {
             String::new()
         };
+        let mut fresh_chunks = std::collections::BTreeSet::new();
         while doc.completed_chunks.len() < total || !cached_review_chunks.is_empty() {
             let (current_gen, current, _, _) = self.playback.subtitle_context();
             if automatic
@@ -1160,12 +1145,8 @@ impl SubtitleTaskService {
                     let cue = super::dialogue_review::owned_cue(doc.original.iter().find(|cue| cue.index == id).expect("cached review cue"), &doc.asr_records[&id]);
                     self.progress("识别原文 · 复核已有字幕", doc.completed_chunks.len(), total);
                     let review = dialogue_reviewer.review(&cue, &samples, decode_start,
-                        &preferences.recognition_engine, cancel, |audio| {
-                            if let Some(e) = whisper.as_mut() { e.transcribe_comparison(audio, cancel, true) }
-                            else if let Some(e) = fast.as_mut() { e.transcribe_comparison(audio, cancel, true) }
-                            else if let Some(e) = gpu.as_mut() { e.transcribe(audio, cancel) }
-                            else { sensevoice.as_mut().expect("validated engine").transcribe(audio) }
-                        })?;
+                        &preferences.recognition_engine, cancel,
+                        |audio| engine.transcribe_comparison(audio, cancel, true))?;
                     super::dialogue_review::apply(doc.asr_records.get_mut(&id).expect("cached review record"), review);
                     // Persist each completed review so cancellation resumes only missing work.
                     if self.db.audio_subtitle_key(&doc.version_id)? != doc.source_key {
@@ -1182,24 +1163,16 @@ impl SubtitleTaskService {
             if core_begin >= core_end {
                 return Err(error("未能读取待识别的音频片段，请重试"));
             }
-            let regions = super::asr_quality::regions(&samples[core_begin..core_end]);
+            let regions = super::asr_quality::regions(
+                &samples[core_begin..core_end],
+                &preferences.recognition_engine,
+            );
             if check_language_context && !regions.is_empty() {
                 self.progress("识别原文 · 判断语言", doc.completed_chunks.len(), total);
                 // Probe the whole owned block (up to 20 s) before decoding tiny
                 // regions. This includes the context after an opening interjection.
                 // The probe is only for language, never published as subtitle cues.
-                let context = if let Some(engine) = whisper.as_mut() {
-                    engine.transcribe(&samples[core_begin..core_end], cancel)?
-                } else if let Some(engine) = fast.as_mut() {
-                    engine.transcribe(&samples[core_begin..core_end], cancel)?
-                } else if let Some(engine) = gpu.as_mut() {
-                    engine.transcribe(&samples[core_begin..core_end], cancel)?
-                } else {
-                    sensevoice
-                        .as_mut()
-                        .expect("validated recognition engine")
-                        .transcribe(&samples[core_begin..core_end])?
-                };
+                let context = engine.transcribe(&samples[core_begin..core_end], cancel)?;
                 if cancel.load(Ordering::SeqCst) {
                     return Err(error("已取消识别"));
                 }
@@ -1208,28 +1181,9 @@ impl SubtitleTaskService {
                     &context.text,
                     &work_title,
                 );
-                if language != "auto" {
+                if language == "ja" {
                     effective_language = language.to_owned();
-                    if let Some(engine) = whisper.as_mut() {
-                        engine.set_language(language)?;
-                    } else if let Some(engine) = fast.as_mut() {
-                        engine.set_language(language)?;
-                    } else if gpu.is_some() {
-                        drop(gpu.take());
-                        gpu = Some(super::sensevoice_gpu::GpuRecognizer::new(
-                            &self.recognition.sensevoice_fp16_directory(),
-                            language,
-                            cancel,
-                        )?);
-                    } else {
-                        // Release the old native model before loading a replacement.
-                        drop(sensevoice.take());
-                        sensevoice = Some(SenseVoice::new(
-                            &self.recognition.runtime_directory(),
-                            &self.recognition.model_directory(),
-                            language,
-                        )?);
-                    }
+                    engine.set_language(language)?;
                 }
                 check_language_context = false;
             }
@@ -1242,7 +1196,6 @@ impl SubtitleTaskService {
                 }
                 let owned_begin = core_begin + begin;
                 let owned_end = core_begin + end;
-                let prompt = preferences.recognition_prompt();
                 let assessed = super::asr_quality::recognize(
                     super::asr_quality::Region {
                         samples: &samples,
@@ -1255,20 +1208,7 @@ impl SubtitleTaskService {
                         context_samples: context_ms as usize * 16,
                     },
                     cancel,
-                    |audio, without_prompt| {
-                        if let Some(engine) = whisper.as_mut() {
-                            engine.transcribe_comparison(audio, cancel, without_prompt)
-                        } else if let Some(engine) = fast.as_mut() {
-                            engine.transcribe_comparison(audio, cancel, without_prompt)
-                        } else if let Some(engine) = gpu.as_mut() {
-                            engine.transcribe(audio, cancel)
-                        } else {
-                            sensevoice
-                                .as_mut()
-                                .expect("validated recognition engine")
-                                .transcribe(audio)
-                        }
-                    },
+                    |audio, without_prompt| engine.transcribe_comparison(audio, cancel, without_prompt),
                 )?;
                 for assessed in assessed {
                     let index = chunk * 1000 + cues.len();
@@ -1301,8 +1241,11 @@ impl SubtitleTaskService {
             doc.completed_chunks.insert(chunk);
             doc.recognition_complete = doc.completed_chunks.len() == total;
 
-            super::subtitle_preferences::apply_rules(&mut doc, preferences);
-            self.db.save_subtitle_document(&doc)?;
+            fresh_chunks.insert(chunk);
+            self.db.save_subtitle_progress(&mut doc, |doc| {
+                phrasing::join_windows(doc, &fresh_chunks, chunk, context_ms);
+                super::subtitle_preferences::apply_rules(doc, preferences);
+            })?;
             if doc.recognition_complete {
                 if let Ok(context) = self.subtitle_work_context(Some(&doc.version_id)) {
                     self.playback.notify_affinity(&context.work_id);
@@ -1361,7 +1304,8 @@ impl SubtitleTaskService {
             let mut records = Vec::new();
             let mut start = reference.start_ms;
             while start < reference.end_ms {
-                let end = (start + 12_000).min(reference.end_ms);
+                let end = (start + super::asr_quality::region_ms(&preferences.recognition_engine))
+                    .min(reference.end_ms);
                 let context_ms = preferences.rerecognition_padding_ms();
                 let decode_start = (start - context_ms).max(0);
                 let samples = decode_chunk(
@@ -2088,7 +2032,20 @@ mod tests {
         }
     }
 
-    fn batch_service() -> (tempfile::TempDir, SubtitleTaskService) {
+    #[test]
+    fn manual_recognition_timer_is_monotonic_and_freezes_when_stopped() {
+        let mut task = Task::default();
+        assert!(task.current_snapshot().recognition_elapsed_ms.is_none());
+        task.recognition_started = Some(Instant::now() - Duration::from_secs(2));
+        let running = task.current_snapshot().recognition_elapsed_ms.unwrap();
+        assert!(running >= 2000);
+        task.stop_timer();
+        let saved = task.current_snapshot().recognition_elapsed_ms.unwrap();
+        assert!(saved >= running && task.recognition_started.is_none());
+        assert_eq!(serde_json::to_value(task.current_snapshot()).unwrap()["recognitionElapsedMs"], saved);
+    }
+
+    pub(super) fn batch_service() -> (tempfile::TempDir, SubtitleTaskService) {
         let root = tempfile::tempdir().unwrap();
         let db =
             Database::open_and_migrate(&root.path().join("d"), &root.path().join("c")).unwrap();
@@ -2100,6 +2057,168 @@ mod tests {
             root,
             SubtitleTaskService::new(db, recognition, playback, provider),
         )
+    }
+
+    #[tokio::test]
+    async fn gemini_translation_and_review_save_valid_batches_and_stop_on_refusal() {
+        use serde_json::{json, Value};
+        for review in [false, true] {
+            let (_root, mut service) = batch_service();
+            let server = MockServer::start().await;
+            service.recognition.gemini_test_endpoint = Some(format!("{}/models", server.uri()));
+            let settings = RecognitionSettings {
+                translation_provider: "gemini".into(),
+                gemini_model: "gemini-test".into(),
+                deepseek_prompt: "称谓保留".into(),
+                full_text_review: review,
+                ..Default::default()
+            };
+            service.recognition.save_settings(settings.clone()).unwrap();
+            service.recognition.require_translation().await.unwrap();
+            let mut doc = batch_document(9);
+            doc.translation_key = super::super::subtitle_preferences::translation_key(&settings);
+            doc.translation_corrections.insert(7, "人工译文".into());
+            doc.original_corrections.insert(7, "人工原文".into());
+            let original = doc.original.clone();
+            let key = doc.source_key.clone();
+            Mock::given(method("POST")).and(path("/models/gemini-test:generateContent"))
+                .and(wiremock::matchers::header("x-goog-api-key", "mock-gemini-only"))
+                .respond_with(move |request: &wiremock::Request| {
+                    assert!(request.url.query().is_none());
+                    let body: Value = request.body_json().unwrap();
+                    assert!(body.get("safetySettings").is_none());
+                    assert!(body.to_string().find("mock-gemini-only").is_none());
+                    assert!(body["systemInstruction"]["parts"][0]["text"].as_str().unwrap().contains("简体中文"));
+                    assert_eq!(body["generationConfig"]["responseMimeType"], "application/json");
+                    assert_eq!(body["generationConfig"]["maxOutputTokens"], 2048);
+                    let payload: Value = serde_json::from_str(body["contents"][0]["parts"][0]["text"].as_str().unwrap()).unwrap();
+                    assert_eq!(payload["preferences"], "称谓保留");
+                    assert!(!payload.to_string().contains("startMs"));
+                    let ids = if review {
+                        assert_eq!(payload["scope"]["mode"], "full");
+                        assert_eq!(payload["transcript"][0]["chinese_reference"], "人工译文");
+                        payload["targets"].as_array().unwrap().clone()
+                    } else {
+                        if payload["sentences"][0]["id"] == 10 {
+                            assert!(payload["context"].as_str().unwrap().contains("人工原文"));
+                        }
+                        payload["sentences"].as_array().unwrap().iter().map(|line|line["id"].clone()).collect()
+                    };
+                    let field = if review { "subtitles" } else { "translations" };
+                    assert_eq!(body["generationConfig"]["responseJsonSchema"]["required"][0], field);
+                    if ids == [json!(28), json!(31)] {
+                        return ResponseTemplate::new(200).set_body_json(if review {
+                            json!({"promptFeedback":{"blockReason":"PROHIBITED_CONTENT"}})
+                        } else {
+                            json!({"candidates":[{"finishReason":"SAFETY","content":{"parts":[{"text":"private data"}]}}]})
+                        });
+                    }
+                    assert_eq!(ids, [10, 13, 16, 19, 22, 25].map(|id| json!(id)));
+                    let lines: Vec<_> = ids.iter().map(|id| {
+                        let source = format!("こんばんは{}", (id.as_u64().unwrap() - 7) / 3);
+                        let mut row = json!({"id":id, "parts":[{"source":source,"translation":"晚上好"}]});
+                        if review { row["original"] = json!(source); }
+                        row
+                    }).collect();
+                    let content = json!({(field):lines}).to_string();
+                    ResponseTemplate::new(200).set_body_json(json!({"candidates":[{
+                        "finishReason":"STOP","content":{"parts":[{"thought":true,"text":"discard"},{"text":content}]}
+                    }]}))
+                }).expect(2).mount(&server).await;
+            let err = service.execute(doc, 0, vec![], None, 0, true, settings, false,
+                Arc::new(AtomicBool::new(false))).await.unwrap_err();
+            assert_eq!(err.code, ErrorCode::TranslationBlocked);
+            let saved = service.db.subtitle_document("v", &key).unwrap().unwrap();
+            assert_eq!(saved.original, original);
+            assert_eq!(saved.translation_text(7), Some("人工译文"));
+            assert_eq!(saved.translation_text(10), Some("晚上好"));
+            assert_eq!(saved.translated_count(), 7);
+            assert_eq!(saved.translation_failures[&28], GEMINI_BLOCKED);
+            assert_eq!(saved.cue_status(31), "translationFailed");
+            assert!(!serde_json::to_string(&saved).unwrap().contains("private data"));
+            server.verify().await;
+            assert_eq!(server.received_requests().await.unwrap().len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn openai_translates_and_reviews_without_resending_a_refused_batch() {
+        use serde_json::{json, Value};
+        for review in [false, true] {
+            let (_root, mut service) = batch_service();
+            let server = MockServer::start().await;
+            service.recognition.openai_test_endpoint = Some(format!("{}/v1", server.uri()));
+            let settings = RecognitionSettings {
+                translation_provider: "openai".into(),
+                openai_model: "gpt-4.1-mini".into(),
+                full_text_review: review,
+                deepseek_prompt: "保留称呼".into(),
+                ..Default::default()
+            };
+            service.recognition.save_settings(settings.clone()).unwrap();
+            service.recognition.require_translation().await.unwrap();
+            let mut doc = batch_document(9);
+            doc.translation_key = super::super::subtitle_preferences::translation_key(&settings);
+            doc.translation_corrections.insert(7,"人工译文".into());
+            doc.original_corrections.insert(7,"人工原文".into());
+            let original = doc.original.clone();
+            let key = doc.source_key.clone();
+            Mock::given(method("POST")).and(path("/v1/responses"))
+                .and(wiremock::matchers::header("authorization", "Bearer mock-openai-only"))
+                .respond_with(move |request: &wiremock::Request| {
+                    let body: Value = request.body_json().unwrap();
+                    assert_eq!(body["store"], false);
+                    assert_eq!(body["model"], "gpt-4.1-mini");
+                    assert_eq!(body["max_output_tokens"], 2048);
+                    assert_eq!(body["text"]["format"]["strict"], true);
+                    assert_eq!(body["text"]["format"]["type"], "json_schema");
+                    assert!(body["instructions"].as_str().unwrap().contains("简体中文"));
+                    assert!(body.get("temperature").is_none() && body.get("reasoning").is_none());
+                    assert!(!body.to_string().contains("mock-openai-only"));
+                    let payload: Value = serde_json::from_str(body["input"].as_str().unwrap()).unwrap();
+                    assert_eq!(payload["preferences"], "保留称呼");
+                    assert!(!payload.to_string().contains("startMs"));
+                    let field = if review { "subtitles" } else { "translations" };
+                    assert_eq!(body["text"]["format"]["schema"]["required"][0], field);
+                    let ids: Vec<_> = if review {
+                        assert_eq!(payload["transcript"][0]["chinese_reference"], "人工译文");
+                        payload["targets"].as_array().unwrap().clone()
+                    } else {
+                        payload["sentences"].as_array().unwrap().iter().map(|line| line["id"].clone()).collect()
+                    };
+                    let part = if ids == [json!(28), json!(31)] {
+                        json!({"type":"refusal","refusal":"private data"})
+                    } else {
+                        assert_eq!(ids, [10,13,16,19,22,25].map(|i|json!(i)));
+                        let lines: Vec<_> = ids.iter().map(|id| {
+                            let text = format!("こんばんは{}", (id.as_u64().unwrap()-7)/3);
+                            let mut line = json!({"id":id,"parts":[{"source":text,"translation":"晚上好"}]});
+                            if review {
+                                line["original"] = json!(text);
+                                line["uncertain"] = json!(false);
+                                for key in ["note","phoneticReason","contextReason"] { line[key] = json!(""); }
+                            }
+                            line
+                        }).collect();
+                        json!({"type":"output_text","text":json!({(field):lines}).to_string()})
+                    };
+                    ResponseTemplate::new(200).set_body_json(json!({"status":"completed","output":[
+                        {"type":"reasoning","summary":[]},
+                        {"type":"message","role":"assistant","status":"completed","content":[part]}
+                    ]}))
+                }).expect(2).mount(&server).await;
+            let err = service.execute(doc, 0, vec![], None, 0, true, settings, false,
+                Arc::new(AtomicBool::new(false))).await.unwrap_err();
+            assert_eq!(err.code, ErrorCode::TranslationBlocked);
+            let saved = service.db.subtitle_document("v", &key).unwrap().unwrap();
+            assert_eq!(saved.original,original);
+            assert_eq!(saved.translation_text(7),Some("人工译文"));
+            assert_eq!(saved.translation_text(10),Some("晚上好"));
+            assert_eq!(saved.translated_count(),7);
+            assert_eq!(saved.translation_failures[&28],OPENAI_BLOCKED);
+            assert!(!serde_json::to_string(&saved).unwrap().contains("private data"));
+            assert_eq!(server.received_requests().await.unwrap().len(),2);
+        }
     }
 
     fn subtitle_source_service() -> (tempfile::TempDir, SubtitleTaskService) {
@@ -2383,7 +2502,7 @@ mod tests {
                 audio: Default::default(), result: Default::default(), signals: vec![],
                 repetition_ratio: None,
             }],
-            selected_attempt: 0, pending_audio_review: false, confirmed_no_speech: true,
+            selected_attempt: 0, continuation_attempt: None, pending_audio_review: false, confirmed_no_speech: true,
             human_confirmed: false, note: String::new(),
             dialogue_review_history: vec![], dialogue_review: None,
         });

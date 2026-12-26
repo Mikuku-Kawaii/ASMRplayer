@@ -201,13 +201,15 @@ export const DownloadTaskModal: React.FC<DownloadTaskModalProps> = ({
   const selectedStats = useMemo(() => {
     let count = 0;
     let bytes = 0;
+    let unknownSize = false;
     for (const item of preview.items) {
       if (selectedIds[item.sourceId]) {
         count += 1;
         bytes += item.byteSize ?? 0;
+        unknownSize ||= item.byteSize == null;
       }
     }
-    return { count, bytes };
+    return { count, bytes, unknownSize };
   }, [preview.items, selectedIds]);
 
   const toggleFormatChip = (ext: string) => {
@@ -378,7 +380,7 @@ export const DownloadTaskModal: React.FC<DownloadTaskModalProps> = ({
         )}
 
         <span className="dl-tree-file-size tabular-nums">
-          {formatBytes(file.byteSize)}
+          {item.byteSize == null ? "大小未知" : formatBytes(file.byteSize)}
         </span>
       </div>
     );
@@ -430,7 +432,7 @@ export const DownloadTaskModal: React.FC<DownloadTaskModalProps> = ({
 
           <div className="dl-selected-summary-row">
             <span className="dl-selected-summary tabular-nums">
-              {selectedStats.count} 已选, 共 {formatBytes(selectedStats.bytes)}
+              已选 {selectedStats.count} 个文件 · {selectedStats.unknownSize ? "部分大小未知" : formatBytes(selectedStats.bytes)}
             </span>
           </div>
         </div>

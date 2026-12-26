@@ -1,5 +1,7 @@
+import { Select } from "../../components/Select";
 import { PlaylistMenuItem } from "../player/PlaylistPicker";
-import { WorkCardTags } from "../../components/WorkCardTags";
+import { WorkCardBody, useGridDensity, CardSkeletons } from "../../components/WorkCard";
+import { ListenButton } from "./ListenButton";
 import { ErrorNotice } from "../../components/ErrorNotice";
 import { subscribeDownloadsUpdated, subscribeLibraryAffinity, subscribeSettingsUpdated } from "../../lib/api";
 import React, { useState, useEffect, useCallback, useRef } from "react";
@@ -10,14 +12,14 @@ import {
   Heart,
   Bookmark,
   Play,
-  HardDrive,
-  Radio,
-  CheckCircle2,
+  CheckCheck,
+  Circle,
+  Headphones,
   Globe,
   Download,
   Trash2,
   FolderTree,
-  MoreVertical,
+  MoreHorizontal,
   X,
 } from "lucide-react";
 import {
@@ -40,7 +42,6 @@ import { RemoveWorkDialog, skipsLibraryRemovalConfirmation } from "./RemoveWorkD
 import { BulkOrganizer } from "./BulkOrganizer";
 import { ImportButton } from "./ImportButton";
 import { ImportDialog } from "./ImportDialog";
-import { WorkContentBadges } from "../../components/WorkContentBadges";
 import { LibraryCollectionState, libraryCollectionDefaults } from "./SmartCollections";
 
 interface LibraryViewProps {
@@ -88,8 +89,19 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   onOpenDownloads,
   onError,
 }) => {
-  const [works, setWorks] = useState<WorkSummary[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [results, setResults] = useState<WorkSummary[]>([]);
+  const [sort, setSort] = useState("default");
+  const works = React.useMemo(() => {
+    if (sort === "default") return results;
+    if (sort === "title") {
+      const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+      return [...results].sort((a, b) => collator.compare(a.title, b.title));
+    }
+    const timestamp = (item: WorkSummary) => Date.parse((sort === "played" ? item.lastPlayedAt : item.updatedAt) ?? "") || 0;
+    return [...results].sort((a, b) => timestamp(b) - timestamp(a));
+  }, [results, sort]);
+  const [loading, setLoading] = useState(true);
+  const { density, control } = useGridDensity();
   const [queryError, setQueryError] = useState("");
   const [localSearchQuery, setLocalSearchQuery] = useState("");
   const searchQuery = savedSearchQuery ?? localSearchQuery;
@@ -124,6 +136,11 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   const [localVisibleCount, setLocalVisibleCount] = useState(PAGE_SIZE);
   const visibleCount = savedVisibleCount ?? localVisibleCount;
   const setVisibleCount = onVisibleCountChange ?? setLocalVisibleCount;
+  const pageElement = useRef<HTMLDivElement>(null);
+  const resetListScroll = () => {
+    const main = pageElement.current?.closest(".main-content");
+    if (main && pageElement.current?.offsetWidth) main.scrollTop = 0;
+  };
   const previousListQuery = useRef(JSON.stringify([filterMode, searchQuery, selectedTags, collectionFilters]));
   const [playingAllFavorites, setPlayingAllFavorites] = useState(false);
   const [clearingRecent, setClearingRecent] = useState(false);
@@ -148,7 +165,13 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   };
 
   // Quick open online work by ID/RJ
-  const [quickOnlineId, setQuickOnlineId] = useState("");
+  const quickCode = filterMode === "all" && /^(?:rj|vj|bj)?\d+$/i.test(searchQuery.trim());
+  const hasQuery = !!searchQuery.trim() || tagsActive || !!collectionFilters;
+  const resetSearch = () => {
+    setSearchQuery("");
+    setSelectedTags([]);
+    setCollectionState({ filters: null, selectedId: "" });
+  };
 
   // Right-click context menu state
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
@@ -179,11 +202,11 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         filter: filterMode,
         search: searchQuery.trim() || null,
       });
-      if (seq === requestSeq.current) { setWorks(tagsActive ? list.filter(work => matchesLibraryTags(work, selectedTags)) : list); setQueryError(""); }
+      if (seq === requestSeq.current) { setResults(tagsActive ? list.filter(work => matchesLibraryTags(work, selectedTags)) : list); setQueryError(""); }
     } catch (e) {
       if (seq === requestSeq.current) {
         const error = normalizeAppError(e);
-        setWorks([]); setQueryError(error.message);
+        setResults([]); setQueryError(error.message);
         onError(error);
       }
     } finally {
@@ -196,7 +219,8 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     if (previousListQuery.current === query) return;
     setVisibleCount(PAGE_SIZE);
     previousListQuery.current = query;
-    setWorks([]);
+    resetListScroll();
+    setResults([]);
     setSelectedIds(new Set());
     setContextMenu(null);
   }, [filterMode, searchQuery, selectedTags, collectionFilters, setVisibleCount]);
@@ -213,7 +237,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       if (disposed || previous === (settings.nsfwEnabled ?? false)) return;
       if (previous !== undefined) setVisibleCount(PAGE_SIZE);
       previous = settings.nsfwEnabled ?? false;
-      setWorks([]); setSelectedIds(new Set()); setContextMenu(null);
+      setResults([]); setSelectedIds(new Set()); setContextMenu(null);
       void loadWorks();
     }).then(fn => { if (disposed) fn(); else stop = fn; }).catch(() => {});
     return () => { disposed = true; stop?.(); };
@@ -353,13 +377,6 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     } catch (e) {
       setImportError(normalizeAppError(e).message);
     }
-  };
-
-  const handleQuickOpenOnline = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!quickOnlineId.trim()) return;
-    onSelectWork(quickOnlineId.trim(), true);
-    setQuickOnlineId("");
   };
 
   const handleResumeWork = async (work: WorkSummary, e?: React.MouseEvent) => {
@@ -534,7 +551,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
 
   const viewTitle =
     filterMode === "favorites"
-      ? "喜欢"
+      ? "我的喜欢"
       : filterMode === "recent"
       ? "最近收听"
       : "我的音频库";
@@ -556,7 +573,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     : 0;
 
   return (
-    <div className="page-container library-page" onContextMenu={e => {
+    <div ref={pageElement} className="page-container library-page" data-density={density} onContextMenu={e => {
       if ((e.target as HTMLElement).closest('article, input, textarea, button, [role="menu"], [role="dialog"]')) return;
       e.preventDefault(); e.stopPropagation();
       setContextMenu({ work: null, x: e.clientX, y: e.clientY });
@@ -566,10 +583,11 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         <div className="top-bar-primary-row">
           <div className="top-bar-title-group">
             <h2 className="top-bar-title">{viewTitle}</h2>
-            <span className="top-bar-count"><span className="ui-tag-label">共 {works.length} 部作品</span></span>
+            <span className="top-bar-count"><span className="ui-tag-label">{hasQuery ? "匹配" : "共"} {works.length} 部作品</span></span>
           </div>
 
           <div className="toolbar-actions">
+            {control}
             {canReturnToDetail && onReturnToDetail && (
               <button
                 type="button"
@@ -598,7 +616,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
             {filterMode === "recent" && <button type="button" className="btn btn-ghost btn-sm"
               disabled={clearingRecent || loading} onClick={() => void clearRecent()}
               title="清空最近收听记录，保留音频文件、收藏与音轨播放进度">
-              <Trash2 size={15} aria-hidden="true" /><span className="ui-icon-label">{clearingRecent ? "正在删除…" : "一键删除"}</span>
+              <Trash2 size={15} aria-hidden="true" /><span className="ui-icon-label">{clearingRecent ? "正在清空…" : "清空收听记录"}</span>
             </button>}
             <button
               type="button"
@@ -613,53 +631,40 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         </div>
 
         <div className="top-bar-controls-row">
-          <LibraryFilters key={filterMode} value={selectedTags} onChange={setSelectedTags} scope={filterMode === "all" && collectionFilters && collectionFilters.collected !== true ? "collection" : filterMode}
-            keyword={searchQuery} collectionState={collectionState} onCollectionChange={filterMode === "all" ? (filters, selectedId) => {
-              setCollectionState({ filters, selectedId });
-              if (filters) setSearchQuery(filters.keyword);
-            } : undefined} />
           <div className="search-input-wrap">
             <Search size={15} className="text-muted" />
             <input
               type="text"
               className="input-text"
-              placeholder="搜索标题、作品编号、社团、声优或标签..."
+              placeholder={filterMode === "all" ? "搜索作品、社团、声优、标签或输入编号" : "搜索作品、编号、社团、声优或标签"}
               aria-label="搜索音频库"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
             />
+            {searchQuery && <button type="button" className="btn-icon clear-keyword" title="清除搜索" aria-label="清除搜索"
+              onClick={() => setSearchQuery("")}><X size={16} /></button>}
           </div>
 
-          {filterMode === "all" && (
-            <form
-              onSubmit={(e) => void handleQuickOpenOnline(e)}
-              className="quick-online-form"
-            >
-              <Globe size={15} className="text-muted" />
-              <input
-                type="text"
-                className="input-text input-sm"
-                aria-label="在线作品编号或站内 ID"
-                placeholder="输入作品编号或站内 ID"
-                value={quickOnlineId}
-                onChange={(e) => setQuickOnlineId(e.target.value)}
-              />
-              <button
-                type="submit"
-                className="btn btn-secondary btn-sm"
-                disabled={!quickOnlineId.trim()}
-              >
-                打开作品
-              </button>
-            </form>
-          )}
+          {quickCode && <button type="button" className="btn btn-secondary btn-sm open-online"
+            title="用编号打开在线作品" onClick={() => onSelectWork(searchQuery.trim(), true)}>
+            <Globe size={15} aria-hidden="true" />在线打开
+          </button>}
+          <LibraryFilters key={filterMode} value={selectedTags} onChange={setSelectedTags} scope={filterMode === "all" && collectionFilters && collectionFilters.collected !== true ? "collection" : filterMode}
+            keyword={searchQuery} collectionState={collectionState} onCollectionChange={filterMode === "all" ? (filters, selectedId) => {
+              setCollectionState({ filters, selectedId });
+              if (filters) setSearchQuery(filters.keyword);
+            } : undefined} />
+          <Select variant="chip" size="compact" aria-label="作品排序" value={sort}
+            options={[{ value: "default", label: "默认排序" }, { value: "title", label: "标题顺序" },
+              { value: "updated", label: "最近更新" }, { value: "played", label: "最近播放" }]}
+            onValueChange={value => { setSort(value); setVisibleCount(PAGE_SIZE); resetListScroll(); }} />
         </div>
       </header>
 
       <LibraryFilterSummary value={selectedTags} onChange={setSelectedTags} filters={collectionFilters}
         onFiltersChange={filters => setCollectionState({ ...collectionState, filters })}
         onReset={canFilterCardDetails ? () => setCollectionState({ filters: null, selectedId: "" }) : undefined} />
-      {loading && <p className="smart-collections-message" role="status">正在查询作品…</p>}
+      {loading && !works.length && <CardSkeletons />}
       {queryError && <ErrorNotice message={queryError}><button className="btn btn-secondary btn-sm" type="button" disabled={loading} onClick={() => void loadWorks()}>重试查询</button></ErrorNotice>}
 
       {/* 本地目录导入预览二级弹窗 */}
@@ -691,7 +696,14 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               aria-label="导入文件夹路径"
               disabled={scanning}
               value={importPath}
-              onChange={(e) => setImportPath(e.target.value)}
+              onChange={event => {
+                ++importEpoch.current;
+                setImportPath(event.currentTarget.value);
+                setPreview(null);
+                setPreviewing(false);
+                setSmartLevelOffset(0);
+                setImportError("");
+              }}
             />
             <button
               type="button"
@@ -699,7 +711,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               disabled={scanning || previewing || !importPath.trim()}
               onClick={() => void handlePreviewPath(importPath, importMode, 0)}
             >
-              {previewing ? "正在解析目录…" : "预览并导入"}
+              {previewing ? "正在解析目录…" : "预览"}
             </button>
           </div>
 
@@ -711,7 +723,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                   <div className="smart-root-info">
                     <span className="badge badge-local">智能目录树定界</span>
                     <span className="smart-root-path" title={preview.rootPath}>
-                      作品根目录：<strong>{preview.rootPath}</strong>
+                      作品目录 <strong>{preview.rootPath}</strong>
                     </span>
                     {preview.detectionReason && (
                       <span className="text-muted">
@@ -727,7 +739,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                       onClick={() => void handleShiftSmartLevel(1)}
                       title="将作品根目录边界向父目录上移一层"
                     >
-                      <span>向上一层 (父目录)</span>
+                      <span>上一级</span>
                     </button>
                     <button
                       type="button"
@@ -736,7 +748,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                       onClick={() => void handleShiftSmartLevel(-1)}
                       title="将作品根目录边界向原始选中路径下移一层"
                     >
-                      <span>向下一层 (子目录)</span>
+                      <span>下一级</span>
                     </button>
                   </div>
                 </div>
@@ -751,72 +763,75 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                   该目录下未检测到支持的音频（MP3/FLAC/WAV/M4A/OGG/OPUS）或字幕文件
                 </div>
               ) : (
-                <table className="preview-table">
-                  <thead>
-                    <tr>
-                      <th>选择</th>
-                      <th>相对目录</th>
-                      <th>作品标题（可修改）</th>
-                      <th>作品编号</th>
-                      <th>音轨 / 字幕 / 封面</th>
-                      <th>状态</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {preview.candidates.map((cand) => {
-                      const isSel = Boolean(
-                        selectedRels[cand.relativeWorkPath]
-                      );
-                      return (
-                        <tr key={cand.relativeWorkPath}>
-                          <td>
-                            <button
-                              type="button"
-                              className={`dsp-scope-toggle-btn ${
-                                isSel ? "is-lit" : "is-dim"
-                              }`}
-                              aria-pressed={isSel}
-                              disabled={scanning}
-                              onClick={() =>
-                                setSelectedRels((prev) => ({
-                                  ...prev,
-                                  [cand.relativeWorkPath]: !isSel,
-                                }))
-                              }
-                            >
-                              <span>{isSel ? "已选中" : "未选中"}</span>
-                            </button>
-                          </td>
-                          <td>{cand.relativeWorkPath}</td>
-                          <td>
-                            <input
-                              type="text"
-                              className="input-text input-sm"
-                              aria-label={`作品标题：${cand.proposedTitle}`}
-                              disabled={scanning}
-                              value={
-                                customTitles[cand.relativeWorkPath] ??
-                                cand.proposedTitle
-                              }
-                              onChange={(e) =>
-                                setCustomTitles((prev) => ({
-                                  ...prev,
-                                  [cand.relativeWorkPath]: e.target.value,
-                                }))
-                              }
-                            />
-                          </td>
-                          <td>{cand.detectedRjCode ?? "—"}</td>
-                          <td className="tabular-nums">
-                            {cand.audioCount} 音轨 / {cand.subtitleCount} 字幕 /{" "}
-                            {cand.coverDetected ? "含封面" : "无封面"}
-                          </td>
-                          <td>{cand.alreadyIndexed ? "增量更新" : "新入库"}</td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
+                <div className="preview-table-wrap" role="region" aria-label="导入作品预览" tabIndex={0}>
+                  <table className="preview-table">
+                    <thead>
+                      <tr>
+                        <th>选择</th>
+                        <th>相对目录</th>
+                        <th>作品标题（可修改）</th>
+                        <th>作品编号</th>
+                        <th>音轨 / 字幕 / 封面</th>
+                        <th>状态</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {preview.candidates.map((cand) => {
+                        const isSel = Boolean(
+                          selectedRels[cand.relativeWorkPath]
+                        );
+                        return (
+                          <tr key={cand.relativeWorkPath}>
+                            <td>
+                              <button
+                                type="button"
+                                className={`dsp-scope-toggle-btn ${
+                                  isSel ? "is-lit" : "is-dim"
+                                }`}
+                                aria-label={`选择作品 ${cand.proposedTitle}`}
+                                aria-pressed={isSel}
+                                disabled={scanning}
+                                onClick={() =>
+                                  setSelectedRels((prev) => ({
+                                    ...prev,
+                                    [cand.relativeWorkPath]: !isSel,
+                                  }))
+                                }
+                              >
+                                <span>{isSel ? "已选中" : "未选中"}</span>
+                              </button>
+                            </td>
+                            <td>{cand.relativeWorkPath}</td>
+                            <td>
+                              <input
+                                type="text"
+                                className="input-text input-sm"
+                                aria-label={`作品标题：${cand.proposedTitle}`}
+                                disabled={scanning}
+                                value={
+                                  customTitles[cand.relativeWorkPath] ??
+                                  cand.proposedTitle
+                                }
+                                onChange={(e) =>
+                                  setCustomTitles((prev) => ({
+                                    ...prev,
+                                    [cand.relativeWorkPath]: e.target.value,
+                                  }))
+                                }
+                              />
+                            </td>
+                            <td>{cand.detectedRjCode ?? "—"}</td>
+                            <td className="tabular-nums">
+                              {cand.audioCount} 音轨 / {cand.subtitleCount} 字幕 /{" "}
+                              {cand.coverDetected ? "含封面" : "无封面"}
+                            </td>
+                            <td>{cand.alreadyIndexed ? "增量更新" : "新入库"}</td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
               )}
 
             </div>
@@ -847,18 +862,30 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       {works.length === 0 && !loading && !queryError ? (
         <div className="empty-state-box">
           <h3>
-            {tagsActive ? "没有符合当前条件的作品" : filterMode === "favorites"
+            {hasQuery ? "没有符合当前条件的作品" : filterMode === "favorites"
               ? "暂无喜欢的作品"
               : filterMode === "recent"
               ? "暂无收听记录"
               : "还没有移入或导入的作品"}
           </h3>
+          {hasQuery ? <button type="button" className="btn btn-secondary" onClick={resetSearch}>清除搜索和筛选</button>
+            : filterMode === "favorites" ? <p>点击作品上的爱心，就能在这里找到喜欢的作品。</p>
+            : filterMode === "recent" ? <p>播放作品后，可以在这里继续收听。</p>
+            : <><p>选择本地文件夹开始扫描，原始文件会保留在原处。</p>
+              <button type="button" className="btn btn-secondary" disabled={scanning || previewing}
+                onClick={() => void handleChooseFolder("library_root")}>选择音频库根目录</button></>}
         </div>
       ) : (
         <>
-          <div className="work-grid">
-            {visibleWorks.map((work) => (
-              <article
+          <div className="work-grid" aria-busy={loading}>
+            {visibleWorks.map((work) => {
+              const listening = work.listeningStatus ?? (work.isListened ? "inProgress" : "unplayed");
+              const label = { played: "听过", inProgress: "在听", unplayed: "未听" }[listening];
+              const Status = listening === "played" ? CheckCheck : listening === "inProgress" ? Headphones : Circle;
+              const resume = !!work.lastVersionId && listening !== "played";
+              const hasStatus = work.listeningStatus !== undefined || work.isListened !== undefined;
+              const time = formatDurationMs(work.lastPositionMs);
+              return <article
                 key={work.id}
                 className={`work-card ${selecting && selectedIds.has(work.id) ? "is-bulk-selected" : ""}`}
                 tabIndex={0}
@@ -883,124 +910,38 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                   openContextMenuAt(work, e.clientX, e.clientY);
                 }}
               >
-                {work.coverRef && (
-                  <div className="work-card-cover-wrap">
-                    <img
-                      src={work.coverRef}
-                      alt={work.title}
-                      className="work-card-cover"
-                      loading="lazy"
-                      onError={(e) => {
-                        (
-                          e.currentTarget.parentElement as HTMLElement
-                        ).style.display = "none";
-                      }}
-                    />
-                    <WorkContentBadges nsfw={work.nsfw} hasSubtitle={work.hasSubtitle} hasRecognizedSubtitle={work.hasRecognizedSubtitle} />
-                  </div>
-                )}
-
-                <h3 className="work-card-title" title={work.title}>{work.title}</h3>
-
-                <div className="work-card-meta library-card-meta">
-                  {work.voiceActors.length > 0 && (
-                    <span className="cv-list" title={`CV：${work.voiceActors.join("、")}`}>
-                      <span className="cv-label">CV:</span>
-                      {work.voiceActors.map((va) => (
-                        canFilterCardDetails ? <button key={va} type="button" className="cv-pill cv-pill-btn" title={`筛选声优: ${va}`}
-                          onClick={event => { event.stopPropagation(); addCardVoice(va); }}><span className="ui-tag-label">{va}</span></button>
-                          : <span key={va} className="cv-pill"><span className="ui-tag-label">{va}</span></span>
-                      ))}
-                    </span>
-                  )}
-                  {work.rjCode && <span className="work-card-baseline library-card-rj">{work.rjCode}</span>}
-                </div>
-
-                <WorkCardTags tags={work.tags} onTag={tag => setSelectedTags(addLibraryTag(selectedTags, tag))} />
-
-                <div className="work-card-header">
-                  {!work.coverRef && <WorkContentBadges nsfw={work.nsfw} hasSubtitle={work.hasSubtitle} hasRecognizedSubtitle={work.hasRecognizedSubtitle} overlay={false} />}
-                  <div className="work-badges">
-                    {(work.listeningStatus !== undefined || work.isListened !== undefined) && (canFilterCardDetails ? <button type="button"
-                      className={`badge badge-listening library-status-filter ${work.listeningStatus === "played" ? "is-played" : work.listeningStatus === "inProgress" || (!work.listeningStatus && work.isListened) ? "is-in-progress" : ""}`}
-                      title={`筛选收听状态：${work.listeningStatus === "played" ? "听过" : work.listeningStatus === "inProgress" || (!work.listeningStatus && work.isListened) ? "在听" : "未听"}`}
-                      onClick={event => { event.stopPropagation(); addCardCondition({ listening: work.listeningStatus ?? (work.isListened ? "inProgress" : "unplayed") }); }}>
-                      <span className="ui-tag-label">{work.listeningStatus === "played" ? "听过" : work.listeningStatus === "inProgress" || (!work.listeningStatus && work.isListened) ? "在听" : "未听"}</span></button>
-                      : <span className={`badge badge-listening ${work.listeningStatus === "played" ? "is-played" : work.listeningStatus === "inProgress" || (!work.listeningStatus && work.isListened) ? "is-in-progress" : ""}`}><span className="ui-tag-label">{work.listeningStatus === "played" ? "听过" : work.listeningStatus === "inProgress" || (!work.listeningStatus && work.isListened) ? "在听" : "未听"}</span></span>)}
-                    {work.hasLocal && (
-                      <span className="badge badge-local">
-                        <HardDrive size={11} />
-                        <span>本地</span>
-                      </span>
-                    )}
-                    {work.hasDownloaded && (
-                      <span className="badge badge-downloaded">
-                        <CheckCircle2 size={11} />
-                        <span>已下载</span>
-                      </span>
-                    )}
-                    {work.hasOnline && (
-                      <span className="badge badge-online">
-                        <Radio size={11} />
-                        <span>在线</span>
-                      </span>
-                    )}
-                    {work.availability !== "available" && (
-                      <span className="badge badge-warn">来源缺失</span>
-                    )}
-                  </div>
-
-                  <div className="work-card-header-actions">
-                    {!(work.hasLocalImported ?? (work.hasLocal && !work.hasDownloaded)) && <button
-                      type="button"
-                      className={`btn-fav ${work.isCollected ? "active" : ""}`}
-                      onClick={(e) => void handleToggleCollected(work.id, e)}
-                      aria-label={work.isCollected ? "移出我的音频库" : "移到我的音频库"}
-                      title={work.isCollected ? "移出我的音频库（保留已下载文件）" : "移到我的音频库"}
-                    >
-                      <Bookmark size={15} />
-                    </button>}
-                    <button
-                      type="button"
-                      className={`btn-fav ${work.isFavorite ? "active" : ""}`}
-                      onClick={(e) => void handleToggleFavorite(work.id, e)}
-                      aria-label={work.isFavorite ? "取消喜欢" : "加入喜欢"}
-                      title={work.isFavorite ? "取消喜欢" : "加入喜欢"}
-                    >
-                      <Heart size={15} />
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-icon-sm"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        openContextMenuAt(work, e.clientX, e.clientY);
-                      }}
-                      aria-label="打开作品操作菜单"
-                      title="更多操作"
-                    >
-                      <MoreVertical size={15} />
-                    </button>
-                  </div>
-                </div>
-
-                {work.lastTrackTitle && (
-                  <div className="work-resume-row">
-                    <button
-                      type="button"
-                      className="btn-resume-pill"
-                      onClick={(e) => void handleResumeWork(work, e)}
-                    >
-                      <Play size={13} />
-                      <span>
-                        继续收听 · {work.lastTrackTitle} ·{" "}
-                        {formatDurationMs(work.lastPositionMs)}
-                      </span>
-                    </button>
-                  </div>
-                )}
-              </article>
-            ))}
+                <WorkCardBody work={work} onVoice={canFilterCardDetails ? addCardVoice : undefined}
+                  onTag={tag => setSelectedTags(addLibraryTag(selectedTags, tag))}
+                  footer={<>
+                    <div className="jacket-lead">
+                      {resume ? <ListenButton variant="card" track={work.lastTrackTitle ?? work.title} time={time}
+                        onClick={event => void handleResumeWork(work, event)} /> : hasStatus && (canFilterCardDetails ?
+                        <button type="button" title={`筛选收听状态：${label}`} onClick={() => addCardCondition({ listening })}>
+                          <Status size={15} />{label}
+                        </button> : <span><Status size={15} />{label}</span>)}
+                    </div>
+                    <div className="jacket-tools">
+                      {!(work.hasLocalImported ?? (work.hasLocal && !work.hasDownloaded)) && <button type="button"
+                        aria-pressed={work.isCollected} onClick={event => void handleToggleCollected(work.id, event)}
+                        aria-label={work.isCollected ? "移出我的音频库" : "移到我的音频库"}
+                        title={work.isCollected ? "移出我的音频库（保留已下载文件）" : "移到我的音频库"}>
+                        <Bookmark size={17} fill={work.isCollected ? "currentColor" : "none"} />
+                      </button>}
+                      <button type="button" className="jacket-favorite" aria-pressed={work.isFavorite}
+                        onClick={event => void handleToggleFavorite(work.id, event)}
+                        aria-label={work.isFavorite ? "取消喜欢" : "加入我的喜欢"} title={work.isFavorite ? "取消喜欢" : "加入我的喜欢"}>
+                        <Heart size={17} fill={work.isFavorite ? "currentColor" : "none"} />
+                      </button>
+                      <button type="button" onClick={event => {
+                        const rect = event.currentTarget.getBoundingClientRect();
+                        openContextMenuAt(work, rect.left, rect.bottom);
+                      }} aria-label="打开作品操作菜单" title="更多操作" aria-haspopup="menu">
+                        <MoreHorizontal size={18} />
+                      </button>
+                    </div>
+                  </>} />
+              </article>;
+            })}
           </div>
 
           {works.length > visibleCount && (
@@ -1040,6 +981,11 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               <span>打开作品详情</span>
             </button>
 
+            {canFilterCardDetails && contextWork.lastVersionId && contextWork.listeningStatus !== "played" &&
+              <button type="button" className="m3-menu-item" role="menuitem" onClick={() => {
+                setContextMenu(null);
+                addCardCondition({ listening: contextWork.listeningStatus ?? "inProgress" });
+              }}><Headphones size={15} />筛选相同收听状态</button>}
             {contextWork.lastVersionId && (
               <button
                 type="button"
@@ -1072,7 +1018,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
             >
               <Heart size={15} />
               <span>
-                {contextWork.isFavorite ? "取消喜欢" : "加入喜欢"}
+                {contextWork.isFavorite ? "取消喜欢" : "加入我的喜欢"}
               </span>
             </button>
 
@@ -1130,7 +1076,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               }}
             >
               <Trash2 size={15} />
-              <span>从音频库移除…</span>
+              <span>移除作品记录…</span>
             </button>
         </>}
       </BulkOrganizer>
