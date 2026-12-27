@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ArrowDown, ArrowUp, AudioLines, Check, Ellipsis, FolderPlus, GripVertical, ListMusic, ListPlus, Pencil, Play, Plus, Trash2, X } from "lucide-react";
 import { ContextMenu } from "../../components/ContextMenu";
 import { useListMotion } from "../../components/useSurfaceMotion";
+import { TrackProgress, useQueuePositions } from "../../components/TrackProgress";
 import { formatDurationMs, type PlaybackSnapshot } from "../../lib/api";
 import { requestPlaylist, type CollectionCard, type Playlist, type PlaylistTrack } from "./playlists";
 
@@ -104,6 +105,8 @@ export function PlaylistBrowser({ lists, selected, works, counts, busy, ready, c
 }
 
 type DetailProps = Playback & {
+  queue?: PlaybackSnapshot["queue"];
+  positionMs?: number; durationMs?: number | null; playbackState?: PlaybackSnapshot["state"];
   group: Playlist; busy: boolean; editing: boolean; edit: (editing: boolean) => void;
   add: () => void; play: (id?: string) => void; append: (id?: string) => void; convert: () => void;
   rename: () => void; remove: () => void; moveGroup: (delta: number) => void;
@@ -112,7 +115,9 @@ type DetailProps = Playback & {
 };
 
 export function PlaylistDetail({ group, busy, editing, edit, add, play, append, convert, rename, remove, moveGroup,
-  atStart, atEnd, move, removeItem, openWork, currentWorkId, currentVersionId, playing }: DetailProps) {
+  atStart, atEnd, move, removeItem, openWork, currentWorkId, currentVersionId, playing,
+  queue, positionMs, durationMs, playbackState }: DetailProps) {
+  const positions = useQueuePositions(queue);
   const works = group.workItems != null;
   const rows = members(group);
   const roster = useRef<HTMLOListElement>(null);
@@ -157,9 +162,9 @@ export function PlaylistDetail({ group, busy, editing, edit, add, play, append, 
     </div>
     {!rows.length ? <div className="pl-placeholder"><ListMusic size={34}/><h3>还没有{item}</h3>
       <p>从音频库添加{item}，或在{works ? "作品卡片" : "作品详情"}中加入此{label}。</p></div>
-    : <div className={`pl-roster${editing ? " is-editing" : ""}`}>
+    : <div className={`pl-roster${editing ? " is-editing" : ""}${works ? "" : " pl-tracks"}`}>
       <div className="pl-row pl-heading" aria-hidden="true"><span>#</span><span>{item}</span>
-        <span className="pl-duration">{!editing && !works ? "时长" : ""}</span><span>{editing && "调整顺序"}</span>
+        <span className="pl-duration">{!editing && !works ? "听到 / 时长" : ""}</span><span>{editing && "调整顺序"}</span>
       </div>
       <ol ref={roster} aria-label={item + "列表"}>
         {rows.map((row, i) => {
@@ -190,7 +195,10 @@ export function PlaylistDetail({ group, busy, editing, edit, add, play, append, 
               <Cover src={row.coverRef}/>
               <span className="pl-caption"><strong>{row.title}</strong><small title={detail}>{detail}</small></span>
             </button>
-            <span className="pl-duration">{track && !editing && (track.durationMs ? formatDurationMs(track.durationMs) : "—")}</span>
+            <span className="pl-duration">{track && track.workId !== null && !editing &&
+              <TrackProgress saved={positions.get(track.versionId) ?? track}
+                current={current && playbackState && positionMs !== undefined
+                  ? { state: playbackState, positionMs, durationMs } : undefined}/>}</span>
             {editing ? <div className="pl-edit">
               {[-1, 1].map(delta => <button key={delta} type="button" className="pl-icon"
                 aria-label={`${delta < 0 ? "上移" : "下移"} ${row.title}`} disabled={busy || !rows[i+delta]} onClick={() => move(id, i+delta)}>

@@ -4,6 +4,7 @@ import { callCommand, formatBytes, formatDurationMs, normalizeAppError, type Dow
 import type { DeviceSyncStatus, SyncResume } from "../../lib/deviceSync";
 import type { SubtitleTaskDto } from "../../lib/recognition";
 import { SubtitleTaskPanel } from "../player/SubtitleTaskPanel";
+import { hasSubtitleLanes, SubtitleLanes } from "../player/SubtitleLanes";
 import { recognitionTime } from "../player/subtitleTaskPresentation";
 import { ErrorNotice } from "../../components/ErrorNotice";
 import { SyncResultDetails } from "../settings/SyncResultDetails";
@@ -65,7 +66,7 @@ export function TaskCenter({ sync, syncError, syncBusy, resume, dismissResume, r
     actions: activeStates.has(d.status) ? [{label:"暂停",run:()=>void act(d.id,"pause_download_task",{taskId:d.id})}] :
       ["paused","failed"].includes(d.status) ? [{label:d.status==="failed"?"重试":"继续",run:()=>void act(d.id,"resume_download_task",{taskId:d.id})}] : []}));
   if(subtitle?.state) rows.unshift({id:"subtitle",title:subtitle.trackTitle || "识别与翻译",kind:subtitle.workTitle ? `字幕 · ${subtitle.workTitle}` : "字幕任务",state:subtitle.state,
-    detail:[subtitle.phase, subtitle.total ? `${subtitle.completed} / ${subtitle.total}` : "", recognitionTime(subtitle)].filter(Boolean).join(" · "),error:subtitle.error,
+    detail:hasSubtitleLanes(subtitle) ? "字幕处理" : [subtitle.phase, subtitle.total ? `${subtitle.completed} / ${subtitle.total}` : "", recognitionTime(subtitle)].filter(Boolean).join(" · "),error:subtitle.error,
     progress:subtitle.total ? subtitle.completed/subtitle.total : undefined,
     actions:[...(activeStates.has(subtitle.state) ? [{label:"停止",run:()=>void act("subtitle","cancel_subtitle_task")}] : []),{label:activeStates.has(subtitle.state)?"详情":"查看 / 继续处理",run:()=>setReview(v=>!v)}]});
   if(scan && scan.state!=="idle") rows.unshift({id:"scan",title:scan.title || "音频库扫描",kind:"目录扫描",state:scan.state,detail:scan.phase || "",error:scan.error,
@@ -88,7 +89,8 @@ export function TaskCenter({ sync, syncError, syncBusy, resume, dismissResume, r
     {errors.length>0 && <button className="btn btn-ghost btn-sm" onClick={()=>setRevision(n=>n+1)}>重新读取</button>}
     <div className="task-list">{visible.slice(0,100).map(row=><article className="task-row" data-state={row.state} key={row.id}>
       <div className="task-row-content"><small>{row.kind}</small><strong>{row.title}</strong><p>{stateNames[row.state] || row.state} · {row.detail}</p>
-        {activeStates.has(row.state) && (row.progress===undefined
+        {row.id === "subtitle" && subtitle && hasSubtitleLanes(subtitle)
+          ? <SubtitleLanes task={subtitle} /> : activeStates.has(row.state) && (row.progress===undefined
           ? <span className="task-loading" role="status" aria-label={`${row.title}处理中`}><LoaderCircle size={16}/></span>
           : <progress aria-label={`${row.title}进度`} max={1} value={row.progress}/>)}
         {row.error && <p className="task-error">{row.error}</p>}</div>

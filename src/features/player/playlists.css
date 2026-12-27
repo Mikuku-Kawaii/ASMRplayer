@@ -224,7 +224,8 @@
 .pl-manage .danger-text { color: var(--danger); }
 .pl-roster { border: 1px solid var(--pl-line); background: var(--pl-panel); border-radius: 14px; overflow: clip; }
 .pl-roster ol { list-style: none; padding: 0; }
-.pl-row { display: grid; align-items: center; grid-template-columns: 40px minmax(0, 1fr) 68px 40px; gap: 12px; padding: 0 12px; min-height: 62px; }
+.pl-row { display: grid; align-items: center; grid-template-columns: 40px minmax(0, 1fr) var(--pl-time, 68px) 40px; gap: 12px; padding: 0 12px; min-height: 62px; }
+.pl-roster.pl-tracks { --pl-time: var(--track-clock-width); }
 .pl-row + .pl-row, .pl-heading { border-color: var(--pl-line); }
 .pl-row + .pl-row { border-top: 1px solid var(--pl-line); }
 .pl-heading {
@@ -305,7 +306,7 @@
   .pl-info { gap: 5px; }
   .pl-actions { gap: 6px; }
   .playlists-page .pl-action { padding: 0 10px; font-size: 13px; }
-  .pl-row { grid-template-columns: 28px minmax(0, 1fr) 58px 36px; gap: 8px; padding-inline: 8px; }
+  .pl-row { grid-template-columns: 28px minmax(0, 1fr) var(--pl-time, 58px) 36px; gap: 8px; padding-inline: 8px; }
   .pl-member { gap: 10px; }
 }
 @container playlist-detail (max-width: 610px) {
@@ -327,7 +328,8 @@
 @container playlist-detail (max-width: 450px) {
   .pl-detail { padding: 12px; }
   .pl-roster.is-editing .pl-cover { display: none; }
-  .pl-row { grid-template-columns: 24px minmax(0, 1fr) 52px 32px; gap: 6px; }
+  .pl-row { grid-template-columns: 24px minmax(0, 1fr) var(--pl-time, 52px) 32px; gap: 6px; }
+  .pl-tracks .pl-row .pl-cover { display: none; }
   .pl-edit .pl-icon { width: 30px; }
   .pl-roster.is-editing .pl-row { grid-template-columns: 24px minmax(0, 1fr) 0 90px; }
 }

@@ -38,6 +38,7 @@ impl RecognitionService {
             return Err(invalid("模型下载正在进行，请先取消下载"));
         }
         let target = self.python_model_directory(engine)?;
+        self.idle_asr.lock().take();
         if target.exists() {
             let root = self
                 .db

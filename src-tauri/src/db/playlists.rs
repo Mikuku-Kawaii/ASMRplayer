@@ -62,6 +62,8 @@ pub struct PlaylistTrack {
     pub work_track_count: usize,
     pub version_label: Option<String>,
     pub duration_ms: Option<i64>,
+    pub position_ms: i64,
+    pub completed: bool,
     pub cover_ref: Option<String>,
     pub available: bool,
 }
@@ -465,6 +467,8 @@ impl Database {
                 work_track_count: 0,
                 version_label: None,
                 duration_ms: None,
+                position_ms: 0,
+                completed: false,
                 work_title: "同步后暂未找到对应音源".into(),
                 cover_ref: None,
                 available: false,
@@ -487,6 +491,8 @@ impl Database {
                     entry.track_id = Some(track.id.clone());
                     entry.work_track_count = detail.tracks.len();
                     entry.duration_ms = version.duration_ms;
+                    entry.position_ms = version.position_ms;
+                    entry.completed = version.completed;
                     entry.version_label = Some(version.version_label.clone());
                     entry.work_title = detail.title.clone();
                     entry.cover_ref = detail.cover_ref.clone();

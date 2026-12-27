@@ -1,4 +1,4 @@
-//! One isolated Python recognizer per job. Reuse it for all regions and retries.
+//! One isolated recognizer, reused across regions and consecutive tracks.
 use super::speech_segments::RecognitionResult;
 use crate::domain::{AppError, AppResult, ErrorCode};
 use std::{
@@ -14,6 +14,13 @@ use std::{
 fn error(message: impl Into<String>) -> AppError {
     AppError::new(ErrorCode::MediaDecodeFailed, message.into())
 }
+/// Only return a worker to the cache after a complete request/response exchange.
+pub(super) struct IdleRecognizer {
+    pub since: Instant,
+    pub engine: String,
+    pub worker: PythonRecognizer,
+}
+
 pub struct PythonRecognizer {
     name: &'static str,
     _worker: tempfile::NamedTempFile,
@@ -111,6 +118,12 @@ impl PythonRecognizer {
             .ok_or_else(|| error("识别运行库未报告就绪"))?
             .into();
         Ok(worker)
+    }
+    pub(super) fn reset_for_track(&mut self, language: &str, prompt: &str) -> bool {
+        if !matches!(self.child.try_wait(), Ok(None)) { return false; }
+        self.language = language.to_owned();
+        self.prompt = prompt.to_owned();
+        true
     }
     pub fn set_language(&mut self, language: &str) -> AppResult<()> {
         if !["auto", "ja"].contains(&language) {

@@ -3,7 +3,14 @@ export interface RecognitionSettingsDto {
   preferences?: SubtitlePreferencesDto;
   autoRecognition: AutoRecognitionMode;
   autoTranslation: boolean;
-  preReadSeconds: number;
+  preReadSeconds?: number;
+  recognizeNext?: boolean;
+  nextRecognitionSeconds?: number;
+  nextTranslation?: "off" | "opening" | "all";
+  recognizeWhilePaused?: boolean;
+  modelIdleMinutes?: number;
+  cloudConcurrency?: number;
+  localConcurrency?: number;
   translationProvider: "ollama" | "deepseek" | "gemini" | "openai";
   ollamaUrl: string;
   ollamaModel: string;
@@ -67,7 +74,19 @@ export interface RecognitionSnapshotDto {
 }
 export interface AvailableModelDto { name: string; size: number | null }
 
+export interface SubtitleLane {
+  phase: string;
+  state: string;
+  completed: number;
+  total: number;
+  error?: string | null;
+  trackTitle?: string | null;
+}
 export interface SubtitleTaskDto {
+  recognition?: SubtitleLane | null;
+  translation?: SubtitleLane | null;
+  nextRecognition?: SubtitleLane | null;
+  nextTranslation?: SubtitleLane | null;
   recognitionElapsedMs?: number;
   trackTitle?: string | null;
   workTitle?: string | null;

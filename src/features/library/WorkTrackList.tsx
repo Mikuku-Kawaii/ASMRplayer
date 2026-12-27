@@ -5,6 +5,7 @@ import {
 } from "lucide-react";
 import { ContextMenu } from "../../components/ContextMenu";
 import { ErrorNotice } from "../../components/ErrorNotice";
+import { hasLivePosition, TrackProgress, useQueuePositions } from "../../components/TrackProgress";
 import {
   formatDurationMs, type DirectoryGroupOption, type MediaSourceDto, type PlaybackSnapshot,
   type TrackItemDto, type TrackVersionDto, type WorkDetailDto,
@@ -50,16 +51,12 @@ function sourceName(source: MediaSourceDto) {
 }
 
 function byline(track: TrackItemDto, version: TrackVersionDto, hasSub: boolean, noSubs: boolean, current?: PlaybackSnapshot) {
-  if (current) {
-    const status = current.state === "playing" ? "正在播放" : current.state === "paused" ? "已暂停" : "加载中";
-    return status + " · " + formatDurationMs(current.positionMs);
-  }
+  const status = !current ? "" : current.state === "playing" ? "正在播放" : current.state === "paused" ? "已暂停" : "加载中";
   const available = version.sources.filter(source => source.availability === "available");
   const formats = [...new Set(available.map(sourceName))];
   const source = formats.length ? formats.join(" / ") : "来源不可用";
   const subtitle = hasSub ? "含字幕" : noSubs ? "暂无字幕" : "";
-  const progress = version.completed ? "已完成" : version.positionMs > 0 ? "已听 " + formatDurationMs(version.positionMs) : "";
-  return [source, progress, track.versions.length > 1 && version.versionLabel, subtitle].filter(Boolean).join(" · ");
+  return [status, source, track.versions.length > 1 && version.versionLabel, subtitle].filter(Boolean).join(" · ");
 }
 
 function directoryDuration(tracks: TrackItemDto[]) {
@@ -90,8 +87,9 @@ export function WorkTrackList({
     .filter(a => a.attachmentType === "subtitle" && a.availability === "available")
     .map(a => a.versionId)), [work.attachments]);
   const noSubs = !work.hasSubtitle && !work.hasRecognizedSubtitle && subtitles.size === 0;
-  const activePlayback = playback && ["playing", "paused", "loading", "buffering", "resolving"].includes(playback.state)
-    ? playback : undefined;
+  const positions = useQueuePositions(playback?.queue);
+  const activePlayback = playback && hasLivePosition(playback.state) &&
+    (!playback.currentWorkId || playback.currentWorkId === work.id) ? playback : undefined;
   const menuVersion = menu?.version;
   const targets = menuVersion ? [menuVersion.id] : versionIds;
   const closeMenu = () => setMenu(null);
@@ -171,7 +169,7 @@ export function WorkTrackList({
         <tbody>
           {tracks.slice(0, visibleLimit).map((track, index) => track.versions.map(version => {
             const current = activePlayback?.currentVersionId === version.id ? activePlayback : undefined;
-            const duration = current?.durationMs || version.durationMs;
+            const saved = positions.get(version.id) ?? version;
             const meta = byline(track, version, subtitles.has(version.id), noSubs, current);
             const play = () => onPlay(track.logicalDirPath, version.id);
             return <tr key={version.id} aria-current={current ? true : undefined}
@@ -200,7 +198,7 @@ export function WorkTrackList({
                   {meta}
                 </div>
               </td>
-              <td className="track-time" title="时长">{duration ? formatDurationMs(duration) : "—"}</td>
+              <td className="track-time"><TrackProgress saved={saved} current={current}/></td>
               <td>
                 <div className="track-row-actions">
                   <button type="button" title="加入播放队列" aria-label="入队"

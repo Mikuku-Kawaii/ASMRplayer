@@ -169,6 +169,12 @@ export function RecognitionSettings({ page = "all", onOpenGlossary }: { page?: "
   if (!snapshot || !draft) return <section className="settings-card settings-group-card" aria-label="识别与翻译">
     {error ? <><ErrorNotice message={error} /><button type="button" className="btn btn-secondary" disabled={busy} onClick={() => void run(refresh)}>重新加载</button></> : <p role="status">正在读取识别与翻译设置…</p>}
   </section>;
+  const playbackSettings = snapshot.settings;
+  const savePlayback = (patch: Partial<RecognitionSettingsDto>) => void run(async () => {
+    await callCommand("save_recognition_settings", { settings: { ...playbackSettings, ...patch } });
+    setDraft(previous => previous && ({ ...previous, ...patch }));
+  });
+  const nextEnabled = playbackSettings.recognizeNext ?? true;
   const providerPanels = expandedProviders ?? providerPanelsFor(draft.translationProvider);
   const savingProvider = pendingSave === "settings" ? draft.translationProvider : pendingSave;
   const activeCloud = cloudProviders.find(item => item.id === draft.translationProvider);
@@ -239,11 +245,23 @@ export function RecognitionSettings({ page = "all", onOpenGlossary }: { page?: "
     <section className="settings-card settings-group-card" data-settings-group="translation" hidden={page === "recognition"} aria-labelledby="automatic-translation-heading">
       <div className="settings-group-header"><h3 id="automatic-translation-heading">播放时翻译</h3><small>自动保存</small></div>
       <div className="settings-group-body">
-      {savedCloud && <p className="settings-field-hint">开启后，播放时会自动向 {savedCloud.id === "gemini" ? "Google" : savedCloud.name} 发送字幕文字，可能产生费用。</p>}
-      <div className="settings-row automatic-subtitle-row"><SettingLabel htmlFor="automatic-translation" label="自动翻译" help="播放时使用已保存的服务。缺少原文时是否先识别，由自动识别选项决定。检测到中文内容则跳过。使用云端翻译时会自动发送字幕文字，可能产生费用。关闭后停止后续自动翻译。" /><input id="automatic-translation" className="toggle-switch" type="checkbox" role="switch" checked={snapshot.settings.autoTranslation ?? false} disabled={busy} onChange={e => {
-        const autoTranslation = e.target.checked;
-        void run(async () => { await callCommand("save_recognition_settings", { settings: { ...snapshot.settings, autoTranslation } }); setDraft(value => value ? { ...value, autoTranslation } : value); });
-      }} /></div>
+      {savedCloud && <p className="settings-field-hint">开启后会自动向 {savedCloud.id === "gemini" ? "Google" : savedCloud.name} 发送整首的字幕文字，可能产生费用。</p>}
+      <div className="settings-row automatic-subtitle-row">
+        <SettingLabel htmlFor="automatic-translation" label="自动翻译" help="使用已保存的服务翻译当前音轨的全部台词，优先处理播放位置附近的字幕。识别和翻译可同时进行。检测到中文字幕时跳过。" />
+        <input id="automatic-translation" className="toggle-switch" type="checkbox" role="switch" checked={playbackSettings.autoTranslation} disabled={busy}
+          onChange={e => savePlayback({ autoTranslation: e.target.checked })} />
+      </div>
+      <SettingChoices<NonNullable<RecognitionSettingsDto["nextTranslation"]>> id="next-translation" title="提前翻译下一首"
+        hint="需同时开启自动翻译和下一首预识别。云端会提前收到字幕，即使跳过这首也可能计费。"
+        value={playbackSettings.nextTranslation ?? "off"} options={[["off", "关闭"], ["opening", "前 60 秒"], ["all", "全部已识别"]]}
+        disabled={busy || !playbackSettings.autoTranslation || !nextEnabled || playbackSettings.autoRecognition === "off"}
+        onChange={nextTranslation => savePlayback({ nextTranslation })} />
+      <SettingChoices<number> id="cloud-concurrency" title="云端并发请求数" hint="适用于普通翻译。遇到限流时可调低，下次任务生效。"
+        value={playbackSettings.cloudConcurrency ?? 2} options={[[1,"1"], [2,"2"], [3,"3"], [4,"4"]]} disabled={busy}
+        onChange={cloudConcurrency => savePlayback({ cloudConcurrency })} />
+      <SettingChoices<number> id="local-concurrency" title="Ollama 并发请求数" hint="若本地翻译影响识别速度，建议选 1。"
+        value={playbackSettings.localConcurrency ?? 1} options={[[1,"1"], [2,"2"]]} disabled={busy}
+        onChange={localConcurrency => savePlayback({ localConcurrency })} />
       </div>
     </section>
     <section className="settings-card settings-group-card" data-settings-group="translation" hidden={page === "recognition"} aria-labelledby="translation-heading">
@@ -365,11 +383,27 @@ export function RecognitionSettings({ page = "all", onOpenGlossary }: { page?: "
         const autoRecognition = value as AutoRecognitionMode;
         void run(async () => { await callCommand("save_recognition_settings", { settings: { ...snapshot.settings, autoRecognition } }); setDraft(value => value ? { ...value, autoRecognition } : value); });
       }} /></div>
-      <SettingChoices<number> id="recognition-pre-read" title="识别预读目标" hint="优先准备播放位置之后的字幕。" keywords="预读 自动识别"
-        value={snapshot.settings.preReadSeconds ?? 15} options={[[10, "10 秒"], [15, "15 秒"], [20, "20 秒"]]} disabled={busy}
-        onChange={preReadSeconds => {
-        void run(async () => { await callCommand("save_recognition_settings", { settings: { ...snapshot.settings, preReadSeconds } }); setDraft(previous => previous ? { ...previous, preReadSeconds } : previous); });
-        }} />
+      <p className="settings-field-hint">从播放位置连续识别到曲末，再补齐跳过的片段。翻译会同时进行，翻译出错也不影响识别。</p>
+      <div className="settings-row">
+        <SettingLabel htmlFor="recognize-next" label="提前识别下一首" help="自动识别开启时生效。从下一首的续播位置开始，已听完的音轨从头开始。单曲循环、AB 循环或本曲结束后停止时跳过。" />
+        <input id="recognize-next" className="toggle-switch" type="checkbox" role="switch" checked={nextEnabled} disabled={busy}
+          onChange={e => savePlayback({ recognizeNext: e.target.checked })} />
+      </div>
+      {nextEnabled && <SettingChoices<number> id="next-recognition-seconds" title="下一首预识别范围"
+        hint="优先处理当前音轨，已完成的片段会保留。" keywords="预读 下一首 自动识别"
+        value={playbackSettings.nextRecognitionSeconds ?? 0} options={[[60, "前 60 秒"], [0, "整首"]]} disabled={busy}
+        onChange={nextRecognitionSeconds => savePlayback({ nextRecognitionSeconds })} />}
+      <div className="settings-row">
+        <SettingLabel htmlFor="recognize-while-paused" label="暂停播放时继续识别" help="暂停时继续已启动的自动任务。关闭后暂停会停止自动处理，恢复播放后从已保存的进度继续。" />
+        <input id="recognize-while-paused" className="toggle-switch" type="checkbox" role="switch" checked={playbackSettings.recognizeWhilePaused ?? true}
+          disabled={busy} onChange={e => savePlayback({ recognizeWhilePaused: e.target.checked })} />
+      </div>
+      <div className="settings-row">
+        <SettingLabel htmlFor="asr-idle" label="空闲后释放识别模型" help="连续识别时复用同一个模型进程。保留时间越长，切歌时重新加载的机会越少，也会占用更多内存。" />
+        <Select id="asr-idle" disabled={busy} value={String(playbackSettings.modelIdleMinutes ?? 5)}
+          options={[0, 1, 5, 10, 30].map(n => ({ value: String(n), label: n ? n + " 分钟" : "立即释放" }))}
+          onValueChange={value => savePlayback({ modelIdleMinutes: Number(value) })} />
+      </div>
       <div className="settings-row"><SettingLabel htmlFor="chinese-reference" label="按中文字幕时间段识别" help="开关立即保存，手动点击识别后生效。使用当前所选或匹配的带时间戳中文字幕，逐段识别日语并保留现有中文，以双语显示；参考模式只处理字幕覆盖的时间段。没有可用中文字幕时自动按普通方式识别整轨。新流程或更换参考字幕请选择重新识别。中文字幕不是日语识别提示词，也不会反译冒充原音。无时间戳台本需要另行音频对齐。" /><input id="chinese-reference" type="checkbox" className="toggle-switch" role="switch" checked={snapshot.settings.chineseReference ?? false} disabled={busy || recognitionBusy} onChange={e => {
         const chineseReference = e.target.checked;
         void run(async () => {

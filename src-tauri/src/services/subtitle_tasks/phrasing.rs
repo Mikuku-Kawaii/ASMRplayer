@@ -23,12 +23,11 @@ fn continuation(left: &str, right: &str) -> bool {
                 | "こんばんは"
         )
     };
-    !a.is_empty()
-        && !b.is_empty()
-        && a != b
-        && !reply(a)
-        && !reply(b)
-        && !left.ends_with(['。', '？', '！', '!', '?', '」', '』'])
+    !a.is_empty() && !b.is_empty() && a != b && !reply(a) && !reply(b) && open_ending(left)
+}
+fn open_ending(left: &str) -> bool {
+    let a = left.trim_end_matches(['、', '，', ',']);
+    !left.ends_with(['。', '？', '！', '!', '?', '」', '』'])
         && [
             "を",
             "が",
@@ -45,6 +44,20 @@ fn continuation(left: &str, right: &str) -> bool {
         ]
         .iter()
         .any(|suffix| a.ends_with(suffix))
+}
+
+// A tail ending in a connective can still merge with the next window.
+// The head can also be absorbed after a seek if the preceding window is missing.
+pub(super) fn waiting_for_neighbour(doc: &SubtitleDocument, cue: &SubtitleCueDto) -> bool {
+    if !doc.source_key.starts_with("sensevoice:") || timed_unedited(doc, cue).is_none() {
+        return false;
+    }
+    let chunk = cue.index / 1000;
+    let start = chunk as i64 * super::CHUNK_MS;
+    (chunk > 0 && cue.start_ms - start <= 480 && !doc.completed_chunks.contains(&(chunk - 1)))
+        || (start + super::CHUNK_MS - cue.end_ms <= 480
+            && !doc.completed_chunks.contains(&(chunk + 1))
+            && open_ending(&cue.text))
 }
 
 fn timed_unedited<'a>(doc: &'a SubtitleDocument, cue: &SubtitleCueDto) -> Option<&'a AsrRecord> {
@@ -168,6 +181,19 @@ mod tests {
             });
         }
         doc
+    }
+
+    #[test]
+    fn only_delay_open_boundary_phrases_until_their_neighbour_arrives() {
+        let mut doc = pair("haas_ja", "これは私が", "買った本です。", 140);
+        doc.completed_chunks.insert(0);
+        assert!(waiting_for_neighbour(&doc, &doc.original[0]));
+        doc.completed_chunks.insert(1);
+        assert!(!waiting_for_neighbour(&doc, &doc.original[0]));
+        doc.completed_chunks.remove(&0);
+        assert!(waiting_for_neighbour(&doc, &doc.original[1]));
+        let complete = pair("haas_ja", "おはよう。", "こんにちは", 100);
+        assert!(!waiting_for_neighbour(&complete, &complete.original[0]));
     }
 
     #[test]

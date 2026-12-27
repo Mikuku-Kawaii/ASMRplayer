@@ -64,7 +64,15 @@ pub struct RecognitionSettings {
     #[serde(deserialize_with = "deserialize_auto_recognition")]
     pub auto_recognition: AutoRecognitionMode,
     pub auto_translation: bool,
+    // Kept for settings imported from builds with a bounded playback window.
     pub pre_read_seconds: u32,
+    pub recognize_next: bool,
+    pub next_recognition_seconds: u32,
+    pub next_translation: String,
+    pub recognize_while_paused: bool,
+    pub model_idle_minutes: u32,
+    pub cloud_concurrency: usize,
+    pub local_concurrency: usize,
     pub translation_provider: String,
     pub ollama_url: String,
     pub ollama_model: String,
@@ -83,6 +91,13 @@ impl Default for RecognitionSettings {
             auto_recognition: AutoRecognitionMode::Off,
             auto_translation: false,
             pre_read_seconds: 15,
+            recognize_next: true,
+            next_recognition_seconds: 0,
+            next_translation: "off".into(),
+            recognize_while_paused: true,
+            model_idle_minutes: 5,
+            cloud_concurrency: 2,
+            local_concurrency: 1,
             translation_provider: "ollama".into(),
             ollama_url: "http://127.0.0.1:11434".into(),
             ollama_model: "qwen3:4b".into(),
@@ -175,6 +190,7 @@ pub(crate) enum CloudProvider {
 
 #[derive(Clone)]
 pub struct RecognitionService {
+    pub(super) idle_asr: Arc<Mutex<Option<super::python_asr::IdleRecognizer>>>,
     pub(super) model_access: Arc<tokio::sync::RwLock<()>>,
     db: Database,
     models_dir: PathBuf,
@@ -279,6 +295,14 @@ fn validate_settings(mut settings: RecognitionSettings) -> AppResult<Recognition
         || !options.temperature.is_finite() || !(0.0..=2.0).contains(&options.temperature)
         || !(512..=16384).contains(&options.max_tokens) {
         return Err(invalid("翻译参数无效：温度范围 0–2，输出长度范围 512–16384"));
+    }
+    if ![0, 60].contains(&settings.next_recognition_seconds)
+        || !["off", "opening", "all"].contains(&settings.next_translation.as_str())
+        || ![0, 1, 5, 10, 30].contains(&settings.model_idle_minutes)
+        || !(1..=4).contains(&settings.cloud_concurrency)
+        || !(1..=2).contains(&settings.local_concurrency)
+    {
+        return Err(invalid("字幕预识别或并发设置无效"));
     }
     if ![10, 15, 20].contains(&settings.pre_read_seconds) {
         return Err(invalid("识别预读目标请选择 10、15 或 20 秒"));
@@ -432,6 +456,7 @@ impl RecognitionService {
     pub fn new(db: Database, data_dir: PathBuf, identifier: &str) -> Self {
         Self {
             model_access: Default::default(),
+            idle_asr: Default::default(),
             db,
             models_dir: data_dir.join("models"),
             credential_service: format!("{identifier}.translation"),

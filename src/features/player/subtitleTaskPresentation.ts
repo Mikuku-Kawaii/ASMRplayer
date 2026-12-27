@@ -22,7 +22,7 @@ export function subtitleTaskStatus(task: SubtitleTaskDto) {
   if (task.state === "failed") return "任务失败，已有结果已保留";
   if (task.state === "cancelled") return "已停止，已有结果已保留";
   if (task.state === "cancelling") return "正在停止当前片段…";
-  if (task.state === "completed") return task.automatic ? "本次预读已结束" : task.completed < task.total ? "本次处理已结束，仍有未完成项" : "本次处理已完成";
+  if (task.state === "completed") return task.automatic ? "本次自动处理已结束" : task.completed < task.total ? "本次处理已结束，仍有未完成项" : "本次处理已完成";
   return "正在处理";
 }
 export function subtitleResultCounts(document: EditableSubtitleDocument) {

@@ -63,6 +63,9 @@ type PlaylistProps = {
   currentWorkId?: string | null;
   playing?: boolean;
   queue?: PlaybackSnapshot["queue"];
+  positionMs?: number;
+  durationMs?: number | null;
+  playbackState?: PlaybackSnapshot["state"];
 };
 
 export const Playlists = memo(function Playlists({ onSnapshotChange, onOpenWork, ...playback }: PlaylistProps) {

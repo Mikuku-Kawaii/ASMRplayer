@@ -1,0 +1,52 @@
+/* Reserve the same space in every row. The bar never changes the time baseline. */
+:is(.work-track-list, .pl-roster, .queue-list) { --track-clock-width: 112px; }
+:is(.work-track-list, .pl-roster, .queue-list):has(.track-progress[data-long=true]) {
+  --track-clock-width: 160px;
+}
+.track-progress {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 7px;
+  width: var(--track-clock-width, 112px);
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 450;
+  font-variant-numeric: tabular-nums;
+  line-height: 20px;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+.track-progress-now { color: var(--text-primary); font-weight: 650; font-size: 14px; }
+.track-progress[data-active=true] .track-progress-now { color: var(--list-accent); }
+.track-progress-divider { color: color-mix(in srgb, var(--text-secondary) 78%, transparent); }
+.track-progress-prefix { font-size: 12px; }
+.track-progress-done {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-inline-end: 3px;
+  font-size: 12px;
+  font-weight: 500;
+  color: light-dark(#15745c, var(--green));
+}
+.track-progress-line {
+  position: absolute;
+  inset: auto 0 -7px;
+  height: 3px;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--text-secondary) 21%, transparent);
+  overflow: hidden;
+}
+.track-progress-line > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+}
+.track-progress[data-active=true] .track-progress-line > span { background: var(--list-accent); }
+@media (prefers-reduced-motion: no-preference) {
+  .track-progress-line > span { transition: width 160ms linear; }
+}

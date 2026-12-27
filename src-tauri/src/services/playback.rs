@@ -629,7 +629,23 @@ impl PlaybackService {
         }
     }
 
-    /// T906: Silently pre-resolves the next queue item when `< 15 s` remain in the current track.
+    /// Audio, loudness and subtitle lookahead must follow the same queue entry.
+    /// Use the queue ID first: the same version may appear several times.
+    pub(crate) fn next_for_preparation(&self, generation: u64) -> Option<QueueItemDto> {
+        let (qid, vid, wrap) = {
+            let guard = self.inner.lock();
+            if generation != guard.session_generation
+                || guard.stops_before_next(guard.duration_ms.unwrap_or(0).saturating_sub(guard.position_ms))
+            { return None; }
+            (guard.current_queue_item_id.clone(), guard.current_version_id.clone(), guard.loop_mode == "queue")
+        };
+        let queue = self.db.get_queue_items().ok()?;
+        let current = qid.as_ref().and_then(|id| queue.iter().position(|q| &q.id == id))
+            .or_else(|| vid.as_ref().and_then(|id| queue.iter().position(|q| &q.version_id == id)));
+        let index = current.map_or(0, |i| i + 1);
+        queue.get(index).or_else(|| if wrap { queue.first() } else { None }).cloned()
+    }
+
     pub async fn maybe_prefetch_next_track(&self) {
         // Only one resolver may run, even when ticks arrive during slow networking.
         let Ok(_operation) = self.prefetch_operation.try_lock() else { return; };
@@ -640,44 +656,10 @@ impl PlaybackService {
                 guard.clear_prefetch();
             }
         }
-        let (cur_qid, cur_vid, loop_mode, already_prefetched, prefetching) = {
+        let Some(next_item) = self.next_for_preparation(generation) else { return; };
+        let (already_prefetched, prefetching) = {
             let guard = self.inner.lock();
-            (
-                guard.current_queue_item_id.clone(),
-                guard.current_version_id.clone(),
-                guard.loop_mode.clone(),
-                guard.prefetched_next.as_ref().map(|t| (t.0.clone(), t.1.clone())),
-                guard.prefetching_version_id.clone(),
-            )
-        };
-        if loop_mode == "single" {
-            return;
-        }
-        let queue = match self.db.get_queue_items() {
-            Ok(q) if !q.is_empty() => q,
-            _ => return,
-        };
-        let cur_idx = cur_qid
-            .as_ref()
-            .and_then(|qid| queue.iter().position(|q| &q.id == qid))
-            .or_else(|| {
-                cur_vid
-                    .as_ref()
-                    .and_then(|vid| queue.iter().position(|q| &q.version_id == vid))
-            });
-
-        let next_idx = if cur_idx.is_none() {
-            Some(0)
-        } else if cur_idx.unwrap() + 1 < queue.len() {
-            Some(cur_idx.unwrap() + 1)
-        } else if loop_mode == "queue" {
-            Some(0)
-        } else {
-            None
-        };
-        let next_item = match next_idx.and_then(|idx| queue.get(idx)) {
-            Some(item) => item.clone(),
-            None => return,
+            (guard.prefetched_next.as_ref().map(|t| (t.0.clone(), t.1.clone())), guard.prefetching_version_id.clone())
         };
 
         if already_prefetched.as_ref().is_some_and(|(v,s)| *v == next_item.version_id
@@ -4426,8 +4408,8 @@ mod playback_tests {
         let count=server.received_requests().await.unwrap().len();
         tasks.automatic_step(&mut attempted).await;
         assert_eq!(server.received_requests().await.unwrap().len(),count);
-        // Automatic translation follows the read-ahead window, then a seek, without
-        // translating the rest of the track or resubmitting completed sentences.
+        // Automatically drain the entire track, then verify that seeking
+        // does not resubmit any completed sentences.
         let buffered = vec![
             SubtitleCueDto { index: 0, start_ms: 0, end_ms: 1000, text: "おはよう".into() },
             SubtitleCueDto { index: 1, start_ms: 25_000, end_ms: 26_000, text: "こんにちは".into() },
@@ -4438,14 +4420,16 @@ mod playback_tests {
         { let mut state = playback.inner.lock(); state.active_subtitle_cues = buffered;
           state.session_generation += 1; state.position_ms = 0; state.duration_ms = Some(90_000); }
         tasks.automatic_step(&mut attempted).await; finished(&tasks).await;
-        assert_eq!(db.subtitle_document("a", &key).unwrap().unwrap().translations.keys().copied().collect::<Vec<_>>(), vec![0]);
+        assert_eq!(db.subtitle_document("a", &key).unwrap().unwrap().translations.keys().copied().collect::<Vec<_>>(), vec![0, 1, 2]);
+        let buffered_count=server.received_requests().await.unwrap().len();
         playback.inner.lock().position_ms = 6000;
         tasks.automatic_step(&mut attempted).await; finished(&tasks).await;
-        assert_eq!(db.subtitle_document("a", &key).unwrap().unwrap().translations.keys().copied().collect::<Vec<_>>(), vec![0, 1]);
+        assert_eq!(db.subtitle_document("a", &key).unwrap().unwrap().translations.keys().copied().collect::<Vec<_>>(), vec![0, 1, 2]);
         playback.inner.lock().position_ms = 65_000;
         tasks.automatic_step(&mut attempted).await; finished(&tasks).await;
         assert_eq!(db.subtitle_document("a", &key).unwrap().unwrap().translations.keys().copied().collect::<Vec<_>>(), vec![0, 1, 2]);
         let count=server.received_requests().await.unwrap().len();
+        assert_eq!(count, buffered_count);
         tasks.automatic_step(&mut attempted).await;
         assert_eq!(server.received_requests().await.unwrap().len(), count);
         // Deletion updates the player immediately and cannot be undone by an
@@ -6014,4 +5998,185 @@ mod playback_tests {
     }
 }
 
+#[cfg(test)]
+mod subtitle_pipeline_tests {
+    use super::*;
+    use crate::{
+        db::subtitles::SubtitleDocument,
+        services::{
+            recognition::{AutoRecognitionMode, RecognitionService, RecognitionSettings},
+            subtitle_tasks::SubtitleTaskService,
+        },
+    };
+    use wiremock::{
+        matchers::{method, path},
+        Mock, MockServer, ResponseTemplate,
+    };
 
+    fn fixture() -> (tempfile::TempDir, PlaybackService) {
+        let root = tempfile::tempdir().unwrap();
+        let db = Database::open_and_migrate(&root.path().join("d"), &root.path().join("c")).unwrap();
+        db.with_conn(|c| {
+            c.execute_batch("INSERT INTO works(id,title,created_at,updated_at) VALUES('w','w','now','now');
+                INSERT INTO tracks(id,work_id,title,sort_key,created_at) VALUES('t','w','测试','t','now');")?;
+            for id in ["a","b","c"] {
+                c.execute("INSERT INTO track_versions(id,track_id,version_label,duration_ms,created_at) VALUES(?1,'t',?1,100000,'now')",[id])?;
+                c.execute("INSERT INTO media_sources(id,version_id,source_kind,absolute_path,format,availability,created_at,updated_at)
+                    VALUES(?1,?1,'local_imported',?2,'wav','available','now','now')", [id,root.path().join(format!("{id}.wav")).to_str().unwrap()])?;
+            }
+            Ok(())
+        }).unwrap();
+        let pb = PlaybackService::new(db.clone(), AsmrOneProvider::new(db.clone()));
+        let ids = db
+            .append_queue_items(&[
+                ("a".into(), None),
+                ("c".into(), None),
+                ("a".into(), None),
+                ("b".into(), Some("b".into())),
+            ])
+            .unwrap();
+        db.save_playback_position("b", 20_000, false, false)
+            .unwrap();
+        {
+            let mut state = pb.inner.lock();
+            state.current_queue_item_id = Some(ids[2].clone());
+            state.current_version_id = Some("a".into());
+            state.state = "playing".into();
+            state.duration_ms = Some(100000);
+        }
+        (root, pb)
+    }
+
+    #[tokio::test]
+    async fn next_subtitle_uses_queue_entry_resume_and_stop_conditions() {
+        let (_root, pb) = fixture();
+        let generation = pb.build_tick().session_generation;
+        let next = pb.next_for_preparation(generation).unwrap();
+        assert_eq!(next.version_id, "b");
+        assert_eq!(next.position_ms, 20_000);
+        assert_eq!(next.preferred_source_id.as_deref(), Some("b"));
+        assert!(pb.next_for_preparation(generation + 1).is_none());
+        pb.inner.lock().loop_mode = "single".into();
+        assert!(pb.next_for_preparation(generation).is_none());
+        pb.inner.lock().loop_mode = "none".into();
+        pb.inner.lock().sleep_timer.mode = "end_of_track".into();
+        assert!(pb.next_for_preparation(generation).is_none());
+        pb.inner.lock().sleep_timer.mode = "off".into();
+        pb.inner.lock().current_queue_item_id = Some(next.id);
+        assert!(pb.next_for_preparation(generation).is_none());
+        pb.inner.lock().loop_mode = "queue".into();
+        assert_eq!(pb.next_for_preparation(generation).unwrap().version_id, "a");
+        pb.shutdown().await;
+    }
+
+    fn silence(path: &std::path::Path) {
+        let size = 16_000u32 * 2 * 100;
+        let mut file = b"RIFF".to_vec();
+        file.extend((36 + size).to_le_bytes());
+        file.extend(b"WAVEfmt ");
+        file.extend(16u32.to_le_bytes());
+        file.extend([1, 0, 1, 0]);
+        file.extend(16_000u32.to_le_bytes());
+        file.extend(32_000u32.to_le_bytes());
+        file.extend([2, 0, 16, 0]);
+        file.extend(b"data");
+        file.extend(size.to_le_bytes());
+        file.resize(44 + size as usize, 0);
+        std::fs::write(path, file).unwrap();
+    }
+
+    // The opt-in directory is used for *read-only* model lookup. All settings,
+    // synthetic files, caches and queue items live in the temporary test directory.
+    #[tokio::test]
+    #[ignore = "requires local Haas runtime and libmpv"]
+    async fn real_haas_continues_during_a_slow_translation_and_prepares_next() {
+        let (root, pb) = fixture();
+        for id in ["a", "b"] {
+            silence(&root.path().join(format!("{id}.wav")));
+        }
+        let db = pb.db.clone();
+        let runtime = std::env::var_os("ASMR_PIPELINE_TEST_DATA").unwrap();
+        let engine = RecognitionService::new(db.clone(), runtime.into(), "pipeline-synthetic-test");
+        engine.require_engine_for("haas_ja").unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/tags"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"models":[{"name":"qwen3:4b"}]})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/chat"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(90)))
+            .mount(&server)
+            .await;
+        engine
+            .save_settings(RecognitionSettings {
+                auto_recognition: AutoRecognitionMode::All,
+                auto_translation: true,
+                ollama_url: server.uri(),
+                next_recognition_seconds: 60,
+                ..Default::default()
+            })
+            .unwrap();
+        let service =
+            SubtitleTaskService::new(db.clone(), engine.clone(), pb.clone(), pb.provider.clone());
+        let key = db.audio_subtitle_key("a").unwrap();
+        let next = db.audio_subtitle_key("b").unwrap();
+        let mut doc = SubtitleDocument::new(
+            "a".into(),
+            key.clone(),
+            vec![SubtitleCueDto {
+                index: 0,
+                start_ms: 50,
+                end_ms: 1800,
+                text: "おはよう".into(),
+            }],
+            false,
+        );
+        doc.completed_chunks.insert(0);
+        db.save_subtitle_document(&doc).unwrap();
+        let mut attempted = None;
+        service.automatic_step(&mut attempted).await;
+        tokio::time::timeout(Duration::from_secs(70), async {
+            loop {
+                let status = service.snapshot();
+                assert_eq!(status.state, "running", "{:?}", status.error);
+                if db
+                    .subtitle_document("b", &next)
+                    .unwrap()
+                    .is_some_and(|d| d.completed_chunks.len() == 3)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let saved = db.subtitle_document("a", &key).unwrap().unwrap();
+        assert!(saved.recognition_complete && saved.completed_chunks.len() == 5);
+        assert!(saved.translations.is_empty());
+        assert_eq!(pb.subtitle_context().2, saved.rendered());
+        let cached = db.subtitle_document("b", &next).unwrap().unwrap();
+        assert_eq!(
+            cached.completed_chunks.into_iter().collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert_eq!(
+            server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|r| r.url.path() == "/api/chat")
+                .count(),
+            1
+        );
+        assert!(engine.idle_asr.lock().is_some());
+        service.shutdown();
+        pb.shutdown().await;
+    }
+}

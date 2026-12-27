@@ -1961,7 +1961,7 @@ button { font-family: inherit; }
 }
 .work-track-list:has(tbody tr) { border-top: 1px solid var(--list-outline); }
 .work-track-list .track-start-col { width: 56px; }
-.work-track-list .track-time-col { width: 84px; }
+.work-track-list .track-time-col { width: calc(var(--track-clock-width) + 28px); }
 .work-track-list .track-tools-col { width: 128px; }
 .work-track-list td {
   height: clamp(62px, 7cqi, 72px); vertical-align: middle; padding: 0;
@@ -2024,7 +2024,7 @@ button { font-family: inherit; }
   .work-track-toolbar button { padding-inline: 7px; gap: 4px; }
   .work-track-list .track-start-col { width: 42px; }
   .work-track-list .track-tools-col { width: 104px; }
-  .work-track-list .track-time-col { width: 68px; }
+  .work-track-list .track-time-col { width: calc(var(--track-clock-width) + 14px); }
   .work-track-list .track-time { padding-right: 6px; font-size: 12px; }
   .track-row-actions { gap: 0; padding-right: 6px; }
 }
@@ -2202,6 +2202,20 @@ button { font-family: inherit; }
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+
+.queue-list { container: queue-list / inline-size; }
+.queue-item .queue-play-btn > svg { flex: none; }
+@container queue-list (max-width: 460px) {
+  .queue-item {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    row-gap: 2px;
+    padding-block: 6px 16px;
+  }
+  .queue-item-main { display: contents; }
+  .queue-item-actions { grid-area: 1 / 2; justify-self: end; }
+  .queue-item .track-progress { grid-area: 2 / 2; justify-self: end; }
 }
 
 .queue-play-btn,
@@ -5666,6 +5680,11 @@ dialog.compact-dialog > .dialog-actions { margin-top: 6px; }
 .subtitle-actions-compact.subtitle-action-grid > .btn > svg { width: 18px; height: 18px; }
 .subtitle-task-track { font-size: 13px; color: var(--text-secondary); overflow-wrap: anywhere; line-height: 1.5; }
 .subtitle-task-status { display: grid; gap: 8px; margin-top: 4px; padding-top: 12px; border-top: 1px solid var(--border-subtle); min-width: 0; overflow-wrap: anywhere; }
+.subtitle-lanes { display: grid; gap: 10px; min-width: 0; margin-block: 6px; }
+.subtitle-lane { display: grid; gap: 4px; min-width: 0; font-size: 13px; overflow-wrap: anywhere; }
+.subtitle-lane > div { display: flex; flex-wrap: wrap; gap: 4px 12px; justify-content: space-between; }
+.subtitle-lane > div > :last-child { color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.subtitle-lanes .subtitle-lane progress { width: 100%; height: 5px; accent-color: var(--accent); margin: 0; }
 .subtitle-task-status > .btn { justify-self: start; }
 .subtitle-task-status progress { width: 100%; accent-color: var(--accent); }
 .subtitle-task-count { font-variant-numeric: tabular-nums; }

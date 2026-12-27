@@ -213,6 +213,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn playlist_progress_follows_the_exact_version_and_respects_visibility() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_and_migrate(&dir.path().join("data"), &dir.path().join("cache")).unwrap();
+        db.with_conn(|conn| {
+            conn.execute_batch("
+                INSERT INTO works(id,title,nsfw_detected,created_at,updated_at) VALUES ('w','Rain',0,'now','now');
+                INSERT INTO tracks(id,work_id,title,sort_key,created_at) VALUES ('t','w','Rain','1','now');
+                INSERT INTO track_versions(id,track_id,duration_ms,created_at) VALUES
+                    ('a','t',60000,'now'), ('b','t',90000,'now');")?;
+            Ok(())
+        }).unwrap();
+        db.create_playlist("Rain", vec!["b".into(), "a".into()]).unwrap();
+        db.save_playback_position("a", 12_000, false, false).unwrap();
+        db.save_playback_position("b", 90_000, true, false).unwrap();
+        let groups = list_with_members(&db, false).unwrap();
+        let tracks = groups[0]["tracks"].as_array().unwrap();
+        assert_eq!(tracks[0]["completed"], true);
+        assert_eq!(tracks[1]["positionMs"], 12_000);
+        assert_eq!(tracks[1]["completed"], false);
+        db.with_conn(|conn| {
+            conn.execute("UPDATE works SET nsfw_detected=1 WHERE id='w'", [])?;
+            Ok(())
+        }).unwrap();
+        let hidden = list_with_members(&db, false).unwrap();
+        assert_eq!(hidden[0]["tracks"][0]["completed"], false);
+        assert_eq!(hidden[0]["tracks"][1]["positionMs"], 0);
+    }
+
+    #[test]
     fn collection_cards_preserve_order_shared_members_and_hidden_placeholders() {
         use crate::db::playlists::{put, Playlist};
         let dir = tempfile::tempdir().unwrap();

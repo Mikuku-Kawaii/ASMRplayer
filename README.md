@@ -37,7 +37,7 @@
     &nbsp;·&nbsp;
     <a href="#跨设备同步">跨设备同步</a>
     &nbsp;·&nbsp;
-    <a href="docs/releases/v26.12.26.md">更新说明</a>
+    <a href="docs/releases/v26.12.27.md">更新说明</a>
     &nbsp;·&nbsp;
     <a href="https://github.com/Mikuku-Kawaii/ASMRplayer/issues">问题反馈</a>
   </p>

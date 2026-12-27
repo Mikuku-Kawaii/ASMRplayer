@@ -3,6 +3,7 @@ import { useActiveSubtitles } from "../lyrics/useActiveSubtitles";
 import { SubtitleTaskPanel } from "./SubtitleTaskPanel";
 import { ScriptAlignmentDialog } from "./ScriptAlignmentDialog";
 import { ContextMenu } from "../../components/ContextMenu";
+import { TrackProgress } from "../../components/TrackProgress";
 import { useSubtitleDocumentEditor } from "./useSubtitleDocumentEditor";
 import { AudioOutputPanel } from "./AudioOutputPanel";
 import { BookmarkNotes } from "./BookmarkNotes";
@@ -670,6 +671,7 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
                         <button
                           type="button"
                           className="queue-play-btn"
+                          title={item.trackTitle}
                           onClick={() =>
                             void handlePlayQueueItem(
                               item.versionId,
@@ -683,12 +685,9 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
                         <div className="queue-meta">
                           <span>{item.workTitle}</span>
                           {item.logicalDirPath && <span>· {item.logicalDirPath}</span>}
-                          {item.positionMs > 0 && !item.completed && (
-                            <span>· 续播 {formatDurationMs(item.positionMs)}</span>
-                          )}
-                          {item.completed && <span className="text-accent">· 已听完</span>}
                         </div>
                       </div>
+                      <TrackProgress saved={item} current={isCurrent && item.versionId === snapshot.currentVersionId ? snapshot : undefined}/>
                       <div className="queue-item-actions">
                         <button
                           type="button"

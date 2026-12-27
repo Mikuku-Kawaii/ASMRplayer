@@ -4,6 +4,7 @@ import { ErrorNotice } from "../../components/ErrorNotice";
 import { Settings } from "lucide-react";
 import { callCommand } from "../../lib/api";
 import type { EditableSubtitleDocument } from "../../lib/recognition";
+import { hasSubtitleLanes, SubtitleLanes } from "./SubtitleLanes";
 import { recognitionTime, subtitleResultCounts, subtitleTaskStatus, subtitleTaskUnit } from "./subtitleTaskPresentation";
 
 export function SubtitleTaskPanel({ versionId, trackTitle, onOpenSettings, onReviewCue }: {
@@ -41,10 +42,10 @@ export function SubtitleTaskPanel({ versionId, trackTitle, onOpenSettings, onRev
       {!sameTrack && <p className="settings-field-hint">正在处理另一音轨 · {task.versionId}</p>}
       {(task.tracksTotal ?? 0) > 1 && <p className="settings-field-hint">音轨已完成 {task.tracksCompleted ?? 0} / {task.tracksTotal}</p>}
       <p role="status">{subtitleTaskStatus(task)}</p>
-      <p className="subtitle-task-phase">{task.phase}</p>
+      {hasSubtitleLanes(task) ? <SubtitleLanes task={task} /> : <p className="subtitle-task-phase">{task.phase}</p>}
       {task.recognitionElapsedMs != null && <p className="subtitle-task-count">{recognitionTime(task)}</p>}
-      {task.total > 0 && <p className="subtitle-task-count">已处理 {task.completed} / {task.total} {subtitleTaskUnit(task.phase)}</p>}
-      {running && <progress aria-label={`${task.phase}进度（${subtitleTaskUnit(task.phase)}）`} max={task.total || 1} value={task.total ? task.completed : undefined} />}
+      {!hasSubtitleLanes(task) && task.total > 0 && <p className="subtitle-task-count">已处理 {task.completed} / {task.total} {subtitleTaskUnit(task.phase)}</p>}
+      {!hasSubtitleLanes(task) && running && <progress aria-label={`${task.phase}进度（${subtitleTaskUnit(task.phase)}）`} max={task.total || 1} value={task.total ? task.completed : undefined} />}
       {settled && !result && !resultError && <p className="settings-field-hint">正在读取保存结果…</p>}
       {result && <div className="subtitle-task-results" aria-label="已读取的保存结果">
         <span>已保存译文 {result.translated} 句</span><span>待翻译 {result.pending} 句</span>

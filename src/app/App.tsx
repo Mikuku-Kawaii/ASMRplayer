@@ -1056,6 +1056,7 @@ const AppShell: React.FC = () => {
               />
             ) : activeNav === "playlists" ? (
               <Playlists onSnapshotChange={applySnapshot} onOpenWork={handleSelectWork} queue={snapshot.queue}
+                positionMs={Math.floor(snapshot.positionMs / 1000) * 1000} durationMs={snapshot.durationMs} playbackState={snapshot.state}
                 currentVersionId={snapshot.currentVersionId} currentWorkId={snapshot.currentWorkId} playing={snapshot.state === "playing"}/>
             ) : activeNav === "tasks" || activeNav === "downloads" ? (
               <TaskCenter sync={deviceSync.status} syncError={deviceSync.error} syncBusy={syncBusy}

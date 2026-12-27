@@ -268,7 +268,7 @@ impl SubtitleDocument {
         let cue = self.original.iter().find(|cue| cue.index == index)?;
         self.translation_for_cue(cue)
     }
-    fn translation_for_cue(&self, cue: &SubtitleCueDto) -> Option<&str> {
+    pub(crate) fn translation_for_cue(&self, cue: &SubtitleCueDto) -> Option<&str> {
         let index = cue.index;
         if self.non_dialogue_cues.contains(&index)
             || self.dialogue_text(cue).trim().is_empty() && self.trusted_reference(index).is_none() {
@@ -308,11 +308,11 @@ impl SubtitleDocument {
     pub fn can_translate(&self, id: usize) -> bool {
         // Uncertain speech remains translatable as written, with its review state
         // intact. Only excluded sounds / confirmed no-speech are ineligible.
-        self.original
-            .iter()
-            .find(|c| c.index == id)
-            .is_some_and(|c| !self.dialogue_text(c).trim().is_empty())
-            && !self.asr_records.get(&id).is_some_and(|r| {
+        self.original.iter().find(|cue| cue.index == id).is_some_and(|cue| self.can_translate_cue(cue))
+    }
+    pub(crate) fn can_translate_cue(&self, cue: &SubtitleCueDto) -> bool {
+        !self.dialogue_text(cue).trim().is_empty()
+            && !self.asr_records.get(&cue.index).is_some_and(|r| {
                 !r.human_confirmed && r.confirmed_no_speech
             })
     }
