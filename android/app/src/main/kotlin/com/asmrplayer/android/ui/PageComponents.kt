@@ -89,7 +89,7 @@ internal fun PageIntro(title: String, description: String? = null, glyph: Glyph?
 
 /** All home pages share title baseline, edge spacing and action height. */
 @Composable
-internal fun HomeHeader(content: @Composable RowScope.() -> Unit) {
-    Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).testTag("home-header").padding(horizontal = 16.dp),
+internal fun HomeHeader(modifier: Modifier = Modifier, content: @Composable RowScope.() -> Unit) {
+    Row(modifier.fillMaxWidth().heightIn(min = 56.dp).testTag("home-header").padding(horizontal = 16.dp),
         verticalAlignment = Alignment.CenterVertically, content = content)
 }

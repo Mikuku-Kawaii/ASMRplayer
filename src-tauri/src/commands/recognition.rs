@@ -2,8 +2,59 @@ use super::AppState;
 use crate::{
     domain::{AppError, AppResult, ErrorCode},
     services::recognition::{AvailableModel, CloudProvider, RecognitionSettings, RecognitionSnapshot},
+    services::subtitle_packs::{self, PackAction, PackStatus},
 };
 use tauri::State;
+
+#[tauri::command]
+pub async fn subtitle_packs(
+    state: State<'_, AppState>, version_id: Option<String>, request: PackAction,
+) -> AppResult<PackStatus> {
+    let context = (!matches!(request, PackAction::Status)).then(|| state.playback.subtitle_context());
+    let enabling = matches!(request, PackAction::Enable { enabled: true });
+    let switching = matches!(request, PackAction::Enable { .. });
+    let db = state.db.clone();
+    let version = version_id.clone();
+    let mut status = tauri::async_runtime::spawn_blocking(move || subtitle_packs::preferences(&db, version.as_deref(), request))
+        .await.map_err(|_| AppError::new(ErrorCode::InternalError, "无法处理字幕包"))??;
+    if switching {
+        state.playback.reset_subtitle_lookups();
+        if enabling {
+            let (generation, active, _, _) = state.playback.subtitle_context();
+            if let Some(active) = active {
+                state.playback.fetch_missing_subtitles(&active, generation);
+            }
+            return Ok(status);
+        }
+    }
+    let Some(version_id) = version_id else { return Ok(status) };
+    if let Some((generation, Some(current), expected, _)) = context {
+        if current != version_id || state.playback.current_version_for_generation(generation).as_ref() != Some(&current) {
+            return Ok(status);
+        }
+        if !switching {
+            state.playback.reset_subtitle_lookups();
+        }
+        let mut cues = Vec::new();
+        if let Some(att) = state.library.find_best_subtitle_for_version(&version_id)? {
+            if !switching && att.remote_file_id.is_some() {
+                let _ = state.provider.ensure_online_subtitle_cached(&att.id).await;
+            }
+            // Import/selection is already committed. If the original attachment
+            // disappeared, keep the switch and choices in sync with that change.
+            cues = state.library.load_subtitle_cues(&att.id).unwrap_or_default();
+            if cues.is_empty() {
+                cues = subtitle_packs::fallback_cues(&state.db, &version_id).unwrap_or_default();
+                if !switching && cues.is_empty() && status.message.is_none() {
+                    status.message = Some("当前字幕文件无法读取，请重新选择。".into());
+                }
+            }
+        }
+        state.playback.publish_generated_subtitles(&version_id, generation, &expected,
+            state.db.subtitle_overlay(&version_id, cues));
+    }
+    Ok(status)
+}
 
 #[tauri::command]
 pub async fn list_local_scripts(state: State<'_, AppState>, version_id: String) -> AppResult<Vec<crate::services::script_alignment::LocalScript>> {
@@ -233,11 +284,17 @@ pub async fn save_recognition_settings(
     mut settings: RecognitionSettings,
 ) -> AppResult<RecognitionSettings> {
     // Preferences have a dedicated save action; unrelated controls must not overwrite them.
-    settings.preferences = state.recognition.settings()?.preferences;
+    let previous = state.recognition.settings()?;
+    settings.preferences = previous.preferences;
     if settings.auto_translation {
         state.recognition.prepare_translation_service(&settings).await?;
     }
-    state.recognition.save_settings(settings)
+    let saved = state.recognition.save_settings(settings)?;
+    if saved.auto_translation && !previous.auto_translation && subtitle_packs::enabled(&state.db) {
+        // An earlier lookup may have stopped at a Japanese-only original.
+        state.playback.reset_subtitle_lookups();
+    }
+    Ok(saved)
 }
 #[tauri::command]
 pub fn save_deepseek_key(state: State<'_, AppState>, key: String) -> AppResult<()> {

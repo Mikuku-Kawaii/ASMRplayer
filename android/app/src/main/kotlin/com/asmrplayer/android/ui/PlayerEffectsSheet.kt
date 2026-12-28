@@ -21,7 +21,7 @@ internal val TonePreset.title get() = when(this) {
     TonePreset.NATURAL -> "自然音色"; TonePreset.SOFT -> "柔和人声"; TonePreset.WHISPER -> "耳语细节"
     TonePreset.RUMBLE -> "低频净化"; TonePreset.WARM -> "温暖柔和"; TonePreset.CLEAR -> "清晰轻语"
 }
-private val TonePreset.detail get() = when(this) {
+internal val TonePreset.detail get() = when(this) {
     TonePreset.NATURAL -> "不加音色修饰"; TonePreset.SOFT -> "减轻尖锐齿音"; TonePreset.WHISPER -> "轻提空气感"
     TonePreset.RUMBLE -> "减少低频轰鸣"; TonePreset.WARM -> "收敛高频亮度"; TonePreset.CLEAR -> "低频净化与气音细节"
 }
@@ -51,7 +51,9 @@ internal fun TonePresetCards(config:DspConfig, enabled:Boolean, update:(DspConfi
                             Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)) {
                                 AppGlyph(preset.glyph,Modifier.size(18.dp))
                                 Text(preset.title,Modifier.weight(1f),style=MaterialTheme.typography.labelLarge)
-                                if(selected)AppGlyph(Glyph.Check,Modifier.size(16.dp),filled=true) else Spacer(Modifier.size(16.dp))
+                                if (!LocalSettingsPage.current) {
+                                    if (selected) AppGlyph(Glyph.Check, Modifier.size(16.dp), filled = true) else Spacer(Modifier.size(16.dp))
+                                }
                             }
                             Text(preset.detail,style=MaterialTheme.typography.bodySmall,color=colors.onSurfaceVariant)
                         }
@@ -103,7 +105,9 @@ internal fun PlayerEffectsSheet(state:PlayerScreenState,model:PlayerViewModel) {
             HorizontalDivider(color=MaterialTheme.colorScheme.outlineVariant)
             DetailDisclosure("精细调整","音色、声道与均衡器") {
                 ToggleRow("减少低频震动",null,config.highPass&&!config.bypass,enabled){update(config.copy(highPass=it))}
-                if(config.highPass)EffectSlider("截止频率",config.cutoffHz,20.0..100.0,"Hz",enabled){update(config.copy(cutoffHz=it))}
+                MotionReveal(config.highPass) {
+                    EffectSlider("截止频率",config.cutoffHz,20.0..100.0,"Hz",enabled){update(config.copy(cutoffHz=it))}
+                }
                 ToggleRow("柔和去齿音",null,config.deEsser&&!config.bypass,enabled){update(config.copy(deEsser=it))}
                 ToggleRow("空气感",null,config.air&&!config.bypass,enabled){update(config.copy(air=it))}
                 ToggleRow("温暖音色","温和收敛高频",config.warm&&!config.bypass,enabled){update(config.copy(warm=it))}
@@ -111,7 +115,9 @@ internal fun PlayerEffectsSheet(state:PlayerScreenState,model:PlayerViewModel) {
                 ToggleRow("左右声道交换",null,config.swap&&!config.bypass,enabled){update(config.copy(swap=it))}
                 ToggleRow("峰值限幅",if(config.leveler||config.normalize)"响度处理开启时保持生效" else "抑制突发峰值",
                     !config.bypass&&(config.limiter||config.leveler||config.normalize),enabled&&!config.leveler&&!config.normalize){update(config.copy(limiter=it))}
-                if(config.limiter||config.leveler||config.normalize)EffectSlider("限幅上限",config.ceilingDb,-12.0..-.5,"dBFS",enabled){update(config.copy(ceilingDb=it))}
+                MotionReveal(config.limiter||config.leveler||config.normalize) {
+                    EffectSlider("限幅上限",config.ceilingDb,-12.0..-.5,"dBFS",enabled){update(config.copy(ceilingDb=it))}
+                }
                 DetailDisclosure("参数均衡器","${config.bands.size}/10 个频段") {
                     EffectSlider("前置增益",config.preampDb,-24.0..12.0,"dB",enabled){update(config.copy(preampDb=it))}
                     InlinePeq(config,enabled,::update)

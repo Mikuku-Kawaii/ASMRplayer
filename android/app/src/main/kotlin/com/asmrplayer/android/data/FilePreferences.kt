@@ -57,15 +57,23 @@ private fun directoryPreferenceScore(group: Pair<String, String>, preferences: F
     }
     val formatScore = if (preferences.format != AudioFormatPreference.Any &&
         group.second.trim().removePrefix(".").equals(preferences.format.key, ignoreCase = true)) 1 else 0
-    return (if (supplementary.containsMatchIn(relativePath.lowercase(Locale.ROOT))) 0 else 8) + effectScore + formatScore
+    return (if (isSupplementaryDirectory(relativePath)) 0 else 8) + effectScore + formatScore
 }
 
-private fun preferenceScores(groups: List<Pair<String, String>>, preferences: FilePreferences): Map<Pair<String, String>, Int> {
+internal fun relativeDirectoryPaths(groups: List<Pair<String, String>>): List<String> {
     val paths = groups.map { it.first.replace('\\', '/').split('/') }
     // Ignore the common work folder, whose title can mention bonus content or previews.
     var prefix = 0
     while (paths.isNotEmpty() && paths.all { it.size > prefix } && paths.map { it[prefix] }.distinct().size == 1) prefix++
-    return groups.mapIndexed { index, group -> group to directoryPreferenceScore(group, preferences, paths[index].drop(prefix).joinToString("/")) }.toMap()
+    return paths.map { it.drop(prefix).joinToString("/") }
+}
+
+internal fun isSupplementaryDirectory(relativePath: String) =
+    supplementary.containsMatchIn(relativePath.lowercase(Locale.ROOT))
+
+private fun preferenceScores(groups: List<Pair<String, String>>, preferences: FilePreferences): Map<Pair<String, String>, Int> {
+    val relative = relativeDirectoryPaths(groups)
+    return groups.mapIndexed { index, group -> group to directoryPreferenceScore(group, preferences, relative[index]) }.toMap()
 }
 
 /** Stable ordering: main content precedes extras; unknown SE remains unknown. Keep every directory. */

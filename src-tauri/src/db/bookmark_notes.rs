@@ -39,7 +39,7 @@ pub(super) fn read_records(conn: &Connection) -> AppResult<Vec<BackupBookmarkRec
          FROM work_overrides WHERE work_id=w.id AND field='title'),
          (SELECT CASE WHEN json_valid(raw_metadata_json) THEN
              CASE WHEN json_type(raw_metadata_json,'$.title')='text' THEN json_extract(raw_metadata_json,'$.title') END END
-          FROM work_sources WHERE work_id=w.id ORDER BY refreshed_at DESC LIMIT 1),w.title),tv.version_label,b.updated_at
+          FROM display_work_sources WHERE work_id=w.id ORDER BY refreshed_at DESC LIMIT 1),w.title),tv.version_label,b.updated_at
          FROM bookmarks b JOIN track_versions tv ON tv.id=b.version_id
          JOIN tracks t ON t.id=tv.track_id JOIN works w ON w.id=t.work_id")?;
     let mut records = stmt
@@ -251,7 +251,7 @@ impl Database {
         }
         let id = Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
-        self.with_conn(|conn| {
+        self.with_local_edit(|conn| {
             conn.execute("INSERT INTO bookmarks(id,version_id,position_ms,note,tags_json,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?6)",params![id,version_id,position_ms,note,json(&tags)?,now])?;
             Ok(())
         })?;
@@ -267,7 +267,7 @@ impl Database {
         note: &str,
         tags: Option<&[String]>,
     ) -> AppResult<()> {
-        self.with_conn(|conn| {
+        self.with_local_edit(|conn| {
             let mut bm = read_records(conn)?
                 .into_iter()
                 .find(|b| b.id == id)
@@ -290,7 +290,7 @@ impl Database {
     }
 
     pub fn delete_bookmark(&self, id: &str) -> AppResult<()> {
-        self.with_conn(|conn| {
+        self.with_local_edit(|conn| {
             let tx = conn.transaction()?;
             tx.execute("DELETE FROM bookmarks WHERE id=?1", [id])?;
             tx.execute("DELETE FROM unlinked_bookmarks WHERE id=?1", [id])?;
@@ -316,7 +316,7 @@ impl Database {
         if bundle.schema_version != 1 {
             return Err(invalid("不支持此标记备份版本"));
         }
-        self.with_conn(|conn| {
+        let report = self.with_conn(|conn| {
             let tx = conn.transaction()?;
             let report = restore_records(&tx, &bundle.bookmarks, false)?;
             if apply && report.restored > 0 {
@@ -340,7 +340,11 @@ impl Database {
             }
             tx.commit()?;
             Ok(report)
-        })
+        })?;
+        if apply && report.restored > 0 {
+            self.local_change(super::LocalChange::Edit);
+        }
+        Ok(report)
     }
 }
 

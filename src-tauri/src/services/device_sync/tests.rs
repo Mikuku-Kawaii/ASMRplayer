@@ -90,7 +90,7 @@ fn retired_selection_can_be_opened_without_rebinding_or_losing_the_journal() {
         .unwrap();
     assert_eq!(count, 1);
 }
-fn fixture(prefix: &str) -> (tempfile::TempDir, SyncService) {
+pub(super) fn fixture(prefix: &str) -> (tempfile::TempDir, SyncService) {
     let dir = tempfile::tempdir().unwrap();
     let db =
         Database::open_and_migrate(&dir.path().join("data"), &dir.path().join("cache")).unwrap();
@@ -209,6 +209,58 @@ fn playlist_verified_file_identity_restores_online_source_without_identity_drift
     service.db.with_conn(|c|{assert_eq!(c.query_row("SELECT count(*) FROM media_sources WHERE remote_file_id='file'",[],|r|r.get::<_,i64>(0))?,1);Ok(())}).unwrap();
 }
 #[test]
+fn progress_uses_listening_time_across_offline_devices_and_honors_a_later_rewind() {
+    let (_da, a) = fixture("phone");
+    let (_db, b) = fixture("desktop");
+    let key = format!("position|{}|", catalog::hash(b"synthetic content identity fixture"));
+    let checkpoint = |svc: &SyncService, id: &str, pos: i64, minute: u32| {
+        svc.db.with_conn(|c| {
+            c.execute("INSERT OR REPLACE INTO playback_positions(version_id,position_ms,completed,updated_at)
+                VALUES(?1,?2,0,?3)", params![id,pos,format!("2026-11-10T10:{minute:02}:00Z")])?;
+            Ok(())
+        }).unwrap();
+    };
+    checkpoint(&b, "desktopv", 1200, 1);
+    b.exchange_local(None, None).unwrap();
+    checkpoint(&b, "desktopv", 2200, 2);
+    let old = b.exchange_local(None, None).unwrap();
+    checkpoint(&a, "phonev", 8000, 3);
+    let newer = a.exchange_local(None, None).unwrap();
+    let merged = b.exchange_local(Some(&newer), None).unwrap();
+    assert_eq!(merged.selected()[&key]["positionMs"], 8000);
+    assert!(b.journal_summary().unwrap().1.is_empty());
+    assert_eq!(b.resume_candidate(None,None).unwrap().unwrap()["positionMs"], 8000);
+    a.exchange_local(Some(&old), None).unwrap();
+    assert_eq!(a.db.get_playback_position("phonev").unwrap(), (8000,false));
+    assert!(a.resume_candidate(None,None).unwrap().is_none());
+    checkpoint(&b, "desktopv", 8000, 4);
+    let unchanged = b.exchange_local(None, None).unwrap();
+    assert_eq!(unchanged.records[&key], merged.records[&key]);
+    checkpoint(&b, "desktopv", 700, 5);
+    let rewind = b.exchange_local(Some(&old), None).unwrap();
+    assert_eq!(rewind.records[&key].len(), 1);
+    a.exchange_local(Some(&rewind), None).unwrap();
+    a.exchange_local(Some(&old), None).unwrap();
+    assert_eq!(a.db.get_playback_position("phonev").unwrap(), (700,false));
+}
+
+#[test]
+fn restoring_or_saving_an_idle_player_does_not_overwrite_remote_progress() {
+    let (_dir, local) = fixture("paused");
+    let (_dir2, other) = fixture("playing");
+    local.db.append_queue_items(&[("pausedv".to_owned(), None)]).unwrap();
+    local.db.save_playback_position("pausedv", 1100, false, true).unwrap();
+    let player = crate::services::playback::PlaybackService::new(local.db.clone(), local.source.clone());
+    assert_eq!(player.get_snapshot().unwrap().position_ms, 1100);
+    let local_doc = local.exchange_local(None,None).unwrap();
+    other.exchange_local(Some(&local_doc), None).unwrap();
+    other.db.save_playback_position("playingv", 6700, false, true).unwrap();
+    local.exchange_local(Some(&other.exchange_local(None,None).unwrap()), None).unwrap();
+    player.persist_current_state(false);
+    assert_eq!(local.db.get_playback_position("pausedv").unwrap(), (6700,false));
+}
+
+#[test]
 fn history_only_online_track_exports_resolvable_identity() {
     let (_dir, service) = fixture("a");
     service.db.with_conn(|c|{c.execute_batch("INSERT INTO work_sources(id,work_id,provider,source_work_id,refreshed_at) VALUES('ws','aw','asmr_one','1234','now');
@@ -222,6 +274,20 @@ fn history_only_online_track_exports_resolvable_identity() {
         "disc/track.wav"
     );
     assert!(!doc.selected().contains_key(&format!("library|{parent}|")));
+    let (_target_dir, target) = fixture("empty");
+    target.exchange_local(Some(&doc), None).unwrap();
+    let offer = target.resume_candidate(None,None).unwrap().unwrap();
+    let version = offer["versionId"].as_str().unwrap();
+    assert_eq!(target.db.get_playback_position(version).unwrap(), (1234, false));
+    assert!(target.db.list_works("all",None).unwrap().is_empty());
+    assert!(target.db.list_works("favorites",None).unwrap().is_empty());
+    target.exchange_local(Some(&doc), None).unwrap();
+    target.db.with_conn(|c| {
+        assert_eq!(c.query_row("SELECT count(*) FROM media_sources WHERE remote_file_id='stable'", [], |r|r.get::<_,i64>(0))?,1);
+        c.execute("UPDATE media_sources SET availability='missing' WHERE version_id=?1", [version])?;
+        Ok(())
+    }).unwrap();
+    assert!(target.resume_candidate(None,None).unwrap().is_none());
     let mut verified = doc.online_works.clone();
     let local_hash = catalog::hash(b"alternate file identity");
     verified
@@ -390,6 +456,38 @@ fn sync_stale_conflict_choice_cannot_overwrite_a_new_local_edit() {
 
 
 #[test]
+fn ongoing_handoff_advances_silently_and_newer_unmatched_audio_retires_it() {
+    let (_a, a) = fixture("a");
+    let (_b, b) = fixture("b");
+    a.db.with_conn(|c| {
+        c.execute("INSERT INTO playback_positions(version_id,position_ms,completed,updated_at) VALUES('av',1000,0,'2026-11-11T01:00:00Z')", [])?;
+        Ok(())
+    }).unwrap();
+    let first = a.exchange_local(None, None).unwrap();
+    b.exchange_local(Some(&first), None).unwrap();
+    let offer = b.resume_candidate(None, None).unwrap().unwrap();
+    b.exchange_local(Some(&first), None).unwrap();
+    assert_eq!(b.resume_candidate(None, None).unwrap().unwrap()["id"], offer["id"]);
+    a.db.with_conn(|c| {
+        c.execute("UPDATE playback_positions SET position_ms=3000,updated_at='2026-11-11T01:01:00Z' WHERE version_id='av'", [])?;
+        Ok(())
+    }).unwrap();
+    let mut next = a.exchange_local(None, None).unwrap();
+    b.exchange_local(Some(&next), None).unwrap();
+    let updated = b.resume_candidate(None, None).unwrap().unwrap();
+    assert_eq!(updated["positionMs"], 3000);
+    assert_ne!(updated["id"], offer["id"]);
+    assert_eq!(updated["noticeId"], offer["noticeId"]);
+    let mut row = next.records.iter().find(|(k,_)| k.starts_with("position|")).unwrap().1[0].clone();
+    row.seq += 1;
+    row.clock += 1;
+    row.value["updatedMs"] = json!(row.value["updatedMs"].as_i64().unwrap() + 1000);
+    next.records.insert(format!("position|{}|", "b".repeat(64)), vec![row]);
+    b.exchange_local(Some(&next), None).unwrap();
+    assert!(b.resume_candidate(None, None).unwrap().is_none());
+}
+
+#[test]
 fn remote_resume_survives_restart_dismisses_and_never_repeats_unchanged_progress() {
     let (_a,a)=fixture("resumea");let (dir,b)=fixture("resumeb");
     a.db.with_conn(|c|{c.execute("INSERT INTO playback_positions(version_id,position_ms,completed,updated_at) VALUES('resumeav',4200,0,'2026-11-11T01:00:00Z')",[])?;Ok(())}).unwrap();
@@ -426,12 +524,12 @@ fn conflicted_completed_or_unmatched_positions_do_not_offer_resume() {
     let row=protocol::Revision{device:"other".into(),seq:1,clock:1,context:Default::default(),value:json!({"positionMs":2000,"durationMs":10000,"updatedMs":1000,"completed":false})};
     doc.records.insert(key.clone(),vec![row.clone()]);
     let mut catalog=catalog::Catalog{versions:Default::default(),works:Default::default(),names:Default::default()};
-    let (details,resume)=insights::describe(&doc,&Default::default(),&catalog,"local");
+    let (details,resume)=insights::describe(&doc,&Default::default(),&catalog,"local",None);
     assert!(resume.is_none());assert_eq!(details["pendingItems"].as_array().unwrap().len(),1);
     catalog.versions.insert("v".into(),"a".repeat(64));
     doc.records.get_mut(&key).unwrap().push(protocol::Revision{device:"third".into(),..row});
-    assert!(insights::describe(&doc,&Default::default(),&catalog,"local").1.is_none());
+    assert!(insights::describe(&doc,&Default::default(),&catalog,"local",None).1.is_none());
     doc.records.get_mut(&key).unwrap().truncate(1);
     doc.records.get_mut(&key).unwrap()[0].value["completed"]=json!(true);
-    assert!(insights::describe(&doc,&Default::default(),&catalog,"local").1.is_none());
+    assert!(insights::describe(&doc,&Default::default(),&catalog,"local",None).1.is_none());
 }

@@ -19,8 +19,19 @@ const mapping = {
   Details: 'file-text', FileAudio: 'file-audio', FileImage: 'file-image', ChevronDown: 'chevron-down', GroupAdd: 'square-plus',
   Flame: 'flame', Sales: 'trending-up', NewArrival: 'sparkles', Release: 'calendar-days', Discussion: 'messages-square',
   History: 'history', ChevronRight: 'chevron-right', Star: 'star', Copy: 'copy', Grid: 'layout-grid', List: 'list',
+  Speed: 'gauge', Captions: 'captions', FloatingCaptions: 'picture-in-picture-2', AddMarker: 'map-pin-plus', Edit: 'pencil',
+  Palette: 'palette', Headphones: 'headphones', HardDrive: 'hard-drive', Cloud: 'cloud', ArchiveRestore: 'archive-restore',
+  CircleArrowUp: 'circle-arrow-up', ShieldCheck: 'shield-check', Globe: 'globe', Smartphone: 'smartphone',
+  ListChecks: 'list-checks', Type: 'type', Minus: 'minus', Expand: 'maximize-2',
+  Refresh: 'refresh-cw', Account: 'circle-user-round', SignOut: 'log-out', Info: 'info', Key: 'key-round',
+  Warning: 'triangle-alert', EyeOff: 'eye-off', Lock: 'lock-keyhole', Book: 'book-open', Device: 'bluetooth',
+  Volume: 'volume-2', Bell: 'bell', Upload: 'upload', Trash: 'trash-2', FolderPlus: 'folder-plus',
+  FolderSync: 'folder-sync', Music: 'music-2', Archive: 'file-archive', ArrowLeft: 'arrow-left', Dot: 'circle-dot', Layers: 'layers',
+  Clock: 'clock', Radio: 'radio',
+  FolderOpen: 'folder-open', FolderTree: 'folder-tree', ListRestart: 'list-restart', ListPlus: 'list-plus',
+  CircleCheck: 'circle-check', Circle: 'circle', Users: 'users', Mic: 'mic-vocal',
 };
-const filledIcons = new Set(['heart', 'bookmark', 'flag', 'play', 'pause', 'moon', 'star']);
+const filledIcons = new Set(['heart', 'bookmark', 'flag', 'play', 'pause', 'moon', 'star', 'skip-forward']);
 const resource = (name, filled = false) => `lucide_${name.replaceAll('-', '_')}${filled ? '_filled' : ''}`;
 let changes = 0;
 function write(relative, value) {
@@ -59,7 +70,7 @@ function geometry(name) {
 const banner = `Generated from lucide-react ${version}; ISC. See licenses/Lucide-LICENSE.txt. Do not hand-edit.`;
 function vector(name, filled, size=24) {
   return `<!-- ${banner} -->\n<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="${size}dp" android:height="${size}dp" android:viewportWidth="24" android:viewportHeight="24">\n` + geometry(name).map(d =>
-    `    <path android:pathData="${d}" android:fillColor="${filled ? '#FFFFFFFF' : '#00000000'}" android:strokeColor="#FFFFFFFF" android:strokeWidth="${filled && name !== 'flag' ? 0 : 1.75}" android:strokeLineCap="round" android:strokeLineJoin="round"/>\n`).join('') + '</vector>\n';
+    `    <path android:pathData="${d}" android:fillColor="${filled ? '#FFFFFFFF' : '#00000000'}" android:strokeColor="#FFFFFFFF" android:strokeWidth="${filled && name !== 'flag' && name !== 'skip-forward' ? 0 : 1.75}" android:strokeLineCap="round" android:strokeLineJoin="round"/>\n`).join('') + '</vector>\n';
 }
 for (const name of new Set(Object.values(mapping))) {
   write(`android/app/src/main/res/drawable/${resource(name)}.xml`, vector(name, false));

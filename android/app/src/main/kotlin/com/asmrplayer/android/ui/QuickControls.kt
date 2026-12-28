@@ -38,7 +38,7 @@ internal fun RemovableChip(onClick: () -> Unit, label: @Composable () -> Unit) {
 internal fun ChoiceChip(selected: Boolean, onClick: () -> Unit, label: @Composable () -> Unit,
     modifier: Modifier = Modifier, enabled: Boolean = true, glyph: Glyph? = null) {
     FilterChip(selected, onClick, label, modifier, enabled,
-        leadingIcon = if (glyph != null || selected) ({ AppGlyph(glyph ?: Glyph.Check, Modifier.size(16.dp)) }) else null,
+        leadingIcon = if (glyph != null || (selected && !LocalSettingsPage.current)) ({ AppGlyph(glyph ?: Glyph.Check, Modifier.size(16.dp)) }) else null,
         colors = FilterChipDefaults.filterChipColors(selectedContainerColor=MaterialTheme.colorScheme.primaryContainer,
             selectedLabelColor=MaterialTheme.colorScheme.onPrimaryContainer))
 }
@@ -51,9 +51,32 @@ internal fun Modifier.contentSheetHeight() = layout { measurable, constraints ->
 }
 
 /** A transient task keeps the player underneath; long tools own their scrolling inside this slot. */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun PlayerSheet(title: String, close: () -> Unit, contentScrolls: Boolean = false, content: @Composable () -> Unit) {
+    PlayerSheetFrame(close) { dismiss ->
+        PlayerSheetBody(title, dismiss, contentScrolls, Modifier.sizeMotion(), content)
+    }
+}
+
+/** Keep one scrim, drag state and close action while navigating within the player tools. */
+@Composable
+internal fun PlayerSheetPages(
+    page: String,
+    title: (String) -> String,
+    close: () -> Unit,
+    contentScrolls: (String) -> Boolean,
+    content: @Composable (String) -> Unit,
+) {
+    PlayerSheetFrame(close) { dismiss ->
+        SectionMotion(page, Modifier.fillMaxWidth(), order = { if (it == "tools") 0 else 1 }) { current ->
+            PlayerSheetBody(title(current), dismiss, contentScrolls(current)) { content(current) }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun PlayerSheetFrame(close: () -> Unit, detail: Boolean = false, body: @Composable (dismiss: () -> Unit) -> Unit) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded=true)
     val scope = rememberCoroutineScope()
     val motion = LocalUiMotion.current
@@ -64,20 +87,47 @@ internal fun PlayerSheet(title: String, close: () -> Unit, contentScrolls: Boole
         }
     }
     ModalBottomSheet(onDismissRequest=close, sheetState=sheetState,
-        containerColor=MaterialTheme.colorScheme.surfaceContainer, contentColor=MaterialTheme.colorScheme.onSurface) {
-        Box(Modifier.fillMaxWidth().imePadding().contentSheetHeight().sizeMotion()) {
-        Column(Modifier.fillMaxWidth()) {
-            Row(Modifier.fillMaxWidth().padding(start=20.dp,end=8.dp),verticalAlignment=Alignment.CenterVertically) {
-                Text(title,Modifier.weight(1f),style=MaterialTheme.typography.titleMedium)
-                GlyphButton(Glyph.Close,"关闭$title",::dismiss)
-            }
-            val body = Modifier.fillMaxWidth().weight(1f, fill = false)
-            if (contentScrolls) Box(body) { content() }
-            else Column(body.verticalScroll(rememberScrollState()).padding(horizontal=20.dp,vertical=12.dp),
-                verticalArrangement=Arrangement.spacedBy(12.dp)) { content() }
+        dragHandle = {
+            if (detail) Box(Modifier.padding(top = 12.dp, bottom = 8.dp).size(32.dp, 4.dp)
+                .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = .35f), androidx.compose.foundation.shape.CircleShape))
+            else BottomSheetDefaults.DragHandle()
+        },
+        containerColor=if (detail) MaterialTheme.colorScheme.background else MaterialTheme.colorScheme.surfaceContainer,
+        contentColor=MaterialTheme.colorScheme.onSurface) {
+        Box(Modifier.fillMaxWidth().imePadding().then(if (detail) Modifier else Modifier.contentSheetHeight())) {
+            body(::dismiss)
             NoticeOverlay(modal = true)
         }
+    }
+}
+
+@Composable
+internal fun DetailSheet(title: String, close: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
+    PlayerSheetFrame(close, detail = true) { dismiss ->
+        Column(Modifier.fillMaxWidth().sizeMotion()) {
+            Row(Modifier.fillMaxWidth().padding(start = 22.dp, end = 12.dp).heightIn(min = 56.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Text(title, Modifier.weight(1f), style = MaterialTheme.typography.headlineSmall,
+                    fontWeight = androidx.compose.ui.text.font.FontWeight.Bold)
+                GlyphButton(Glyph.Close, "关闭$title", dismiss)
+            }
+            content()
         }
+    }
+}
+
+@Composable
+private fun PlayerSheetBody(title: String, dismiss: () -> Unit, contentScrolls: Boolean,
+    modifier: Modifier = Modifier, content: @Composable () -> Unit) {
+    Column(modifier.fillMaxWidth()) {
+        Row(Modifier.fillMaxWidth().padding(start=20.dp,end=8.dp),verticalAlignment=Alignment.CenterVertically) {
+            Text(title,Modifier.weight(1f),style=MaterialTheme.typography.titleMedium)
+            GlyphButton(Glyph.Close,"关闭$title",dismiss)
+        }
+        val body = Modifier.fillMaxWidth().weight(1f, fill = false)
+        if (contentScrolls) Box(body) { content() }
+        else Column(body.verticalScroll(rememberScrollState()).padding(horizontal=20.dp,vertical=12.dp),
+            verticalArrangement=Arrangement.spacedBy(12.dp)) { content() }
     }
 }
 

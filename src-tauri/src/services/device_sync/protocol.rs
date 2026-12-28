@@ -14,6 +14,29 @@ pub struct Revision {
     pub context: BTreeMap<String, u64>,
     pub value: Value,
 }
+
+// Causal successors (including an explicit rewind) always win. For offline
+// siblings only, use listening time instead of unrelated edits to other keys.
+// Keep the siblings until the next real edit observes all of their dots.
+fn sort_revisions(key: &str, rows: &mut [Revision]) {
+    let position = key.starts_with("position|");
+    rows.sort_by(|a, b| {
+        let rank = |r: &Revision| {
+            position.then(|| (
+                r.value["updatedMs"].as_u64(),
+                r.value["completed"].as_bool(),
+                r.value["positionMs"].as_u64(),
+            ))
+        };
+        rank(a).cmp(&rank(b)).then_with(|| {
+            (a.clock, &a.device, a.seq).cmp(&(b.clock, &b.device, b.seq))
+        })
+    });
+}
+
+pub(super) fn same_position(a: &Value, b: &Value) -> bool {
+    a["positionMs"] == b["positionMs"] && a["completed"] == b["completed"]
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(try_from = "WireDocument", into = "WireDocument")]
 pub struct Document {
@@ -47,6 +70,9 @@ impl TryFrom<WireDocument> for Document {
         wire.records.append(&mut wire.library_records);
         if wire.playlist_records.keys().any(|k|!k.starts_with("playlist|")){return Err("歌单记录无效");}
         wire.records.append(&mut wire.playlist_records);
+        for (key, rows) in &mut wire.records {
+            if rows.len() > 1 { sort_revisions(key, rows); }
+        }
         Ok(Self {
             schema: wire.schema,
             records: wire.records,
@@ -265,7 +291,7 @@ impl Document {
                 !all.iter()
                     .any(|x| x.context.get(&r.device).copied().unwrap_or(0) >= r.seq)
             });
-            rows.sort_by(|a, b| (a.clock, &a.device, a.seq).cmp(&(b.clock, &b.device, b.seq)));
+            sort_revisions(key, rows);
         }
         self.validate()
     }
@@ -303,6 +329,17 @@ impl Journal {
     pub fn capture(&mut self, current: &Values, targets: &std::collections::BTreeSet<String>) {
         let mut changes = Vec::new();
         for (key, v) in current {
+            if key.starts_with("position|") {
+                // Refreshing a duration or saving an unchanged paused session
+                // isn't listening. A reattached file can also have older state.
+                if let Some(previous) = self.baseline.get(key) {
+                    if same_position(previous, v) { continue; }
+                } else if self.doc.records.get(key).and_then(|r| r.last()).is_some_and(|r|
+                    r.value["updatedMs"].as_u64() >= v["updatedMs"].as_u64()
+                ) {
+                    continue;
+                }
+            }
             if self.baseline.get(key) != Some(v)
                 && (self.baseline.contains_key(key) || v != &Value::Bool(false))
             {

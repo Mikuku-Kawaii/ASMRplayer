@@ -28,10 +28,25 @@ class StorageSettingsTest {
                 ui.activity.setContent { SyncPage(model) }
             }
             fun choose(from: String, to: String) {
-                ui.onNodeWithText("存储方式：$from").performClick()
+                ui.onNode(hasText("存储方式") and hasText(from)).performScrollTo().performClick()
                 ui.onNodeWithText(to).performClick()
-                ui.waitUntil(5000) { ui.onAllNodesWithText("存储方式：$to").fetchSemanticsNodes().isNotEmpty() }
+                ui.waitUntil(5000) { ui.onAllNodes(hasText("存储方式") and hasText(to)).fetchSemanticsNodes().isNotEmpty() }
             }
+            ui.waitUntil(5000) { ui.onAllNodes(hasSetTextAction()).fetchSemanticsNodes().size == 3 }
+            val url = ui.onAllNodes(hasSetTextAction())[0]
+            val hint = "自动在此地址下创建或复用 ASMRplayer 文件夹。若地址已指向该文件夹，则直接使用。"
+            ui.onNodeWithText(hint).assertExists()
+            for (address in listOf("https://example.test/storage/user/", "https://nas.example.test:9443/fs/ASMRplayer/")) {
+                url.performTextReplacement(address)
+                ui.onNodeWithText(hint).assertExists()
+                ui.onNodeWithText("用户名").assertExists()
+                ui.onNodeWithText("请勿填写应用名称", substring = true).assertExists()
+                ui.onNodeWithText("密码或应用密码").assertExists()
+                ui.onNodeWithText("服务商要求应用密码", substring = true).assertExists()
+            }
+            url.performTextReplacement("https://dav.jianguoyun.com/dav/")
+            ui.onNodeWithText("坚果云账号邮箱").assertExists()
+            ui.onNodeWithText("第三方应用密码").assertExists()
             choose("WebDAV","GitHub Gist")
             ui.waitUntil(5000) { ui.onAllNodes(hasText("使用访问令牌") and isEnabled()).fetchSemanticsNodes().size==1 }
             ui.onNodeWithText("使用访问令牌").performScrollTo().performSemanticsAction(SemanticsActions.OnClick)

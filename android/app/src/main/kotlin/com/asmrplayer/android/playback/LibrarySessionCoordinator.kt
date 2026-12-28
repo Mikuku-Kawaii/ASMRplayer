@@ -51,6 +51,17 @@ internal class LibrarySessionCoordinator(
         appliedGain = gain
     }
     private var completed = false
+    // Session changes (queue, sleep timer, pause, shutdown) can arrive after a
+    // remote handoff. Never write the same stale player position a second time.
+    private var lastCheckpoint: PlaybackPosition? = null
+    private fun changedPosition(value: PlaybackPosition?): PlaybackPosition? {
+        value ?: return null
+        val last = lastCheckpoint
+        if (last?.versionId == value.versionId && last.positionMs == value.positionMs &&
+            last.completed == value.completed && storage.warning.value == null) return null
+        lastCheckpoint = value
+        return value
+    }
     private val listener = object : Player.Listener {
         override fun onVolumeChanged(volume: Float) { if (!changingVolume) { baseVolume = volume; appliedGain = 1f } }
         override fun onEvents(player: Player, events: Player.Events) { if (ready && (events.size() != 1 || !events.contains(Player.EVENT_VOLUME_CHANGED))) enqueue() }
@@ -66,8 +77,10 @@ internal class LibrarySessionCoordinator(
             val id = oldPosition.mediaItem?.mediaId ?: return
             if (ready && id in stableIds && (id != newPosition.mediaItem?.mediaId || oldPosition.mediaItemIndex != newPosition.mediaItemIndex)) {
                 val record = snapshot()
-                storage.enqueue(record, PlaybackPosition(id, oldPosition.positionMs.coerceAtLeast(0), 0,
-                    completed = reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION))
+                val finished = reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION ||
+                    lastCheckpoint?.let { it.versionId == id && it.completed && it.positionMs == oldPosition.positionMs } == true
+                storage.enqueue(record, changedPosition(PlaybackPosition(id, oldPosition.positionMs.coerceAtLeast(0), 0,
+                    completed = finished)))
             }
         }
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
@@ -87,25 +100,30 @@ internal class LibrarySessionCoordinator(
                 val saved = storage.read()
                 if (saved != null) {
                     val ids = SessionPersistence.decode(saved.queueJson)
-                    val items = ids.mapNotNull { id ->
-                        val version = dao.version(id) ?: return@mapNotNull null
-                        val source = dao.sources(id).firstOrNull() ?: return@mapNotNull null
-                        val uri = try { backend.library.playbackReference(id).uri }
-                            catch (e: CancellationException) { throw e }
-                            catch (_: Exception) { unavailable.add(id); source.uri }
-                        Triple(id, version.title, uri)
-                    }
+                    // Restore the paused queue without opening every SAF document.
+                    // VersionDataSource resolves local/online priority on actual open.
+                    val indexed = ids.distinct().chunked(500).flatMap { dao.queueVersions(it) }.associateBy { it.id }
+                    val items = ids.mapNotNull(indexed::get)
+                    val wanted = ids.getOrNull(saved.index)
+                    val latest = wanted?.let { dao.position(it) }
                     if (generation == token && player.mediaItemCount == 0) {
-                        items.forEach { (id, title, _) -> stableIds.add(id); titles[id] = title }
-                        val wanted = ids.getOrNull(saved.index)
+                        items.forEach { (id, title, available) ->
+                            stableIds.add(id)
+                            titles[id] = title
+                            if (!available) unavailable.add(id)
+                        }
                         val index = if (items.size == ids.size) saved.index.coerceIn(0, maxOf(0, items.lastIndex))
-                            else items.indexOfFirst { it.first == wanted }.coerceAtLeast(0)
-                        val position = if (items.getOrNull(index)?.first == wanted) saved.positionMs.coerceAtLeast(0) else 0
-                        if (items.isNotEmpty()) player.setMediaItems(items.map { (id, _, uri) ->
-                            metadata(MediaItem.Builder().setMediaId(id).setUri(uri).build())
+                            else items.indexOfFirst { it.id == wanted }.coerceAtLeast(0)
+                        val position = when {
+                            items.getOrNull(index)?.id != wanted || latest?.completed == true -> 0L
+                            else -> (latest?.positionMs ?: saved.positionMs).coerceAtLeast(0)
+                        }
+                        lastCheckpoint = wanted?.let { PlaybackPosition(it, position, latest?.durationMs ?: 0) }
+                        if (items.isNotEmpty()) player.setMediaItems(items.map { (id) ->
+                            metadata(MediaItem.Builder().setMediaId(id).setUri("asmr://version/$id").build())
                         }, index, position)
                         // Deliberately do not prepare/play during process recreation.
-                        if (saved.abVersionId == items.getOrNull(index)?.first && saved.aMs != null && saved.bMs != null && saved.aMs >= 0 && saved.bMs > saved.aMs) {
+                        if (saved.abVersionId == items.getOrNull(index)?.id && saved.aMs != null && saved.bMs != null && saved.aMs >= 0 && saved.bMs > saved.aMs) {
                             abVersion = saved.abVersionId; a = saved.aMs; b = saved.bMs
                         }
                         deadline = saved.sleepDeadlineMs?.takeIf { it > System.currentTimeMillis() }
@@ -351,9 +369,9 @@ internal class LibrarySessionCoordinator(
         return PlaybackPosition(id, player.currentPosition.coerceAtLeast(0), player.duration.coerceAtLeast(0),
             completed = completed || player.playbackState == Player.STATE_ENDED)
     }
-    private fun enqueue() { if (ready) storage.enqueue(snapshot(), currentPosition()) }
+    private fun enqueue() { if (ready) storage.enqueue(snapshot(), changedPosition(currentPosition())) }
     private suspend fun flush() {
-        val ack = CompletableDeferred<Unit>(); storage.enqueue(snapshot(), currentPosition(), ack); ack.await()
+        val ack = CompletableDeferred<Unit>(); storage.enqueue(snapshot(), changedPosition(currentPosition()), ack); ack.await()
     }
     private fun <T> future(block: suspend () -> T): ListenableFuture<T> {
         val result = SettableFuture.create<T>()

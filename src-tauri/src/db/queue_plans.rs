@@ -369,7 +369,7 @@ impl Database {
                     FROM work_overrides WHERE work_id=w.id AND field='title'),
                     (SELECT CASE WHEN json_valid(raw_metadata_json) THEN
                         CASE WHEN json_type(raw_metadata_json,'$.title')='text' THEN json_extract(raw_metadata_json,'$.title') END END
-                     FROM work_sources WHERE work_id=w.id ORDER BY refreshed_at DESC LIMIT 1),w.title),
+                     FROM display_work_sources WHERE work_id=w.id ORDER BY refreshed_at DESC LIMIT 1),w.title),
                 t.title,v.version_label
                 FROM queue_items q JOIN track_versions v ON v.id=q.version_id JOIN tracks t ON t.id=v.track_id
                 JOIN works w ON w.id=t.work_id ORDER BY q.sort_order,q.id")?;

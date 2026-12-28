@@ -11,6 +11,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.*
@@ -21,6 +22,8 @@ import androidx.media3.common.util.UnstableApi
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.asmrplayer.android.ui.*
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.room.withTransaction
 import androidx.test.platform.app.InstrumentationRegistry
 import com.asmrplayer.android.data.AndroidBackend
@@ -74,7 +77,7 @@ class PlayerMotionTest {
         ui.runOnIdle { assertEquals(groups.last(), selected) }
         ui.onNodeWithText("选择音轨目录").assertDoesNotExist()
         ui.onNodeWithContentDescription("目录 · 特典 · MP3").performClick()
-        ui.onNodeWithText("关闭").performClick()
+        ui.onNodeWithContentDescription("关闭选择音轨目录").performClick()
         ui.runOnIdle { assertEquals(groups.last(), selected) }
         ui.onNodeWithContentDescription("目录 · 特典 · MP3").performClick()
         ui.onNodeWithText("本編").assertIsDisplayed().performClick()
@@ -158,7 +161,7 @@ class PlayerMotionTest {
             ui.onNodeWithContentDescription("设置").performClick()
             ui.mainClock.advanceTimeBy(48)
             val title = ui.onNodeWithText("设置")
-            val body = ui.onNodeWithText("搜索设置")
+            val body = ui.onNodeWithText("播放偏好")
             val titleStart = title.fetchSemanticsNode().positionInRoot.x
             val bodyStart = body.fetchSemanticsNode().positionInRoot.x
             ui.mainClock.advanceTimeBy(48)
@@ -171,7 +174,7 @@ class PlayerMotionTest {
             ui.onNodeWithContentDescription("设置").performClick()
             ui.mainClock.advanceTimeBy(400)
             // Re-entry targets the current page, not the departing page handle.
-            ui.onNodeWithText("搜索设置").assertIsDisplayed()
+            ui.onNodeWithText("播放偏好").assertIsDisplayed()
         } finally { ui.mainClock.autoAdvance = true }
     }
 
@@ -240,16 +243,22 @@ class PlayerMotionTest {
         val model = ui.runOnUiThread { ViewModelProvider(ui.activity)[PlayerViewModel::class.java] }
         val oldBase = backend.online.account.state.value.apiBase
         val script = java.io.File.createTempFile("motion-", ".lrc", context.cacheDir)
+        val translated = java.io.File.createTempFile("translation-", ".lrc", context.cacheDir)
         val sourceId = script.name
+        val sentence = "静かな雨の音を聞きながら、もう少しここで休みましょう。"
+        val translation = "听着窗外的雨声，再在这里休息一会儿吧。"
         com.asmrplayer.android.online.OnlineFixtureServer(durationSeconds = 120, sampleRate = 8000).use { server ->
             try {
                 val version = runBlocking {
                     backend.online.account.setApiBase(server.base)
                     val version = backend.online.importWork("123456").versionIds.single()
-                    script.writeText("[00:00.00]测试首句\n[01:00.00]测试后句")
-                    backend.database.library().putSubtitle(com.asmrplayer.android.data.SubtitleSource(sourceId, version, null,
-                        script.name, android.net.Uri.fromFile(script).toString(), script.name, "lrc"))
-                    backend.database.library().putSubtitlePreference(com.asmrplayer.android.data.SubtitlePreference(version, sourceId, null))
+                    script.writeText("[00:00.00]雨が降ってきました。\n[01:00.00]$sentence\n[01:30.00]おやすみなさい。")
+                    translated.writeText("[00:00.00]下雨了。\n[01:00.00]$translation\n[01:30.00]晚安。")
+                    for (file in listOf(script, translated)) {
+                        backend.database.library().putSubtitle(com.asmrplayer.android.data.SubtitleSource(file.name, version, null,
+                            file.name, android.net.Uri.fromFile(file).toString(), file.name, "lrc"))
+                    }
+                    backend.database.library().putSubtitlePreference(com.asmrplayer.android.data.SubtitlePreference(version, sourceId, translated.name))
                     version
                 }
                 ui.runOnUiThread { ui.activity.setContent { PlayerApp(model, playerRequest = 1) }; model.playVersion(version) }
@@ -258,17 +267,38 @@ class PlayerMotionTest {
                 ui.waitUntil(5000) { !model.screenState.value.playRequested }
                 assertReversibleTransport()
                 ui.onNodeWithContentDescription("点击封面展开台本").performClick()
-                val first = ui.onNodeWithText("测试首句")
-                val next = ui.onNodeWithText("测试后句")
+                val first = ui.onNodeWithText("雨が降ってきました。")
+                val next = ui.onNodeWithText(sentence)
                 first.assertIsSelected()
                 next.assertIsNotSelected().performClick()
                 ui.waitUntil(5000) { model.positionMs.value >= 60_000L }
                 next.assertIsSelected()
                 first.assertIsNotSelected()
+                val viewport = ui.onNode(hasScrollToIndexAction() and hasAnyDescendant(hasText(sentence)))
+                    .fetchSemanticsNode().boundsInRoot
+                for (line in listOf(first, next, ui.onNodeWithText(translation).assertIsSelected())) {
+                    val layouts = mutableListOf<TextLayoutResult>()
+                    line.performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+                    val layout = layouts.single()
+                    assertEquals(viewport.center.x, line.fetchSemanticsNode().boundsInRoot.center.x, 1f)
+                    assertEquals(viewport.width - with(ui.density) { 2 * 12.dp.roundToPx() }, layout.size.width.toFloat(), 1f)
+                    for (i in 0 until layout.lineCount) {
+                        assertEquals(layout.size.width / 2f, (layout.getLineLeft(i) + layout.getLineRight(i)) / 2f, 1f)
+                    }
+                }
+                if (InstrumentationRegistry.getArguments().getString("visualFixture") == "true") {
+                    val image = ui.onRoot().captureToImage().asAndroidBitmap()
+                    java.io.File(context.getExternalFilesDir(null), "lyrics-centered.png").outputStream().use {
+                        image.compress(Bitmap.CompressFormat.PNG, 100, it)
+                    }
+                }
+                first.performTouchInput { click(Offset(2f, center.y)) }
+                ui.onNodeWithContentDescription("点击封面展开台本").assertIsDisplayed()
             } finally {
                 ui.runOnUiThread { model.stop() }
                 runBlocking { backend.online.account.setApiBase(oldBase) }
                 script.delete()
+                translated.delete()
             }
         }
     }

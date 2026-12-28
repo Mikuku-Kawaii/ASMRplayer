@@ -17,8 +17,9 @@ class PlayerApplication : Application(), Configuration.Provider {
     override fun onCreate() {
         super.onCreate()
         com.asmrplayer.android.sync.SyncScheduler.configure(this)
-        // Debug builds use explicit checks; instrumentation never contacts the release server.
-        if (!BuildConfig.DEBUG) com.asmrplayer.android.update.UpdateScheduler.configure(this)
+        // Preview and instrumentation builds use explicit checks only.
+        if (BuildConfig.BUILD_TYPE == "release" && !BuildConfig.DEBUG)
+            com.asmrplayer.android.update.UpdateScheduler.configure(this)
     }
     override val workManagerConfiguration: Configuration
         get() = Configuration.Builder()

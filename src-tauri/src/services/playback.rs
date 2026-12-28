@@ -1,6 +1,7 @@
 #[path = "playback/immersive.rs"]
 mod immersive;
 mod loudness;
+mod subtitle_lookup;
 pub mod external_lyrics;
 use external_lyrics::{ExternalLyrics, LyricTrack};
 use crate::db::Database;
@@ -76,6 +77,9 @@ pub struct PlaybackStateInner {
     pub audio_telemetry: AudioStreamTelemetryDto,
     pub last_error: Option<AppError>,
     pub last_persisted_at: Instant,
+    // The paused player may retain a different position after an incoming sync.
+    // Only actual playback movement should write it back to the shared history.
+    last_checkpoint: Option<(String, i64, bool)>,
     pub last_smtc_timeline_sync_at: Instant,
     /// T906: Pre-resolved next queue item `(version_id, source_id, target_uri, headers)`
     pub prefetched_next: Option<(String, String, String, Vec<(String, String)>)>,
@@ -85,6 +89,7 @@ pub struct PlaybackStateInner {
     last_prefetch_check: Option<Instant>,
     pub cached_audio_tags: Option<CachedAudioTagMeta>,
     pub active_subtitle_cues: Vec<SubtitleCueDto>,
+    subtitle_lookups: subtitle_lookup::Lookups,
 }
 
 impl PlaybackStateInner {
@@ -240,6 +245,7 @@ impl PlaybackService {
             },
             last_error: None,
             last_persisted_at: Instant::now(),
+            last_checkpoint: None,
             last_smtc_timeline_sync_at: Instant::now() - Duration::from_secs(2),
             prefetched_next: None,
             preview: loudness::PreviewState::default(),
@@ -248,6 +254,7 @@ impl PlaybackService {
             last_prefetch_check: None,
             cached_audio_tags: None,
             active_subtitle_cues: Vec::new(),
+            subtitle_lookups: Default::default(),
         };
 
         // T212: Restore session in paused state on startup
@@ -274,6 +281,7 @@ impl PlaybackService {
                 initial.current_version_id = Some(item.version_id.clone());
                 initial.position_ms = if item.completed { 0 } else { item.position_ms };
                 initial.current_completed = item.completed;
+                initial.last_checkpoint = Some((item.version_id.clone(), initial.position_ms, item.completed));
                 initial.duration_ms = item.duration_ms;
                 initial.pending_seek_ms = if initial.position_ms > 0 {
                     Some(initial.position_ms)
@@ -443,6 +451,7 @@ impl PlaybackService {
         Ok(PlaybackSnapshot {
             event_seq: seq,
             session_generation: guard.session_generation,
+            fetching_subtitles: guard.subtitle_lookups.fetching(guard.session_generation),
             state: guard.state.clone(),
             current_queue_item_id: guard.current_queue_item_id.clone(),
             current_work_id: guard.current_work_id.clone(),
@@ -895,7 +904,11 @@ impl PlaybackService {
         };
 
         if let Some(vid) = ver_opt {
-            self.db.save_playback_position(&vid, pos, completed, mark_recent)?;
+            let checkpoint = (vid.clone(), pos, completed);
+            if mark_recent || guard.last_checkpoint.as_ref() != Some(&checkpoint) {
+                self.db.save_playback_position(&vid, pos, completed, mark_recent)?;
+                guard.last_checkpoint = Some(checkpoint);
+            }
             if let Some(source) = guard.active_source.as_ref().filter(|_| guard.audio_telemetry.sample_rate_hz.is_some() || guard.audio_telemetry.codec.is_some()) {
                 let saved = SavedAudioInfo {
                     version_id: vid, source_id: source.id.clone(), format: source.format.clone(),
@@ -986,7 +999,7 @@ impl PlaybackService {
             };
 
         // Increment sessionGeneration and clear active A-B loop on track switch (T213, T603, R05, R15)
-        let (my_gen, resume_pos_ms, volume, af_graph, transition, fade_out, fade_in, fade_ms) = {
+        let (my_gen, volume, af_graph, transition, fade_out, fade_in, fade_ms) = {
             let mut guard = self.inner.lock();
             // Bind under the same lock as queue-plan replacement. Preserve the selected
             // occurrence when a version appears more than once in a saved queue.
@@ -1056,64 +1069,22 @@ impl PlaybackService {
                 active_filter_graph: graph.clone(),
             };
             guard.last_error = None;
-            (gen_val, start_pos, guard.volume, graph, guard.transition_serial, fade_out, fade_in, guard.immersion.fade_duration_ms)
+            (gen_val, guard.volume, graph, guard.transition_serial, fade_out, fade_in, guard.immersion.fade_duration_ms)
         };
         if fade_out && !self.ramp_transport(my_gen,transition,0.0,fade_ms).await? { return self.get_snapshot(); }
         // Automatically match local subtitles on disk before emitting SMTC snapshot so WinIsland & AMLL
         // immediately receive the exported `.lrc` / `.ttml` subtitle stream on track start.
         let lib_svc = crate::services::library::LibraryService::new(self.db.clone());
-        let mut initial_cues = Vec::new();
-        let mut pending_online_sub_att_id: Option<String> = None;
-        let mut need_cloud_sub_fetch = false;
-        if let Ok(Some(att)) = lib_svc.find_best_subtitle_for_version(version_id) {
-            if let Ok(cues) = lib_svc.load_subtitle_cues(&att.id) {
-                initial_cues = cues;
-            } else {
-                pending_online_sub_att_id = Some(att.id);
-            }
-        } else {
-            need_cloud_sub_fetch = true;
-        }
-        let initial_cues = self.db.subtitle_overlay(version_id, initial_cues);
-        self.publish_generated_subtitles(version_id, my_gen, &self.subtitle_context().2, initial_cues.clone());
-
-        if pending_online_sub_att_id.is_some() || need_cloud_sub_fetch {
-            let svc_sub = self.clone();
-            let vid_sub = version_id.to_string();
-            let wid_sub = self.inner.lock().current_work_id.clone();
-            spawn_bg_task(async move {
-                let lib = crate::services::library::LibraryService::new(svc_sub.db.clone());
-                if let Some(att_id) = pending_online_sub_att_id {
-                    let _ = svc_sub.provider.ensure_online_subtitle_cached(&att_id).await;
-                    if let Ok(cues) = lib.load_subtitle_cues(&att_id) {
-                        if !cues.is_empty() {
-                            let cues = svc_sub.db.subtitle_overlay(&vid_sub, cues);
-                            svc_sub.publish_generated_subtitles(&vid_sub, my_gen, &initial_cues, cues);
-                            return;
-                        }
-                    }
-                }
-                if need_cloud_sub_fetch {
-                    if let Some(wid) = wid_sub {
-                        if svc_sub
-                            .provider
-                            .fetch_online_subtitles_for_work(&wid, None)
-                            .await
-                            .is_ok()
-                        {
-                            if let Ok(Some(att)) = lib.find_best_subtitle_for_version(&vid_sub) {
-                                let _ = svc_sub.provider.ensure_online_subtitle_cached(&att.id).await;
-                                if let Ok(cues) = lib.load_subtitle_cues(&att.id) {
-                                    if !cues.is_empty() {
-                                        let cues = svc_sub.db.subtitle_overlay(&vid_sub, cues);
-                                        svc_sub.publish_generated_subtitles(&vid_sub, my_gen, &initial_cues, cues);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            });
+        let attachment = lib_svc.find_best_subtitle_for_version(version_id).ok().flatten();
+        let local = attachment.as_ref().and_then(|att| lib_svc.load_subtitle_cues(&att.id).ok())
+            .filter(|cues| !cues.is_empty());
+        let missing = local.is_none();
+        let initial_cues = self.db.subtitle_overlay(version_id, local.unwrap_or_default());
+        self.publish_generated_subtitles(version_id, my_gen, &self.subtitle_context().2, initial_cues);
+        // Register before the transport can enter "playing". A restored ASR overlay is
+        // useful while loading, but is not an external subtitle or a completed lookup.
+        if (missing && attachment.is_some()) || super::subtitle_packs::automatic_for(&self.db, version_id) {
+            self.fetch_missing_subtitles(version_id, my_gen);
         }
 
         // Ensure local cover file is cached on disk for online works so SMTC & WinIsland always receive a local image stream
@@ -1136,8 +1107,9 @@ impl PlaybackService {
                         {
                             let _ = svc_cover.db.with_conn(|conn| {
                                 conn.execute(
-                                    "UPDATE works SET cover_ref = ?1 WHERE id = ?2",
-                                    params![cached_path, wid_clone],
+                                    "UPDATE works SET cover_ref = ?1 WHERE id = ?2
+                                     AND (cover_ref IS NULL OR cover_ref=?3 OR metadata_cover_url=?3)",
+                                    params![cached_path, wid_clone, raw_cover],
                                 )?;
                                 Ok(())
                             });
@@ -1340,9 +1312,6 @@ impl PlaybackService {
         });
 
         // Record playback start in work_playback_state (T404)
-        let _ = self
-            .db
-            .save_playback_position(version_id, resume_pos_ms, false, true);
         self.persist_current_state(true);
 
         self.get_snapshot()
@@ -4244,7 +4213,7 @@ mod playback_tests {
         svc.shutdown(); pb.shutdown().await;
     }
 
-    fn local_translation_response(request: &wiremock::Request, text: &str) -> wiremock::ResponseTemplate {
+    pub(super) fn local_translation_response(request: &wiremock::Request, text: &str) -> wiremock::ResponseTemplate {
         let body: serde_json::Value = request.body_json().unwrap();
         let user: serde_json::Value = serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
         let translations: Vec<_> = user["sentences"].as_array().unwrap().iter()
@@ -4546,6 +4515,28 @@ mod playback_tests {
         assert!(playback.append_works_to_queue(vec![]).await.is_err());
         assert!(playback.append_works_to_queue(vec!["a".into(); 501]).await.is_err());
         playback.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn closing_a_paused_player_preserves_a_newer_synced_position() {
+        let dir = tempdir().unwrap();
+        let db = Database::open_and_migrate(&dir.path().join("d"), &dir.path().join("c")).unwrap();
+        db.with_conn(|c| {
+            c.execute_batch("INSERT INTO works(id,title,created_at,updated_at) VALUES('w','Work','now','now');
+                INSERT INTO tracks(id,work_id,title,sort_key,created_at) VALUES('t','w','Track','1','now');
+                INSERT INTO track_versions(id,track_id,version_label,created_at) VALUES('v','t','Original','now');
+                INSERT INTO media_sources(id,version_id,source_kind,format,created_at,updated_at)
+                VALUES('s','v','online_provider','flac','now','now');")?;
+            Ok(())
+        }).unwrap();
+        db.append_queue_items(&[("v".into(), None)]).unwrap();
+        db.save_playback_position("v", 4000, false, true).unwrap();
+        let player = PlaybackService::new(db.clone(), AsmrOneProvider::new(db.clone()));
+        assert_eq!(player.get_snapshot().unwrap().position_ms, 4000);
+        db.save_playback_position("v", 17000, false, true).unwrap();
+        player.try_persist_current_state(false).unwrap();
+        player.shutdown().await;
+        assert_eq!(db.get_playback_position("v").unwrap(), (17000, false));
     }
 
     #[tokio::test]
@@ -6013,7 +6004,7 @@ mod subtitle_pipeline_tests {
         Mock, MockServer, ResponseTemplate,
     };
 
-    fn fixture() -> (tempfile::TempDir, PlaybackService) {
+    pub(super) fn fixture() -> (tempfile::TempDir, PlaybackService) {
         let root = tempfile::tempdir().unwrap();
         let db = Database::open_and_migrate(&root.path().join("d"), &root.path().join("c")).unwrap();
         db.with_conn(|c| {

@@ -64,11 +64,11 @@ internal fun LibraryFilterSheet(value: LibraryQuery, state: PlayerScreenState, k
         flow.collectAsStateWithLifecycle(initialValue = null).value
     }
     FilterPanel(if (value.favoritesOnly) "喜欢筛选" else "音频库筛选", section, { section = "" }, close,
-        { draft = draft.clearConditions() }, { apply(draft); close() }, count?.let { "查看 $it 部作品" } ?: "查看结果") {
-        when (section) {
+        { draft = draft.clearConditions() }, { apply(draft); close() }, count?.let { "查看 $it 部作品" } ?: "查看结果") { page ->
+        when (page) {
             "标签", "声优", "社团" -> {
-                val options by produceState(emptyList<FilterOption>(), scoped, section) {
-                    val field = section
+                val options by produceState(emptyList<FilterOption>(), scoped, page) {
+                    val field = page
                     this.value = withContext(Dispatchers.Default) {
                         scoped.flatMap { row ->
                             when (field) { "标签" -> row.tags(); "声优" -> row.voices(); else -> listOf(row.circle) }
@@ -77,14 +77,14 @@ internal fun LibraryFilterSheet(value: LibraryQuery, state: PlayerScreenState, k
                             .sortedWith(compareByDescending<FilterOption> { it.count ?: 0 }.thenBy { it.label })
                     }
                 }
-                val selected = when (section) { "标签" -> draft.tags; "声优" -> draft.voices; else -> listOf(draft.circle).filter { it.isNotBlank() } }
-                FilterPicker(section, options, selected, { name ->
-                    draft = when (section) {
+                val selected = when (page) { "标签" -> draft.tags; "声优" -> draft.voices; else -> listOf(draft.circle).filter { it.isNotBlank() } }
+                FilterPicker(page, options, selected, { name ->
+                    draft = when (page) {
                         "标签" -> draft.copy(tags = toggleName(draft.tags, name, 5))
                         "声优" -> draft.copy(voices = toggleName(draft.voices, name, 16))
                         else -> draft.copy(circle = if (draft.circle == name) "" else name)
                     }
-                }, limit = when (section) { "标签" -> 5; "声优" -> 16; else -> 1 }, common = section == "标签")
+                }, limit = when (page) { "标签" -> 5; "声优" -> 16; else -> 1 }, common = page == "标签")
             }
             "更多条件" -> FilterBody {
                 FilterChoices("来源",draft.source,listOf(LibrarySourceFilter.ALL to "全部",LibrarySourceFilter.LOCAL to "本地导入",LibrarySourceFilter.DOWNLOADED to "已下载",LibrarySourceFilter.ONLINE to "在线")){draft=draft.copy(source=it)}
@@ -126,8 +126,8 @@ internal fun OnlineFilterSheet(value: BrowseFilters, options: List<String>, coun
     var section by rememberSaveable { mutableStateOf("") }
     var excluding by rememberSaveable { mutableStateOf(false) }
     FilterPanel("发现筛选", section, { section = "" }, close, { draft = BrowseFilters() },
-        { apply(draft, draftOrder, !fixedOrder && draftAscending); close() }, "应用筛选") {
-        when (section) {
+        { apply(draft, draftOrder, !fixedOrder && draftAscending); close() }, "应用筛选") { page ->
+        when (page) {
             "标签" -> {
                 notice?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                 val candidates = remember(options, counts) { options.distinct().map { FilterOption(it, count = counts[it]) } }

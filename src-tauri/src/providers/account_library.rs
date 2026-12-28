@@ -440,7 +440,7 @@ impl AsmrOneProvider {
             }
         }
         let save_lists = selection.map_or(keep_lists, |s| !s.playlist_ids.is_empty());
-        let added = self.db.with_conn(|conn| {
+        let added = self.db.with_local_edit(|conn| {
             let tx = conn.transaction()?;
             let now = Utc::now().to_rfc3339();
             let mut added = 0;

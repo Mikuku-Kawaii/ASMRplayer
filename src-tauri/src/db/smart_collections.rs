@@ -184,6 +184,7 @@ impl Database {
                     _ => contains_all(&work.tags, std::slice::from_ref(tag)),
                 })
         });
+        self.with_conn(|conn| super::work_copies::fold_copies(conn, &mut works))?;
         Ok(works)
     }
 }

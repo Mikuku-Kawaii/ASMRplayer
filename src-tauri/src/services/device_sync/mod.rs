@@ -46,6 +46,7 @@ pub struct Status {
 }
 #[derive(Clone)]
 pub struct SyncService {
+    journal_summary: Arc<Mutex<Option<(usize, Vec<Value>)>>>,
     phase: Arc<Mutex<String>>,
     app: Arc<Mutex<Option<tauri::AppHandle>>>,
     db: Database,
@@ -54,6 +55,7 @@ pub struct SyncService {
     github_challenge: Arc<Mutex<Option<github_auth::Challenge>>>,
     github_cancel: Arc<std::sync::atomic::AtomicBool>,
     auto_attempt: Arc<std::sync::atomic::AtomicI64>,
+    changes: Arc<automatic::Schedule>,
     source:crate::providers::AsmrOneProvider,
 }
 impl SyncService {
@@ -79,6 +81,7 @@ impl SyncService {
             }
         }
         Self {
+            journal_summary: Default::default(),
             phase: Default::default(),
             db,
             source,
@@ -87,7 +90,8 @@ impl SyncService {
             run_gate: Default::default(),
             github_challenge: Default::default(),
             github_cancel: Default::default(),
-            auto_attempt: Arc::new(automatic::clock()),
+            auto_attempt: Default::default(),
+            changes: Default::default(),
         }
     }
     pub fn attach_app_handle(&self, app: tauri::AppHandle) {
@@ -121,6 +125,7 @@ impl SyncService {
             .ok_or_else(|| fail("同步或授权正在进行"))?;
         self.db
             .set_setting("device_sync_provider", &codec::to_string(&id)?)?;
+        self.changes.reset(self.auto_policy(id)?.periodic);
         self.auto_attempt
             .store(chrono::Utc::now().timestamp(), Ordering::Relaxed);
         self.status()
@@ -179,6 +184,7 @@ impl SyncService {
             self.db
                 .set_setting(&id.setting("device_sync_auto"), &codec::to_string(&policy)?)?;
         }
+        self.changes.reset(self.auto_policy(id)?.periodic);
         self.status()
     }
     pub fn logout(&self, expected: Option<ProviderId>) -> AppResult<Status> {
@@ -188,24 +194,32 @@ impl SyncService {
             .ok_or_else(|| fail("同步或授权正在进行"))?;
         let id = self.check_selected(expected)?;
         id.provider().logout(&self.entry(id)?)?;
+        self.changes.reset(false);
         self.db.set_setting(&id.setting("device_sync_resume"),"null")?;
         self.status()
     }
-    pub fn status(&self) -> AppResult<Status> {
+    // Both the shell and the settings page poll status. Only exchange_local
+    // updates the journal, so keep just its counts and actionable conflicts.
+    fn journal_summary(&self) -> AppResult<(usize, Vec<Value>)> {
+        let mut summary = self.journal_summary.lock();
+        if let Some(value) = summary.as_ref() { return Ok(value.clone()); }
         let j = self.db.with_conn(|c| catalog::read_journal(c))?;
-        let names: std::collections::BTreeMap<String, String> = self
-            .db
-            .get_setting("device_sync_names")?
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-        let conflicts = j
-            .doc
-            .records
-            .iter()
-            .filter(|(_, r)| r.len() > 1)
+        let mut conflicting = j.doc.records.iter()
+            .filter(|(key, r)| r.len() > 1 && !key.starts_with("position|"))
+            .peekable();
+        let names: std::collections::BTreeMap<String, String> = if conflicting.peek().is_some() {
+            self.db.get_setting("device_sync_names")?
+                .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+        } else { Default::default() };
+        let conflicts: Vec<Value> = conflicting
             .map(|(k, r)| json!({"key":k,"label":names.get(k.split('|').nth(1).unwrap_or("")).map(String::as_str).unwrap_or("尚未匹配的内容"),"choices":r}))
             .collect();
-
+        let value = (j.doc.records.len(), conflicts);
+        *summary = Some(value.clone());
+        Ok(value)
+    }
+    pub fn status(&self) -> AppResult<Status> {
+        let (records, conflicts) = self.journal_summary()?;
         let pending = self
             .db
             .get_setting("device_sync_pending")?
@@ -222,7 +236,7 @@ impl SyncService {
             connected,
             auto_policy: self.auto_policy(id)?,
             auto_error: self.db.get_setting(&id.setting("device_sync_auto_error"))?,
-            records: j.doc.records.len(),
+            records,
             pending,
             conflicts,
             last_sync: self.db.get_setting(&id.setting("device_sync_last"))?,
@@ -235,27 +249,46 @@ impl SyncService {
         incoming: Option<&Document>,
         resolve: Option<(&str, &str, u64)>,
     ) -> AppResult<Document> {
+        self.exchange_with_device(incoming, resolve).map(|(_, doc)| doc)
+    }
+    fn exchange_with_device(
+        &self,
+        incoming: Option<&Document>,
+        resolve: Option<(&str, &str, u64)>,
+    ) -> AppResult<(String, Document)> {
         let _guard = self.gate.lock();
         let mut catalog = catalog::Catalog::load(&self.db)?;
         let provider=self.selected()?;
-        let doc = self.db.with_conn(|c|{let tx=c.transaction()?;let mut j=catalog::read_journal(&tx)?;catalog.use_verified_keys(&j.doc);j.capture(&catalog.snapshot(&tx)?,&catalog.targets());
+        let doc = self.db.with_conn(|c| {
+            let tx = c.transaction()?;
+            let mut j = catalog::read_journal(&tx)?;
+            catalog.use_verified_keys(&j.doc);
+            let before = catalog.snapshot(&tx)?;
+            j.capture(&before, &catalog.targets());
             for (key,rows) in &mut j.doc.records { if key.starts_with("position|") { for row in rows.iter_mut().filter(|r|r.device==j.device) { row.value["deviceName"]=json!("Windows 电脑"); } } }
-            let before=catalog.snapshot(&tx)?;
             catalog.describe_likes(&tx,&mut j.doc)?;
             if let Some(doc)=incoming {j.doc.merge(doc).map_err(fail)?;}
             if let Some((key,device,seq))=resolve {let v=j.doc.records.get(key).and_then(|v|v.iter().find(|r|r.device==device && r.seq==seq)).ok_or_else(||fail("记录已变化，请重新同步后选择"))?.value.clone();j.edit(key.into(),v);}
-            j.doc.validate().map_err(fail)?;catalog.use_verified_keys(&j.doc);let selected=j.doc.selected();catalog.restore_likes(&tx,&j.doc,&selected)?;catalog.apply(&tx,&selected)?;j.baseline=catalog.snapshot(&tx)?;
+            j.doc.validate().map_err(fail)?;
+            let selected = j.doc.selected();
+            catalog.restore_likes(&tx, &j.doc, &selected)?;
+            catalog.apply(&tx, &selected, &before)?;
+            j.baseline = catalog.snapshot(&tx)?;
             let targets=catalog.targets();
             let pending=j.doc.records.keys().filter(|k|!k.starts_with("playlist|")&&!k.starts_with("worklist|")&&!targets.contains(k.split('|').nth(1).unwrap_or(""))).count()+playlist_sync::referenced(&selected).difference(&targets).count();
             for (key,value) in selected.iter().filter(|(key,_)|key.starts_with("playlist|")||key.starts_with("worklist|")){if let Some(name)=value["name"].as_str(){catalog.names.insert(key.split('|').nth(1).unwrap_or("").into(),format!("歌单 · {name}"));}}
             tx.execute("INSERT INTO app_settings(key,value_json,updated_at) VALUES('device_sync_pending',?1,'') ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",[pending.to_string()])?;
             tx.execute("INSERT INTO app_settings(key,value_json,updated_at) VALUES('device_sync_names',?1,'') ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",[codec::to_string(&catalog.names)?])?;
             if incoming.is_some() || resolve.is_some() {
-                let (details,resume)=insights::describe(&j.doc,&before,&catalog,&j.device);
+                let key = provider.setting("device_sync_resume");
+                let previous = tx.query_row("SELECT (SELECT value_json FROM app_settings WHERE key=?1)", [&key],
+                    |r| r.get::<_, Option<String>>(0))?.and_then(|s| serde_json::from_str::<Value>(&s).ok());
+                let (details,resume)=insights::describe(&j.doc,&before,&catalog,&j.device,previous.as_ref());
                 tx.execute("INSERT INTO app_settings(key,value_json,updated_at) VALUES(?1,?2,'') ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",rusqlite::params![provider.setting("device_sync_details"),codec::to_string(&details)?])?;
-                if let Some(resume)=resume {tx.execute("INSERT INTO app_settings(key,value_json,updated_at) VALUES(?1,?2,'') ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",rusqlite::params![provider.setting("device_sync_resume"),codec::to_string(&resume)?])?;}
+                tx.execute("INSERT INTO app_settings(key,value_json,updated_at) VALUES(?1,?2,'') ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",rusqlite::params![key,codec::to_string(&resume)?])?;
             }
-            catalog::save_journal(&tx,&j)?;tx.commit()?;Ok(j.doc)})?;
+            catalog::save_journal(&tx,&j)?;tx.commit()?;Ok((j.device, j.doc))})?;
+        self.journal_summary.lock().take();
         if incoming.is_some() || resolve.is_some() {
             if let Some(app) = self.app.lock().as_ref() {
                 let _ = app.emit("library:affinity", "");
@@ -265,6 +298,7 @@ impl SyncService {
     }
     pub fn resolve(&self, key: &str, device: &str, seq: u64) -> AppResult<Status> {
         self.exchange_local(None, Some((key, device, seq)))?;
+        self.db.local_change(crate::db::LocalChange::Edit);
         self.status()
     }
     pub fn run(&self, expected: Option<ProviderId>) -> AppResult<Status> {
@@ -272,20 +306,22 @@ impl SyncService {
             .run_gate
             .try_lock()
             .ok_or_else(|| fail("同步正在进行"))?;
+        self.run_locked(expected)
+    }
+    // Manual and automatic runs share the same gate and snapshot boundary.
+    fn run_locked(&self, expected: Option<ProviderId>) -> AppResult<Status> {
+        let id = self.check_selected(expected)?;
+        let batch = self.changes.take();
         let result: AppResult<()>=(|| {
         *self.phase.lock()="正在读取凭据".into();
         self.auto_attempt.store(chrono::Utc::now().timestamp(), Ordering::Relaxed);
-        let id = self.check_selected(expected)?;
         self.db
             .set_setting("device_sync_provider", &codec::to_string(&id)?)?;
         let provider = id.provider();
         let client = http::client()?;
         let access = provider.access_token(&client, &self.entry(id)?)?;
         *self.phase.lock()="正在整理本机数据".into();
-        let mut merged = self.exchange_local(None, None)?;
-        let device = self
-            .db
-            .with_conn(|c| Ok(catalog::read_journal(c)?.device))?;
+        let (device, mut merged) = self.exchange_with_device(None, None)?;
         *self.phase.lock()="正在上传与拉取".into();
         provider.exchange_sync_data(&client, &access, &device, &mut merged)?;
         *self.phase.lock()="正在应用同步数据".into();
@@ -300,7 +336,10 @@ impl SyncService {
         Ok(())
         })();
         self.phase.lock().clear();
-        if let Err(ref error)=result {if let Ok(id)=self.selected(){let _=self.db.set_setting(&id.setting("device_sync_auto_error"),&error.message);}}
+        if let Err(ref error) = result {
+            self.changes.retry(batch);
+            let _ = self.db.set_setting(&id.setting("device_sync_auto_error"), &error.message);
+        }
         result?;
         self.status()
     }

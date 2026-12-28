@@ -67,18 +67,20 @@ internal class SupabaseProvider(context: Context) : SyncProvider {
             main.post { view?.apply { removeJavascriptInterface("NativeSync"); destroy() } }
         }
     }
-    private fun save(session: JSONObject):String {
+    private fun save(session: JSONObject, email: String? = null):String {
         val encrypted=cipher.encrypt(session.getString("refreshToken"),"supabase")
-        check(prefs.edit().putString("refresh",encrypted).commit()) { "无法保存 Supabase 登录" }
+        val edit = prefs.edit().putString("refresh", encrypted)
+        if (email != null) edit.putString("label", maskedAccount(email))
+        check(edit.commit()) { "无法保存 Supabase 登录" }
         session.remove("refreshToken")
         return session.toString()
     }
     override fun login(input:LoginInput):String {
         val credentials=input as LoginInput.Email
         return save(request(JSONObject().put("action",if(credentials.signup) "signup" else "login")
-            .put("email",credentials.email).put("password",credentials.password)))
+            .put("email",credentials.email).put("password",credentials.password)), credentials.email)
     }
-    override fun getStatus()=BindingStatus(true,prefs.contains("refresh"))
+    override fun getStatus()=BindingStatus(true, prefs.contains("refresh"), prefs.getString("label", null))
     override fun logout(){ check(prefs.edit().clear().commit()) }
     override fun accessToken():String {
         val encrypted=requireNotNull(prefs.getString("refresh",null)) { "请先登录 Supabase" }

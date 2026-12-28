@@ -151,6 +151,9 @@ impl SubtitleTaskService {
                 .and_then(|att| library.load_subtitle_cues(&att.id).ok())
                 .unwrap_or_default()
         };
+        self.document_from_cues(version, cues)
+    }
+    fn document_from_cues(&self, version: &str, cues: Vec<SubtitleCueDto>) -> AppResult<SubtitleDocument> {
         if let Some(doc) = self.db.document_for_display(version, &cues)? {
             return Ok(doc);
         }
@@ -1445,7 +1448,7 @@ fn has_chinese_translation_source(doc: &SubtitleDocument) -> bool {
             .collect::<Vec<_>>(),
     )
 }
-fn has_chinese(cues: &[SubtitleCueDto]) -> bool {
+pub(super) fn has_chinese(cues: &[SubtitleCueDto]) -> bool {
     cues.iter().any(|cue| {
         cue.text
             .lines()

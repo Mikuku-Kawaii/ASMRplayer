@@ -2,10 +2,14 @@ package com.asmrplayer.android
 
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -76,6 +80,37 @@ class NavigationMotionTest {
         assertEquals(initial.top, expanded.top, 1f)
         ui.runOnIdle { home = true }
         assertEquals(initial.width, ui.onNodeWithTag("wide-mini").fetchSemanticsNode().boundsInRoot.width, 1f)
+    }
+
+    @Test fun returningFromPlayerAfterFullExitRestoresTabAndListOffset() {
+        var player by mutableStateOf(false)
+        var disposed = false
+        ui.runOnUiThread { ui.activity.setContent {
+            val pages = rememberSaveableStateHolder()
+            val destination = if (player) MotionDestination("player", 2) else MotionDestination("audio:fixture", 1)
+            RouteMotionHost(destination, Modifier.size(320.dp, 580.dp)) { page ->
+                pages.SaveableStateProvider("screen:${page.route}") {
+                    if (page.route == "player") Text("播放中") else {
+                        DisposableEffect(Unit) { onDispose { disposed = true } }
+                        var tab by rememberSaveable { mutableStateOf("介绍") }
+                        Column {
+                            Text(tab, Modifier.clickable { tab = "音轨" }.height(56.dp))
+                            if (tab == "音轨") LazyColumn {
+                                items(80) { i -> Text("第 $i 轨", Modifier.fillMaxWidth().height(64.dp)) }
+                            }
+                        }
+                    }
+                }
+            }
+        } }
+        ui.onNodeWithText("介绍").performClick()
+        ui.onNode(hasScrollToIndexAction()).performScrollToIndex(37)
+        val before = ui.onNodeWithText("第 38 轨").fetchSemanticsNode().boundsInRoot.top
+        ui.runOnIdle { player = true }
+        ui.onNodeWithText("播放中").assertIsDisplayed()
+        ui.runOnIdle { assertTrue(disposed); player = false }
+        ui.onNodeWithText("音轨").assertIsDisplayed()
+        assertEquals(before, ui.onNodeWithText("第 38 轨").fetchSemanticsNode().boundsInRoot.top, 1f)
     }
 
     @Test fun artworkTravelsThroughIntermediateBoundsAndOutgoingPageIsInaccessible() {

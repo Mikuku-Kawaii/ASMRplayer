@@ -42,7 +42,7 @@ internal fun FolderOrderSheet(versions: List<VersionDetail>, prefs: FilePreferen
         return true
     }
 
-    PlayerSheet("播放顺序", close, contentScrolls = true) {
+    DetailSheet("目录排序", close) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 ContinuationMode.entries.forEach { option ->
@@ -50,7 +50,7 @@ internal fun FolderOrderSheet(versions: List<VersionDetail>, prefs: FilePreferen
                 }
             }
             if (edits.mode != null) MotionTextButton({ edits = edits.copy(mode = null) }) {
-                Text("跟随文件偏好（${prefs.continuation.label}）")
+                Text("跟随播放偏好（${prefs.continuation.label}）")
             }
             if (mode == ContinuationMode.Off) {
                 Text("只播放当前目录。选择持续播放后可勾选目录、长按拖动排序。", Modifier.padding(vertical = 12.dp),

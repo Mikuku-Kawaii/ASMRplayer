@@ -48,14 +48,14 @@ class HttpTransport(private val debugLoopback: Boolean = false) {
         }
         error("重定向次数过多")
     }
-    suspend fun text(address: String, headers: Map<String, String> = emptyMap(), jsonBody:String?=null, followRedirects: Boolean = true): String = response(address, headers, jsonBody, followRedirects) { connection ->
+    suspend fun text(address: String, headers: Map<String, String> = emptyMap(), jsonBody:String?=null, followRedirects: Boolean = true, maxBytes: Int = 16 * 1024 * 1024): String = response(address, headers, jsonBody, followRedirects) { connection ->
         if (connection.responseCode !in 200..299) throw HttpStatusException(connection.responseCode)
         connection.inputStream.use { stream ->
             val out = ByteArrayOutputStream(); val buffer = ByteArray(8192)
             while (true) {
                 currentCoroutineContext().ensureActive()
                 val size = stream.read(buffer); if (size < 0) break
-                require(out.size() + size <= 16 * 1024 * 1024) { "响应过大" }
+                require(out.size() + size <= maxBytes) { "响应过大" }
                 out.write(buffer, 0, size)
             }
             out.toString("UTF-8")

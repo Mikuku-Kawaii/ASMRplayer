@@ -62,9 +62,14 @@ class LibraryCollections internal constructor(private val db: LibraryDatabase) {
             visible(it.rating, prefs) && matches(text.trim(), it.title, it.workTitle, it.workCode, it.bookmark.note)
         } }.flowOn(Dispatchers.Default)
 
-    suspend fun setVersionFavorite(versionId: String, favorite: Boolean) = db.withTransaction {
-        requireNotNull(db.library().version(versionId)) { "音轨版本不存在" }
-        if (dao.preference(versionId)?.favorite != favorite) dao.putPreference(VersionPreference(versionId, favorite))
+    suspend fun setVersionFavorite(versionId: String, favorite: Boolean) {
+        val changed = db.withTransaction {
+            requireNotNull(db.library().version(versionId)) { "音轨版本不存在" }
+            if (dao.preference(versionId)?.favorite == favorite) return@withTransaction false
+            dao.putPreference(VersionPreference(versionId, favorite))
+            true
+        }
+        if (changed) db.onLocalChange(LocalChange.EDIT)
     }
     private fun visibleVersions(source: Flow<List<VersionCollectionEntry>>, text: String) =
         combine(source, preferences) { rows, prefs -> rows.filter {

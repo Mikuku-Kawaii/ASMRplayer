@@ -880,7 +880,7 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
 
           {cues.length === 0 ? (
             <div className="empty-box">
-              暂无字幕。可选择字幕附件、抓取云端字幕，或点击「识别原文」从当前音轨生成。
+              暂无字幕。可选择字幕附件，或点击「识别原文」从当前音轨生成。
             </div>
           ) : (
             <>

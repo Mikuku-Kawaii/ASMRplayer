@@ -1,4 +1,5 @@
 pub mod repo;
+mod work_copies;
 pub mod smart_collections;
 pub mod bulk_library;
 pub mod bookmark_notes;
@@ -75,11 +76,22 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
     (21, "021_download_task_dismissals", include_str!("../../migrations/021_download_task_dismissals.sql")),
     (22, "022_playlists", include_str!("../../migrations/022_playlists.sql")),
     (23, "023_work_collections", include_str!("../../migrations/023_work_collections.sql")),
+    (24, "024_local_metadata", include_str!("../../migrations/024_local_metadata.sql")),
+    (25, "025_import_metadata", include_str!("../../migrations/025_import_metadata.sql")),
 ];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LocalChange {
+    Edit,
+    Position,
+}
+
+type ChangeListener = Box<dyn Fn(LocalChange) + Send + Sync>;
 
 #[derive(Clone)]
 pub struct Database {
     conn: Arc<Mutex<Connection>>,
+    local_changes: Arc<std::sync::OnceLock<ChangeListener>>,
     pub data_dir: PathBuf,
     pub cache_dir: PathBuf,
     pub log_dir: PathBuf,
@@ -165,6 +177,7 @@ impl Database {
 
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
+            local_changes: Default::default(),
             data_dir: data_dir.to_path_buf(),
             cache_dir: cache_dir.to_path_buf(),
             log_dir,
@@ -298,6 +311,27 @@ impl Database {
         f(&mut guard)
     }
 
+    pub(crate) fn listen_to_local_changes(&self, listener: ChangeListener) {
+        let _ = self.local_changes.set(listener);
+    }
+
+    pub(crate) fn local_change(&self, change: LocalChange) {
+        if let Some(notify) = self.local_changes.get() {
+            notify(change);
+        }
+    }
+
+    // Only user edits use this path. Applying incoming snapshots uses with_conn
+    // directly so a download never schedules an upload back to the same store.
+    pub(crate) fn with_local_edit<T>(
+        &self,
+        edit: impl FnOnce(&mut Connection) -> AppResult<T>,
+    ) -> AppResult<T> {
+        let result = self.with_conn(edit)?;
+        self.local_change(LocalChange::Edit);
+        Ok(result)
+    }
+
     /// Appends a sanitized log entry with simple 2 MB file rotation (T107).
     pub fn append_log(&self, level: &str, message: &str) {
         let clean = redact_sensitive(message);
@@ -335,6 +369,33 @@ impl Database {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn v24_import_restores_matching_cover_url_without_rewriting_local_artwork() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("v24.db");
+        let mut conn = Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE _schema_migrations(version INTEGER PRIMARY KEY,name TEXT NOT NULL,applied_at TEXT NOT NULL);").unwrap();
+        for (version, name, sql) in MIGRATIONS.iter().filter(|(v, _, _)| *v <= 24) {
+            conn.execute_batch(sql).unwrap();
+            conn.execute("INSERT INTO _schema_migrations VALUES(?1,?2,'now')", params![version,name]).unwrap();
+        }
+        conn.execute_batch(r#"
+            INSERT INTO app_settings VALUES('api_base_url','https://example.invalid/','now');
+            INSERT INTO library_roots(id,absolute_path,display_name,created_at) VALUES('root','/music','Music','now');
+            INSERT INTO works(id,title,rj_code,cover_ref,created_at,updated_at) VALUES
+              ('synced','已同步','RJ01705068','C:\cache\covers\asmr_1705068.jpg','now','now'),
+              ('custom','手动选择','RJ01705069','C:\folder\cover.jpg','now','now'),
+              ('other','另一版本','RJ01705070','/cache/covers/asmr_1705068.jpg','now','now');
+            INSERT INTO library_entries(root_id,relative_work_path,work_id,last_seen_at)
+              SELECT 'root',id,id,'now' FROM works;
+        "#).unwrap();
+        Database::run_migrations(&mut conn, &path, true).unwrap();
+        let url: String = conn.query_row("SELECT metadata_cover_url FROM synced_imports i JOIN works w ON w.id=i.id WHERE i.id='synced'", [], |r| r.get(0)).unwrap();
+        assert_eq!(url, "https://example.invalid/api/cover/1705068.jpg?type=main");
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM works WHERE metadata_cover_url IS NOT NULL", [], |r| r.get::<_,i64>(0)).unwrap(), 1);
+        assert_eq!(Database::run_migrations(&mut conn, &path, true).unwrap(), 0);
+    }
 
     #[test]
     fn attachment_download_upgrade_preserves_existing_audio_tasks() {

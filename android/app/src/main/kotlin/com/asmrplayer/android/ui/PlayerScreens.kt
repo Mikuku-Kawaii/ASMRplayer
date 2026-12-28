@@ -21,6 +21,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.input.pointer.pointerInput
@@ -65,13 +66,13 @@ internal fun EmptyContent(title:String,detail:String,glyph:Glyph) {
 }
 
 @Composable
-internal fun AudioArtwork(modifier:Modifier=Modifier,uri:String?=null,contentScale:ContentScale=ContentScale.Crop,highResolution:Boolean=false,workId:String?=null, shape: androidx.compose.ui.graphics.Shape = RoundedCornerShape(18.dp)) {
+internal fun AudioArtwork(modifier:Modifier=Modifier,uri:String?=null,contentScale:ContentScale=ContentScale.Crop,highResolution:Boolean=false,workId:String?=null, shape: androidx.compose.ui.graphics.Shape = RoundedCornerShape(18.dp), source: ArtworkState? = null) {
     val colors=MaterialTheme.colorScheme
     val backdrop = remember(colors) { Brush.linearGradient(listOf(colors.primaryContainer,colors.surfaceContainer,colors.primary.copy(alpha=.18f))) }
     CardWidth(modifier.clip(shape).background(backdrop)) { maxWidth, maxHeight ->
         Box(Modifier.fillMaxSize(), contentAlignment=Alignment.Center) {
             val pixels = with(androidx.compose.ui.platform.LocalDensity.current) { maxWidth.toPx() }
-            val loaded = rememberArtwork(uri, highResolution, workId, thumbnailEdge = if (pixels <= 384) 384 else 768)
+            val loaded = source ?: rememberArtwork(uri, highResolution, workId, thumbnailEdge = if (pixels <= 384) 384 else 768)
             val artwork = loaded.image
             val loading = loaded.loading
             val showLabel = maxWidth >= 100.dp && maxHeight >= 80.dp
@@ -99,15 +100,15 @@ private val miniTitleGap = 10.dp
 @UnstableApi
 @Composable
 internal fun MiniPlayer(source: GlassBackdrop, state: PlayerScreenState, model: PlayerViewModel,
-    open: () -> Unit, modifier: Modifier = Modifier) {
+    open: () -> Unit, modifier: Modifier = Modifier, detail: Boolean = false) {
     val position by model.positionMs.collectAsStateWithLifecycle()
-    MiniPlayerDock(source, state, position, open, model::togglePlayback, model::next, model::seek, modifier)
+    MiniPlayerDock(source, state, position, open, model::togglePlayback, model::next, model::seek, modifier, detail)
 }
 
 @Composable
 internal fun MiniPlayerDock(source: GlassBackdrop, state: PlayerScreenState, position: Long,
     open: () -> Unit, playPause: () -> Unit, next: () -> Unit, seek: (Long) -> Unit,
-    modifier: Modifier = Modifier) {
+    modifier: Modifier = Modifier, detail: Boolean = false) {
     val duration = state.duration
     val target = if (duration > 0) (position.toDouble() / duration).coerceIn(0.0, 1.0).toFloat() else 0f
     val canSeek = state.connected && duration > 0 && (state.seekable || state.canPrepareSeek)
@@ -144,7 +145,7 @@ internal fun MiniPlayerDock(source: GlassBackdrop, state: PlayerScreenState, pos
                     else { commit(positionAt(fraction)); true }
                 }
             }, baseTint = colors.surfaceContainerHigh) {
-            Canvas(Modifier.matchParentSize()) {
+            Canvas(Modifier.matchParentSize().graphicsLayer()) {
                 drawRect(fill, size = Size(size.width * (preview ?: progress.value), size.height))
             }
             Row(
@@ -160,17 +161,19 @@ internal fun MiniPlayerDock(source: GlassBackdrop, state: PlayerScreenState, pos
                     horizontalArrangement = Arrangement.spacedBy(miniTitleGap)
                 ) {
                     AudioArtwork(Modifier.size(miniCoverSize), currentCover(state),
-                        workId = state.currentWork?.takeIf { visibleRating(it.rating, state) }?.id)
+                        workId = state.currentWork?.takeIf { visibleRating(it.rating, state) }?.id,
+                        shape = if (detail) androidx.compose.foundation.shape.CircleShape else RoundedCornerShape(18.dp))
                     Column(Modifier.weight(1f)) {
-                        Text(displayTitle(state), maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleSmall)
+                        Text(displayTitle(state), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            style = if (detail) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleSmall)
                         Text("${playbackLabel(state)} · ${time(preview?.let(::positionAt) ?: position)}",
-                            maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis, style = if (detail) MaterialTheme.typography.labelLarge else MaterialTheme.typography.labelSmall,
                             color = colors.onSurfaceVariant)
                     }
                 }
                 DockButton(if (state.playRequested) Glyph.Pause else Glyph.Play, if (state.playRequested) "暂停" else "播放",
-                    state.lowEffects, state.connected, playPause)
-                DockButton(Glyph.Next, "下一轨", state.lowEffects, state.canNext, next)
+                    state.lowEffects, state.connected, playPause, filled = detail)
+                DockButton(Glyph.Next, "下一轨", state.lowEffects, state.canNext, next, filled = detail)
             }
         }
     }

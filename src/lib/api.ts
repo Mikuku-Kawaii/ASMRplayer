@@ -78,6 +78,7 @@ export interface ProviderTag {
 }
 
 export interface WorkSummary {
+  onlineCopy?: { id: string; resume: boolean; favorite: boolean; downloaded: boolean };
   hasRecognizedSubtitle?: boolean;
   nsfw?: boolean;
   hasSubtitle?: boolean;
@@ -196,7 +197,14 @@ export interface DirectoryGroupOption {
   formats: string[];
 }
 
+export interface SubtitleFetchResult {
+  detail: WorkDetailDto;
+  message: string;
+}
+
 export interface WorkDetailDto {
+  authors?: string;
+  metadataProvider?: string;
   hasRecognizedSubtitle?: boolean;
   nsfw?: boolean;
   hasSubtitle?: boolean;
@@ -484,6 +492,7 @@ export interface DspStateDto {
 export interface PlaybackSnapshot {
   eventSeq: number;
   sessionGeneration: number;
+  fetchingSubtitles?: boolean;
   state: "idle" | "resolving" | "loading" | "playing" | "paused" | "buffering" | "ended" | "error";
   currentQueueItemId?: string | null;
   currentWorkId?: string | null;

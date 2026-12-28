@@ -9,6 +9,8 @@ import com.asmrplayer.android.library.LibraryIndex
 import com.asmrplayer.android.online.AsmrOneProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -28,14 +30,59 @@ data class BilingualSubtitles(val preference: SubtitlePreference, val original: 
 
 class SubtitleRepository(private val context: Context, private val db: LibraryDatabase, private val provider: AsmrOneProvider? = null) {
     private val dao = db.library()
-    fun sources(versionId: String) = dao.observeSubtitles(versionId)
+    internal val packs = SubtitlePacks(context)
+    internal suspend fun code(versionId: String): String? {
+        val version = dao.version(versionId) ?: return null
+        val work = dao.work(version.workId) ?: return null
+        return packCode(work.code) ?: packCode(work.title) ?: packCode(work.relativePath) ?: packCode(version.title)
+    }
+
+    internal suspend fun packTarget(versionId: String): PackTrack {
+        val version = requireNotNull(dao.version(versionId))
+        val count = dao.observeVersions(version.workId).first().distinctBy { SubtitleMatcher.stem(it.title) }.size
+        return PackTrack(version.title, version.groupPath, count)
+    }
+
+    /** Only update subtitle assets. A local work keeps its tracks, downloads and metadata. */
+    internal suspend fun refreshOnlineSources(versionId: String, force: Boolean): Int? {
+        if (!force && !packs.enabled.value) return null
+        val online = provider ?: return null
+        val workId = dao.version(versionId)?.workId ?: return null
+        val input = dao.remote(versionId)?.sourceWorkId?.takeIf { it.isNotBlank() }
+            ?: db.metadata().forWork(workId)?.sourceId?.takeIf { it.isNotBlank() }
+            ?: code(versionId) ?: return null
+        val account = online.account.state.value
+        val base = account.apiBase
+        val id = online.resolveWorkInput(input, base).id
+        val files = online.tree(base, id).filter { it.kind == "subtitle" }
+        db.withTransaction {
+            check(online.account.state.value == account && dao.version(versionId)?.workId == workId)
+            if (!force && !packs.enabled.value) return@withTransaction
+            for (file in files) {
+                val assetId = LibraryIndex.id(workId, "asset", file.id, file.path)
+                val asset = RemoteAsset(assetId, workId, base, id, file.id, file.path, file.kind, file.format, file.bytes)
+                if (dao.remoteAsset(assetId) != asset) dao.putRemoteAsset(asset)
+            }
+        }
+        return files.size
+    }
+
+    fun sources(versionId: String) = combine(dao.observeSubtitles(versionId).distinctUntilChanged(), packs.enabled, packs.changes) { existing, _, _ ->
+        val code = code(versionId) ?: return@combine existing
+        existing + withContext(Dispatchers.IO) { packs.sources(versionId, code) }
+    }
     fun preference(versionId: String) = dao.observeSubtitlePreference(versionId)
+    internal suspend fun explicitlyHidden(versionId: String) =
+        dao.subtitlePreference(versionId)?.let { it.originalId == null && it.translationId == null } == true
 
     suspend fun select(value: SubtitlePreference) {
         requireNotNull(dao.version(value.versionId))
         require(value.offsetMs in -600_000L..600_000L && value.translationOffsetMs in -600_000L..600_000L)
+        val available = sources(value.versionId).first()
+        val previous = dao.subtitlePreference(value.versionId)
         listOfNotNull(value.originalId, value.translationId).forEach { id ->
-            require(dao.subtitle(id)?.versionId == value.versionId) { "字幕属于另一音轨版本" }
+            val retained = id.startsWith("pack-") && (id == previous?.originalId || id == previous?.translationId)
+            require(retained || available.any { it.id == id }) { "字幕属于另一音轨版本" }
         }
         dao.putSubtitlePreference(value)
     }
@@ -58,39 +105,59 @@ class SubtitleRepository(private val context: Context, private val db: LibraryDa
 
     suspend fun load(versionId: String, allowPartial: Boolean = false): BilingualSubtitles {
         discover(versionId)
-        val saved = dao.subtitlePreference(versionId)
+        val sources = sources(versionId).first()
+        fun missingPack(id: String?) = id?.startsWith("pack-") == true && sources.none { it.id == id }
+        val stored = dao.subtitlePreference(versionId)
+        val saved = stored?.let { pref ->
+            pref.copy(originalId = pref.originalId?.takeUnless(::missingPack),
+                translationId = pref.translationId?.takeUnless(::missingPack))
+                .takeUnless { missingPack(pref.originalId) && it.translationId == null }
+        }
         // A stored null is the user's explicit "不显示" choice, not an invitation to auto-select.
         if (saved == null) {
             val version = requireNotNull(dao.version(versionId))
-            val sources = dao.observeSubtitles(versionId).first().filter { it.available }
             val total = dao.observeVersions(version.workId).first().distinctBy { SubtitleMatcher.stem(it.title) }.size
             var failure: Exception? = null
-            val ranked = sources.map { source -> source to (if (source.manual) 2000 else
-                SubtitleMatcher.score(source.relativePath, version.title, version.groupPath, total, sources.size) +
-                    if (source.uri.startsWith("asmr-subtitle:")) 0 else 25) }.sortedByDescending { it.second }
+            val fallback = stored?.copy(originalId = null, translationId = null) ?: SubtitlePreference(versionId)
+            val available = sources.filter { it.available }
+            val counts = available.groupingBy { if (it.isPack) it.uri else "" }.eachCount()
+            val ranked = available.mapNotNull { source ->
+                val count = counts.getValue(if (source.isPack) source.uri else "")
+                val score = SubtitleMatcher.score(source.relativePath, version.title, version.groupPath, total, count)
+                // Unmatched entries remain available for manual selection only.
+                if (source.isPack && score == 0) return@mapNotNull null
+                val tier = when {
+                    source.manual -> -2
+                    source.isPack -> packTier(source.uri.substringAfter(':').substringBefore(':'))
+                    !source.uri.startsWith("asmr-subtitle:") -> -1
+                    else -> onlineTier(source.relativePath)
+                }
+                Triple(source, tier, score)
+            }.sortedWith(compareBy({ it.second }, { -it.third }))
             suspend fun automatic(): BilingualSubtitles {
                 for ((source, _) in ranked) {
                     try {
                         val timeline = read(source)
+                        if (timeline.cues.isEmpty()) continue
                         // Keep automatic defaults ephemeral so a later better/local attachment can win.
-                        return BilingualSubtitles(SubtitlePreference(versionId, originalId = source.id), timeline, null)
+                        return BilingualSubtitles(fallback.copy(originalId = source.id), timeline, null)
                     } catch (e: CancellationException) { throw e }
                     catch (e: Exception) { failure = e }
                 }
                 failure?.let {
                     if (!allowPartial) throw it
-                    return BilingualSubtitles(SubtitlePreference(versionId), null, null, "匹配到的原文字幕无法读取。请重试或重新选择文件。")
+                    return BilingualSubtitles(fallback, null, null, "匹配到的原文字幕无法读取。请重试或重新选择文件。")
                 }
-                return BilingualSubtitles(SubtitlePreference(versionId), null, null)
+                return BilingualSubtitles(fallback, null, null)
             }
             return if (!allowPartial) automatic() else withTimeoutOrNull(DISPLAY_TIMEOUT_MS) { automatic() }
-                ?: BilingualSubtitles(SubtitlePreference(versionId), null, null, "原文字幕读取超时。请检查来源连接后重试。")
+                ?: BilingualSubtitles(fallback, null, null, "原文字幕读取超时。请检查来源连接后重试。")
         }
         val pref = saved
         suspend fun timeline(id: String?): Pair<SubtitleTimeline?, String?> = try {
             if (id == null) null to null
-            else if (!allowPartial) read(requireNotNull(dao.subtitle(id))) to null
-            else withTimeoutOrNull(DISPLAY_TIMEOUT_MS) { read(requireNotNull(dao.subtitle(id))) to null }
+            else if (!allowPartial) read(sources.first { it.id == id }) to null
+            else withTimeoutOrNull(DISPLAY_TIMEOUT_MS) { read(sources.first { it.id == id }) to null }
                 ?: (null to "字幕读取超时。请检查来源连接后重试。")
         } catch (e: CancellationException) { throw e }
         catch (e: Exception) {
@@ -107,7 +174,7 @@ class SubtitleRepository(private val context: Context, private val db: LibraryDa
         val id = if (translation) pref.translationId else pref.originalId
         // An automatic original has no saved selection: rank candidates again.
         if (id == null) return load(pref.versionId, allowPartial = true)
-        val timeline = try { withTimeoutOrNull(DISPLAY_TIMEOUT_MS) { read(requireNotNull(dao.subtitle(id))) } ?: return previous }
+        val timeline = try { withTimeoutOrNull(DISPLAY_TIMEOUT_MS) { read(sources(pref.versionId).first().first { it.id == id }) } ?: return previous }
         catch (e: CancellationException) { throw e }
         catch (_: Exception) { return previous }
         return if (translation) previous.copy(translation = timeline, translationError = null)
@@ -171,6 +238,7 @@ class SubtitleRepository(private val context: Context, private val db: LibraryDa
     }
 
     suspend fun read(source: SubtitleSource): SubtitleTimeline = withContext(Dispatchers.IO) {
+        if (source.isPack) return@withContext packs.read(source)
         if (source.uri.startsWith("asmr-subtitle://")) {
             check(source.available) { "字幕附件已移除，请刷新作品" }
             val asset = requireNotNull(dao.remoteAsset(source.uri.substringAfter("asmr-subtitle://")))

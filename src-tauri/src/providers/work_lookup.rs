@@ -87,6 +87,9 @@ impl AsmrOneProvider {
 
     pub(super) async fn fetch_work_info(&self, lookup: &WorkLookup) -> AppResult<ProviderWork> {
         let body = self.work_info_body(&lookup.id).await?;
+        if matches!(body.trim(), "" | "null" | "{}" | "[]") {
+            return Err(AppError::new(ErrorCode::SourceNotFound, "来源未找到该作品"));
+        }
         let work = parse_work_info_json(&body)?;
         if work.source_work_id != lookup.id || !lookup.matches_code(work.rj_code.as_deref()) {
             return Err(AppError::new(

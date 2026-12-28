@@ -6,7 +6,25 @@ import org.json.JSONArray
 internal object SyncProtocol {
     const val LIMIT = 16 * 1024 * 1024
     fun empty() = JSONObject().put("schema", 1).put("records", JSONObject())
-    fun hex(bytes: ByteArray) = bytes.joinToString("") { "%02x".format(it.toInt() and 255) }
+    private const val HEX = "0123456789abcdef"
+    private val recordKinds = setOf("work", "library", "track", "position", "bookmark", "playlist", "worklist")
+    private val targetPattern = Regex("[0-9a-f]{64}")
+    fun hex(bytes: ByteArray) = buildString(bytes.size * 2) {
+        for (byte in bytes) {
+            val n = byte.toInt() and 255
+            append(HEX[n ushr 4])
+            append(HEX[n and 15])
+        }
+    }
+    private val revisionOrder = compareBy<JSONObject> { it.getLong("clock") }
+        .thenBy { it.getString("device") }.thenBy { it.getLong("seq") }
+    // Preserve causal siblings until the next edit can supersede them all.
+    // Concurrent positions use actual listening time on both platforms.
+    private val positionOrder = compareBy<JSONObject> { it.getJSONObject("value").getLong("updatedMs") }
+        .thenBy { it.getJSONObject("value").getBoolean("completed") }
+        .thenBy { it.getJSONObject("value").getLong("positionMs") }.then(revisionOrder)
+    fun samePosition(a: JSONObject, b: JSONObject) =
+        a.getLong("positionMs") == b.getLong("positionMs") && a.getBoolean("completed") == b.getBoolean("completed")
     fun rows(array: JSONArray) = (0 until array.length()).map(array::getJSONObject)
     fun wire(doc: JSONObject):JSONObject {
         val wire=JSONObject().put("schema",doc.getInt("schema"))
@@ -27,6 +45,11 @@ internal object SyncProtocol {
             for(key in extra.keys()){require(key.startsWith(kind)){"同步扩展记录无效"};records.put(key,extra.get(key))}
             doc.remove(field)
         }
+        // Older journals ordered all siblings by logical clock.
+        for (key in records.keys()) if (key.startsWith("position|")) {
+            val array = records.getJSONArray(key)
+            if (array.length() > 1) records.put(key, JSONArray(rows(array).sortedWith(positionOrder)))
+        }
         return doc
     }
     fun validate(doc: JSONObject) {
@@ -38,8 +61,9 @@ internal object SyncProtocol {
         require(records.length() <= 100000)
         records.keys().forEach { key ->
             val p = key.split('|'); val rows = records.getJSONArray(key)
-            require(p.size == 3 && p[0] in listOf("work", "library", "track", "position", "bookmark", "playlist", "worklist") && p[1].matches(Regex("[0-9a-f]{64}")) && p[2].length <= 128 && rows.length() in 1..100)
-            rows(rows).forEach { r ->
+            require(p.size == 3 && p[0] in recordKinds && targetPattern.matches(p[1]) && p[2].length <= 128 && rows.length() in 1..100)
+            for (i in 0 until rows.length()) {
+                val r = rows.getJSONObject(i)
                 require(r.getString("device").length in 1..64 && r.getLong("seq") in 1..1_000_000_000_000 && r.getLong("clock") in 0..1_000_000_000_000)
                 val ctx = r.getJSONObject("context"); require(ctx.length() <= 1000)
                 ctx.keys().forEach { require(ctx.getLong(it) in 0..1_000_000_000_000) }
@@ -95,7 +119,7 @@ internal object SyncProtocol {
             val all = rows(target.optJSONArray(key) ?: JSONArray()).toMutableList()
             rows(source.getJSONArray(key)).forEach { r -> if (all.none { it.getString("device") == r.getString("device") && it.getLong("seq") == r.getLong("seq") }) all.add(r) }
             val live = all.filter { r -> all.none { it.getJSONObject("context").optLong(r.getString("device")) >= r.getLong("seq") } }
-                .sortedWith(compareBy<JSONObject> { it.getLong("clock") }.thenBy { it.getString("device") }.thenBy { it.getLong("seq") })
+                .sortedWith(if (key.startsWith("position|")) positionOrder else revisionOrder)
             target.put(key, JSONArray(live))
         }; validate(local)
     }
@@ -115,14 +139,30 @@ internal object SyncProtocol {
         val baseline = j.getJSONObject("baseline")
         val changes = mutableListOf<Pair<String, Any>>()
         current.keys().forEach { key -> val v = current.get(key)
+            if (key.startsWith("position|") && v is JSONObject) {
+                val previous = baseline.optJSONObject(key)
+                if (previous != null && samePosition(previous, v)) return@forEach
+                if (previous == null) {
+                    val known = j.getJSONObject("doc").getJSONObject("records").optJSONArray(key)
+                    if (known != null && known.getJSONObject(known.length() - 1).getJSONObject("value")
+                            .getLong("updatedMs") >= v.getLong("updatedMs")) return@forEach
+                }
+            }
             if (baseline.opt(key)?.toString() != v.toString() && (baseline.has(key) || v != false)) changes.add(key to v)
         }
         baseline.keys().forEach { key -> if (!current.has(key) && (key.startsWith("worklist|") || key.startsWith("playlist|") || (key.startsWith("bookmark|") && key.split('|')[1] in targets))) changes.add(key to JSONObject.NULL) }
+        if (changes.isEmpty()) {
+            j.put("baseline", current)
+            return
+        }
         val doc = j.getJSONObject("doc"); val context = vector(doc); val device = j.getString("device"); val records = doc.getJSONObject("records"); var clock = 0L
         records.keys().forEach { key -> rows(records.getJSONArray(key)).forEach { clock = maxOf(clock, it.getLong("clock")) } }
         changes.forEach { (key, value) ->
             val seq = context.optLong(device) + 1; clock++
-            records.put(key, JSONArray().put(JSONObject().put("device", device).put("seq", seq).put("clock", clock).put("context", JSONObject(context.toString())).put("value", value)))
+            // Vector entries are numbers. Snapshot them before advancing the device sequence.
+            val prior = JSONObject()
+            for (id in context.keys()) prior.put(id, context.getLong(id))
+            records.put(key, JSONArray().put(JSONObject().put("device", device).put("seq", seq).put("clock", clock).put("context", prior).put("value", value)))
             context.put(device, seq)
         }
         j.put("baseline", current)

@@ -74,8 +74,10 @@ internal fun FusedCoverArtwork(image: ImageBitmap, lowEffects: Boolean, contentS
             softened?.let {
                 Image(it,null,Modifier.fillMaxSize(),contentScale=contentScale,alignment=Alignment.TopCenter)
             }
-            Image(image,null,Modifier.fillMaxSize().graphicsLayer { compositingStrategy=CompositingStrategy.Offscreen }
-                .drawWithContent { drawContent(); if(softened!=null)drawRect(sharpFade,blendMode=BlendMode.DstIn) },
+            val mask = if (softened == null) Modifier else Modifier
+                .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+                .drawWithContent { drawContent(); drawRect(sharpFade, blendMode = BlendMode.DstIn) }
+            Image(image,null,Modifier.fillMaxSize().then(mask),
                 contentScale=contentScale,alignment=Alignment.TopCenter)
         }
     }
@@ -89,31 +91,15 @@ private fun coverFade(topEnd: Float, bottomStart: Float): Brush = Brush.vertical
         position to Color.White.copy(alpha=distance*distance*(3f-2f*distance))
     }.toTypedArray())
 
-private fun blurCover(image: ImageBitmap, longestEdge: Int = 192, radius: Int = 6): ImageBitmap {
+internal fun blurCover(image: ImageBitmap, longestEdge: Int = 192, radius: Int = 6): ImageBitmap {
     val ratio = minOf(1f, longestEdge.toFloat() / maxOf(image.width, image.height))
     val width = (image.width * ratio).roundToInt().coerceAtLeast(1)
     val height = (image.height * ratio).roundToInt().coerceAtLeast(1)
     val small = Bitmap.createScaledBitmap(image.asAndroidBitmap(), width, height, true)
-    var pixels = IntArray(width * height)
-    var output = IntArray(pixels.size)
+    val pixels = IntArray(width * height)
     small.getPixels(pixels, 0, width, 0, 0, width, height)
     if (small !== image.asAndroidBitmap()) small.recycle()
-    // Three separable box passes approximate a Gaussian on this bounded thumbnail.
-    repeat(6) { pass ->
-        val horizontal = pass % 2 == 0
-        for (y in 0 until height) for (x in 0 until width) {
-            var a=0; var r=0; var g=0; var b=0
-            for (delta in -radius..radius) {
-                val xx = if(horizontal) (x+delta).coerceIn(0,width-1) else x
-                val yy = if(horizontal) y else (y+delta).coerceIn(0,height-1)
-                val pixel = pixels[yy*width+xx]
-                a += pixel ushr 24; r += (pixel ushr 16) and 255
-                g += (pixel ushr 8) and 255; b += pixel and 255
-            }
-            val samples=radius*2+1
-            output[y*width+x] = ((a/samples) shl 24) or ((r/samples) shl 16) or ((g/samples) shl 8) or (b/samples)
-        }
-        val old = pixels; pixels = output; output = old
-    }
-    return Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888).asImageBitmap()
+    blurCoverPixels(pixels, width, height, radius)
+    return Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888)
+        .apply { prepareToDraw() }.asImageBitmap()
 }

@@ -39,6 +39,7 @@ pub mod speech_sounds;
 pub mod python_asr;
 pub mod subtitle_sync;
 pub mod subtitle_preferences;
+pub mod subtitle_packs;
 pub mod device_sync;
 
 pub mod immersion;

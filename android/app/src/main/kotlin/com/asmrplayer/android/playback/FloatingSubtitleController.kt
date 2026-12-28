@@ -22,7 +22,8 @@ internal class FloatingSubtitleController(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val settings = backend.floatingSubtitles
     private val window = FloatingSubtitleWindow(context, settings)
-    private val playing = MutableStateFlow(playingVersion())
+    private data class Playback(val version: String?, val playing: Boolean, val paused: Boolean)
+    private val playback = MutableStateFlow(snapshot())
     private val keyguard = context.getSystemService(KeyguardManager::class.java)
     private val power = context.getSystemService(PowerManager::class.java)
     private val unlocked = MutableStateFlow(screenVisible())
@@ -40,8 +41,9 @@ internal class FloatingSubtitleController(
             addAction(Intent.ACTION_USER_PRESENT)
         }, ContextCompat.RECEIVER_NOT_EXPORTED)
         scope.launch {
-            combine(settings.enabled, settings.foreground, playing, unlocked) { enabled, foreground, version, visible ->
-                version.takeIf { enabled && !foreground && visible }
+            combine(settings.enabled, settings.foreground, playback, unlocked, settings.options) {
+                    enabled, foreground, state, visible, options ->
+                state.version.takeIf { options.visible(enabled, foreground, visible, state.playing, state.paused) }
             }.distinctUntilChanged().collectLatest { version ->
                 if (version == null) return@collectLatest
                 try {
@@ -60,11 +62,14 @@ internal class FloatingSubtitleController(
         }
     }
 
-    private fun playingVersion() = player.currentMediaItem?.mediaId?.takeIf { player.isPlaying }
+    private fun snapshot() = Playback(
+        player.currentMediaItem?.mediaId, player.isPlaying,
+        !player.playWhenReady && player.playbackState == Player.STATE_READY && player.playerError == null,
+    )
     private fun screenVisible() = power.isInteractive && !keyguard.isKeyguardLocked
 
     override fun onEvents(player: Player, events: Player.Events) {
-        playing.value = playingVersion()
+        playback.value = snapshot()
     }
 
     private suspend fun observeTrack(version: String) {
@@ -92,12 +97,17 @@ internal class FloatingSubtitleController(
     }
 
     private suspend fun render(version: String, text: BilingualSubtitles) {
-        while (currentCoroutineContext().isActive && playingVersion() == version &&
-            settings.enabled.value && !settings.foreground.value && unlocked.value) {
+        // The outer collectLatest cancels this loop on mode, playback or visibility changes.
+        while (currentCoroutineContext().isActive) {
+            if (player.currentMediaItem?.mediaId != version) return
+            if (!settings.permitted()) {
+                settings.setEnabled(false, "悬浮窗权限已关闭，请重新授权。")
+                return
+            }
             val line = text.floatingLine(player.currentPosition)
             if (line.isBlank()) window.hide() else window.show(line)
             // Read the real media time again after seeks, speed changes and A–B jumps.
-            delay(120)
+            delay(if (player.isPlaying) 120L else 400L)
         }
     }
 

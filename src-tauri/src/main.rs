@@ -166,10 +166,13 @@ pub fn run() {
                         .unwrap_or(true);
                     if watch_enabled {
                         let lib_clone = bg_library.clone();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            let _ = lib_clone.poll_and_sync_watched_roots();
-                        })
-                        .await;
+                        if let Ok(Ok(reports)) = tokio::task::spawn_blocking(move ||
+                            lib_clone.poll_and_sync_watched_roots()
+                        ).await {
+                            for report in &reports {
+                                commands::enrich_import(&provider, &bg_playback, report);
+                            }
+                        }
                     }
                 }
             });
@@ -503,6 +506,7 @@ pub fn run() {
             commands::delete_bookmark,
             commands::load_subtitle_cues,
             commands::auto_match_subtitle_for_version,
+            commands::recognition::subtitle_packs,
             commands::bind_subtitle_to_version,
             commands::fetch_online_subtitles_for_work,
             commands::analyze_track_acoustics,

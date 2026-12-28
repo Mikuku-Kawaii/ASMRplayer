@@ -108,12 +108,14 @@ pub fn open_update_link(url: String) -> AppResult<()> {
 }
 
 #[tauri::command]
-pub fn list_works(
+pub async fn list_works(
     state: State<'_, AppState>,
     filter: String,
     search: Option<String>,
 ) -> AppResult<Vec<WorkSummary>> {
-    state.db.list_works(&filter, search.as_deref())
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || db.list_works(&filter, search.as_deref()))
+        .await.map_err(|e| AppError::new(ErrorCode::InternalError, e.to_string()))?
 }
 
 #[tauri::command]
@@ -269,11 +271,19 @@ pub async fn scan_and_import(
     .await
     .map_err(|e| AppError::new(ErrorCode::InternalError, e.to_string()))??;
 
-    if !report.canceled {
-        let _ = state.provider.auto_enrich_local_works().await;
-    }
+    enrich_import(&state.provider, &state.playback, &report);
 
     Ok(report)
+}
+
+pub(crate) fn enrich_import(provider: &AsmrOneProvider, playback: &PlaybackService, report: &ScanReportDto) {
+    if report.canceled || report.works_added + report.works_updated == 0 { return; }
+    let root = report.root_id.clone();
+    let provider = provider.clone();
+    let playback = playback.clone();
+    tauri::async_runtime::spawn(async move {
+        provider.auto_enrich_local_works(Some(&root), || playback.notify_affinity("")).await;
+    });
 }
 
 #[tauri::command]
@@ -700,31 +710,67 @@ pub fn bind_subtitle_to_version(
     Ok(())
 }
 
+#[derive(serde::Serialize)]
+pub struct SubtitleFetchResult {
+    detail: WorkDetailDto,
+    message: String,
+}
+
 #[tauri::command]
 pub async fn fetch_online_subtitles_for_work(
     state: State<'_, AppState>,
     work_id: String,
     rj_or_id: Option<String>,
-) -> AppResult<WorkDetailDto> {
-    let _ = state
-        .provider
-        .fetch_online_subtitles_for_work(&work_id, rj_or_id.as_deref())
-        .await?;
-    if let Ok(snap) = state.playback.get_snapshot() {
-        if snap.current_work_id.as_deref() == Some(&work_id) {
-            if let Some(ref cur_vid) = snap.current_version_id {
-                if let Ok(Some(att)) = state.library.find_best_subtitle_for_version(cur_vid) {
-                    let _ = state.provider.ensure_online_subtitle_cached(&att.id).await;
-                    if let Ok(cues) = state.library.load_subtitle_cues(&att.id) {
-                        state
-                            .playback
-                            .set_active_subtitle_cues_for_version(Some(cur_vid), cues);
-                    }
-                }
-            }
+) -> AppResult<SubtitleFetchResult> {
+    use crate::services::subtitle_packs;
+    let (generation, current, expected, _) = state.playback.subtitle_context();
+    let db = state.db.clone();
+    let work = work_id.clone();
+    let input = rj_or_id.clone();
+    let library = state.library.clone();
+    let local_work = work.clone();
+    let task = tauri::async_runtime::spawn_blocking(move || library.auto_pair_subtitles_for_work(&local_work));
+    let site = state.provider.fetch_online_subtitles_for_work(&work_id, rj_or_id.as_deref()).await;
+    let local = task.await.map_err(|_| AppError::new(ErrorCode::InternalError, "扫描字幕失败"))?;
+    let packs = tauri::async_runtime::spawn_blocking(move || subtitle_packs::fetch_work(&db, &work, input.as_deref()))
+        .await.map_err(|_| AppError::new(ErrorCode::InternalError, "抓取字幕包失败"))?;
+    let detail = state.db.get_work_detail(&work_id)?;
+    let local = match local {
+        Ok(_) => {
+            let count = detail.attachments.iter().filter(|a| a.attachment_type == "subtitle"
+                && a.remote_file_id.is_none() && a.availability == "available").count();
+            format!("本地 {count} 个文件")
+        }
+        Err(_) => "本地扫描失败".into(),
+    };
+    let site = match site {
+        Ok(n) => format!("ASMR.one {n} 个文件"),
+        Err(e) if matches!(e.code, ErrorCode::InvalidInput) => "ASMR.one 缺少有效编号".into(),
+        Err(_) => "ASMR.one 抓取失败".into(),
+    };
+    let packs = match packs {
+        Ok(Some(r)) => format!("可用字幕包 {} 个{}", r.count, if r.verification { " · YAAS 需要验证，可手动导入 ZIP" } else { "" }),
+        Ok(None) => "字幕包缺少作品编号".into(),
+        Err(e) if matches!(e.code, ErrorCode::InvalidInput) => e.message,
+        Err(_) => "字幕包抓取失败".into(),
+    };
+    if let Some(version) = current.filter(|v| detail.tracks.iter().flat_map(|t| &t.versions).any(|item| item.id == *v)
+        && state.playback.current_version_for_generation(generation).as_ref() == Some(v)) {
+        let best = state.library.find_best_subtitle_for_version(&version)?;
+        let upgrade = best.as_ref().is_some_and(|item| item.id.starts_with("pack:official:")
+            || item.id.starts_with("pack:manual:") || item.id.starts_with("pack:arctic:")
+            || item.id.starts_with("pack:fenghua:"));
+        let cues = best
+            .filter(|_| expected.is_empty() || upgrade)
+            .and_then(|a| state.library.load_subtitle_cues(&a.id).ok())
+            .filter(|c| !c.is_empty())
+            .or_else(|| expected.is_empty().then(|| subtitle_packs::fallback_cues(&state.db, &version)).flatten());
+        if let Some(cues) = cues {
+            state.playback.publish_generated_subtitles(&version, generation, &expected,
+                state.db.subtitle_overlay(&version, cues));
         }
     }
-    state.db.get_work_detail(&work_id)
+    Ok(SubtitleFetchResult { detail, message: format!("{local} · {site} · {packs}") })
 }
 
 #[tauri::command]
@@ -1074,9 +1120,11 @@ pub async fn sync_watched_roots_now(
     state: State<'_, AppState>,
 ) -> AppResult<Vec<ScanReportDto>> {
     let lib = state.library.clone();
-    tokio::task::spawn_blocking(move || lib.poll_and_sync_watched_roots())
+    let reports = tokio::task::spawn_blocking(move || lib.poll_and_sync_watched_roots())
         .await
-        .map_err(|e| AppError::new(ErrorCode::InternalError, format!("目录监听同步线程失败: {}", e)))?
+        .map_err(|e| AppError::new(ErrorCode::InternalError, format!("目录监听同步线程失败: {}", e)))??;
+    for report in &reports { enrich_import(&state.provider, &state.playback, report); }
+    Ok(reports)
 }
 
 #[tauri::command]

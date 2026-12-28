@@ -388,7 +388,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     }
     try {
       const snap = await callCommand<PlaybackSnapshot>("play_work", {
-        workId: work.id,
+        workId: work.onlineCopy?.resume ? work.onlineCopy.id : work.id,
       });
       onSnapshotChange(snap);
     } catch (err) {
@@ -397,12 +397,13 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   };
 
   const handleToggleFavorite = async (
-    workId: string,
+    work: WorkSummary,
     e?: React.MouseEvent
   ) => {
     e?.stopPropagation();
     setContextMenu(null);
     try {
+      const workId = work.onlineCopy?.favorite ? work.onlineCopy.id : work.id;
       await callCommand<boolean>("toggle_favorite", { workId });
       await loadWorks();
     } catch (err) {
@@ -477,7 +478,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     }
   };
 
-  // Context Menu Action: Sync metadata & cover from asmr.one
+  // Local works can also look up DLsite by their store code.
   const handleSyncWorkMeta = async (work: WorkSummary) => {
     setContextMenu(null);
     setBusyWorkId(work.id);
@@ -501,7 +502,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     setBusyWorkId(work.id);
     try {
       await callCommand<WorkDetailDto>("delete_work_downloaded_files", {
-        workId: work.id,
+        workId: work.onlineCopy?.downloaded ? work.onlineCopy.id : work.id,
       });
       await loadWorks();
     } catch (err) {
@@ -928,7 +929,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                         <Bookmark size={17} fill={work.isCollected ? "currentColor" : "none"} />
                       </button>}
                       <button type="button" className="jacket-favorite" aria-pressed={work.isFavorite}
-                        onClick={event => void handleToggleFavorite(work.id, event)}
+                        onClick={event => void handleToggleFavorite(work, event)}
                         aria-label={work.isFavorite ? "取消喜欢" : "加入我的喜欢"} title={work.isFavorite ? "取消喜欢" : "加入我的喜欢"}>
                         <Heart size={17} fill={work.isFavorite ? "currentColor" : "none"} />
                       </button>
@@ -978,8 +979,18 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               }}
             >
               <FolderTree size={15} />
-              <span>打开作品详情</span>
+              <span>{contextWork.onlineCopy ? "打开本地导入版" : "打开作品详情"}</span>
             </button>
+            {contextWork.onlineCopy && (
+              <button type="button" className="m3-menu-item" role="menuitem" onClick={() => {
+                const id = contextWork.onlineCopy?.id;
+                setContextMenu(null);
+                if (id) onSelectWork(id);
+              }}>
+                <FolderTree size={15} />
+                <span>{contextWork.onlineCopy.downloaded ? "打开已下载版" : "打开在线版"}</span>
+              </button>
+            )}
 
             {canFilterCardDetails && contextWork.lastVersionId && contextWork.listeningStatus !== "played" &&
               <button type="button" className="m3-menu-item" role="menuitem" onClick={() => {
@@ -1014,7 +1025,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               type="button"
               className="m3-menu-item"
               role="menuitem"
-              onClick={() => void handleToggleFavorite(contextWork.id)}
+              onClick={() => void handleToggleFavorite(contextWork)}
             >
               <Heart size={15} />
               <span>
@@ -1045,13 +1056,13 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 onClick={() => void handleSyncWorkMeta(contextWork)}
               >
                 <RefreshCw size={15} />
-                <span>同步 asmr.one 标题与封面</span>
+                <span>同步作品元数据与封面</span>
               </button>
             )}
 
             <div className="m3-menu-divider" />
 
-            {contextWork.hasDownloaded && (
+            {(contextWork.hasDownloaded || contextWork.onlineCopy?.downloaded) && (
               <button
                 type="button"
                 className="m3-menu-item danger"
@@ -1076,7 +1087,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               }}
             >
               <Trash2 size={15} />
-              <span>移除作品记录…</span>
+              <span>{contextWork.onlineCopy ? "移除本地导入记录…" : "移除作品记录…"}</span>
             </button>
         </>}
       </BulkOrganizer>

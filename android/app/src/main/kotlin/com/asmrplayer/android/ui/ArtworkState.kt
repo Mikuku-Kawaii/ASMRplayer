@@ -14,14 +14,15 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-internal data class ArtworkState(val image: ImageBitmap? = null, val scene: Color? = null, val loading: Boolean = false)
+internal data class ArtworkState(val image: ImageBitmap? = null, val scene: Color? = null,
+    val loading: Boolean = false, val softPreview: ImageBitmap? = null)
 
 private val sceneColors = WeakHashMap<Bitmap, Color>()
 
 /** Warm results are visible during composition. Disk reads, original selection and sampling stay on IO. */
 @Composable
 internal fun rememberArtwork(uri: String?, highResolution: Boolean = false, workId: String? = null,
-    fullscreen: Boolean = false, thumbnailEdge: Int = 384): ArtworkState {
+    fullscreen: Boolean = false, thumbnailEdge: Int = 384, progressive: Boolean = false): ArtworkState {
     val context = LocalContext.current.applicationContext
     val width = LocalConfiguration.current.screenWidthDp * LocalDensity.current.density
     val edge = when {
@@ -31,21 +32,32 @@ internal fun rememberArtwork(uri: String?, highResolution: Boolean = false, work
     }
     if (uri == null && workId == null) return ArtworkState()
     val request = CoverArtwork.request(context, uri, workId, edge)
-    return key(request) {
+    return key(request, progressive) {
         val exact = remember(request) { CoverArtwork.peek(request) }
         val warm = remember(request) { exact ?: CoverArtwork.preview(request) }
         val initial = remember(warm) {
             ArtworkState(warm?.asImageBitmap(), warm?.let { synchronized(sceneColors) { sceneColors[it] } }, warm == null && !CoverArtwork.recentlyFailed(request))
         }
+        val preview = progressive && exact == null
         if (exact != null && (!highResolution || initial.scene != null)) initial else {
-            val result by produceState(initial, request) {
+            val result by produceState(if (preview) ArtworkState(loading = true) else initial, request) {
                 value = withContext(Dispatchers.IO) {
                     try {
-                        val bitmap = CoverArtwork.best(context, request) ?: return@withContext initial.copy(loading = false)
+                        var soft: ImageBitmap? = null
+                        fun showPreview(bitmap: Bitmap) {
+                            if (!preview || soft != null) return
+                            soft = blurCover(bitmap.asImageBitmap(), longestEdge = 192, radius = 4)
+                            value = ArtworkState(loading = true, softPreview = soft)
+                        }
+                        if (preview && warm != null) showPreview(warm)
+                        val bitmap = CoverArtwork.best(context, request, if (preview && warm == null) ::showPreview else null)
+                            ?: return@withContext initial.copy(loading = false)
+                        // A concurrent cache hit can skip candidate selection altogether.
+                        showPreview(bitmap)
                         val scene = if (!highResolution) null else synchronized(sceneColors) { sceneColors[bitmap] } ?: coverSceneColor(bitmap).also {
                             synchronized(sceneColors) { sceneColors[bitmap] = it }
                         }
-                        ArtworkState(bitmap.asImageBitmap(), scene)
+                        ArtworkState(bitmap.asImageBitmap(), scene, softPreview = soft)
                     } catch (e: CancellationException) { throw e }
                     catch (_: Exception) { initial.copy(loading = false) }
                 }

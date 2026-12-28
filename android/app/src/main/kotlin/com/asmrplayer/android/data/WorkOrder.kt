@@ -53,8 +53,21 @@ internal data class PlaybackFolder(
 
 internal data class FolderPlan(val folders: List<PlaybackFolder>, val ids: List<String>)
 
+internal data class WorkPlaybackQueues(val work: List<String>, val fromTrack: List<String>)
+
 /** Mirrors the desktop work_order planner. Only inspect directory and track metadata. */
 internal object FolderSequence {
+    /** A row anchors its folder, while the exact start index is supplied separately to playback. */
+    fun queues(versions: List<VersionDetail>, prefs: FilePreferences, edits: WorkOrder,
+               visible: List<String>, explicitFolder: Boolean): WorkPlaybackQueues {
+        if ((edits.mode ?: prefs.continuation) == ContinuationMode.Off) return WorkPlaybackQueues(visible, visible)
+        val first = visible.firstOrNull()
+        val work = plan(versions, prefs, edits, first.takeIf { explicitFolder })
+        val fromTrack = if (first == null || explicitFolder || (work.folders.size == 1 && work.ids.isNotEmpty()))
+            work.ids else plan(versions, prefs, edits, first).ids
+        return WorkPlaybackQueues(work.ids, fromTrack)
+    }
+
     private fun fold(text: String) = buildString {
         text.forEach { c -> when (c) {
             in '！'..'～' -> append(c - 0xfee0)

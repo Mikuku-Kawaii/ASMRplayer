@@ -260,7 +260,7 @@ impl Database {
         ids: Vec<String>,
         works: Option<Vec<WorkItem>>,
     ) -> AppResult<Playlist> {
-        self.with_conn(|c| {
+        self.with_local_edit(|c| {
             let tx = c.transaction()?;
             let mut seen = HashSet::new();
             let ids = ids
@@ -306,7 +306,7 @@ impl Database {
         expected: Option<&[String]>,
         group_delta: Option<i64>,
     ) -> AppResult<Playlist> {
-        self.with_conn(|c| {
+        self.with_local_edit(|c| {
             let tx = c.transaction()?;
             let mut groups = read_all(&tx)?;
             let index = groups
@@ -381,7 +381,7 @@ impl Database {
         remove: &[String],
         movement: Option<(&str, usize, &[String])>,
     ) -> AppResult<Vec<String>> {
-        self.with_conn(|c| {
+        self.with_local_edit(|c| {
             let tx = c.transaction()?;
             let mut p = read_all(&tx)?
                 .into_iter()
@@ -440,7 +440,7 @@ impl Database {
     }
 
     pub fn delete_playlist(&self, id: &str) -> AppResult<()> {
-        self.with_conn(|c| {
+        self.with_local_edit(|c| {
             c.execute("DELETE FROM playlists WHERE id=?1", [id])?;
             Ok(())
         })

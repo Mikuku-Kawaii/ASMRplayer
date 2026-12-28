@@ -1187,6 +1187,9 @@ impl LibraryService {
             })?;
         }
 
+        if works_added > 0 {
+            self.db.local_change(crate::db::LocalChange::Edit);
+        }
         Ok(ScanReportDto {
             root_id,
             works_added,
@@ -1303,6 +1306,9 @@ impl LibraryService {
     }
 
     pub fn load_subtitle_cues(&self, attachment_id: &str) -> AppResult<Vec<SubtitleCueDto>> {
+        if attachment_id.starts_with("pack:") {
+            return super::subtitle_packs::read(&self.db, attachment_id);
+        }
         let (work_id, abs_path, offset_ms): (String, Option<String>, i64) =
             self.db.with_conn(|conn| {
                 conn.query_row(
@@ -1350,6 +1356,15 @@ impl LibraryService {
         &self,
         version_id: &str,
     ) -> AppResult<Option<AttachmentDto>> {
+        self.match_subtitle_for_version(version_id, true)
+    }
+
+    pub(super) fn match_subtitle_for_version(&self, version_id: &str, scan_local: bool) -> AppResult<Option<AttachmentDto>> {
+        let existing = self.find_attachment_for_version(version_id, scan_local)?;
+        Ok(super::subtitle_packs::best(&self.db, version_id, existing.as_ref()).or(existing))
+    }
+
+    fn find_attachment_for_version(&self, version_id: &str, scan_local: bool) -> AppResult<Option<AttachmentDto>> {
         let preferred = self.db.get_setting(&format!("subtitle_attachment:{version_id}"))?;
         self.db.with_conn(|conn| {
             let track_row: Option<(String, String, String)> = conn
@@ -1368,8 +1383,10 @@ impl LibraryService {
             };
 
             // 1. Discover any new .lrc / .srt / .vtt / .ass files in the same root folder on disk
-            let _ = discover_subtitles_in_work_root_in_conn(conn, &work_id);
-            let _ = auto_pair_subtitles_in_conn(conn, &work_id);
+            if scan_local {
+                let _ = discover_subtitles_in_work_root_in_conn(conn, &work_id);
+                let _ = auto_pair_subtitles_in_conn(conn, &work_id);
+            }
 
             // 2. Load all subtitle attachments for this work
             let mut stmt = conn.prepare(
@@ -1408,7 +1425,8 @@ impl LibraryService {
             // 3. If an attachment is already explicitly bound to this exact version_id, return it immediately
             if let Some(exact) = subs
                 .iter()
-                .find(|s| s.version_id.as_deref() == Some(version_id))
+                .filter(|s| s.version_id.as_deref() == Some(version_id))
+                .min_by_key(|s| super::subtitle_packs::attachment_tier(s))
             {
                 return Ok(Some(exact.clone()));
             }
@@ -1445,7 +1463,7 @@ impl LibraryService {
                     } else {
                         0
                     };
-                    let total_score = score + has_local_bonus;
+                    let total_score = score + has_local_bonus - 1200 * i32::from(super::subtitle_packs::attachment_tier(&sub));
                     if best_match
                         .as_ref()
                         .map(|(best_sc, _)| total_score > *best_sc)

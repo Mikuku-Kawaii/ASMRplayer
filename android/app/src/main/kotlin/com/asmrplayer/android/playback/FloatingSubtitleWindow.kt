@@ -13,6 +13,7 @@ import android.view.WindowManager.LayoutParams
 import androidx.appcompat.widget.AppCompatTextView
 import androidx.core.view.ViewCompat
 import androidx.core.view.accessibility.AccessibilityNodeInfoCompat
+import com.asmrplayer.android.subtitles.FloatingPreferences
 import com.asmrplayer.android.subtitles.FloatingSubtitleSettings
 import com.asmrplayer.android.subtitles.largestFittingSize
 import kotlin.math.abs
@@ -52,8 +53,10 @@ internal class FloatingSubtitleWindow(context: Context, private val settings: Fl
 
     fun show(line: String) {
         val current = panel
-        if (current != null && current.text == line) return
+        val style = settings.options.value
+        if (current != null && current.text.toString() == line && current.style == style) return
         val view = current ?: Caption(visualContext)
+        if (view.style != style) view.applyStyle(style)
         view.text = line
         view.layoutPanel()
         if (current == null) {
@@ -83,16 +86,25 @@ internal class FloatingSubtitleWindow(context: Context, private val settings: Fl
         private var dragging = false
         private val slop = ViewConfiguration.get(context).scaledTouchSlop
 
+        var style: FloatingPreferences? = null
+            private set
+
+        fun applyStyle(value: FloatingPreferences) {
+            style = value
+            background = if (value.background) GradientDrawable().apply {
+                setColor(0xD4151925.toInt())
+                cornerRadius = dp(16).toFloat()
+            } else null
+            if (value.background) setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
+            else setShadowLayer(dp(4).toFloat(), 0f, dp(1).toFloat(), Color.BLACK)
+        }
+
         init {
-            setTextColor(Color.WHITE)
+            setTextColor(0xFFFCFAFF.toInt())
             gravity = Gravity.CENTER
             minHeight = dp(48)
             minWidth = dp(48)
             setPadding(dp(16), dp(8), dp(16), dp(8))
-            background = GradientDrawable().apply {
-                setColor(0xD9212028.toInt())
-                cornerRadius = dp(16).toFloat()
-            }
             setOnLongClickListener { settings.setEnabled(false); true }
             ViewCompat.replaceAccessibilityAction(this, AccessibilityNodeInfoCompat.AccessibilityActionCompat.ACTION_LONG_CLICK,
                 "关闭悬浮字幕") { view, _ -> view.performLongClick() }
@@ -105,7 +117,7 @@ internal class FloatingSubtitleWindow(context: Context, private val settings: Fl
             // Measure the entire paragraph before sizing the window. A capped
             // height would silently clip its last lines even without ellipsize.
             val heightLimit = (height * 3 / 4).coerceAtLeast(dp(48))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, settings.textSize)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, settings.options.value.sizeSp.toFloat())
             measure(widthSpec, freeHeight)
             if (measuredHeight > heightLimit) {
                 val size = largestFittingSize(textSize.toInt()) { px ->

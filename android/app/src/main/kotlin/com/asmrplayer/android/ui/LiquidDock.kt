@@ -41,11 +41,11 @@ internal fun Modifier.dockPress(source: MutableInteractionSource, lowEffects: Bo
 }
 
 @Composable
-internal fun DockButton(glyph: Glyph, label: String, lowEffects: Boolean, enabled: Boolean=true, action: ()->Unit) {
+internal fun DockButton(glyph: Glyph, label: String, lowEffects: Boolean, enabled: Boolean=true, action: ()->Unit, filled: Boolean = false) {
     val interaction=remember { MutableInteractionSource() }
     IconButton(onClick=action,enabled=enabled,interactionSource=interaction,
         modifier=Modifier.size(48.dp).dockPress(interaction,lowEffects).semantics { contentDescription=label }) {
-        AppGlyph(glyph,Modifier.size(24.dp))
+        AppGlyph(glyph,Modifier.size(24.dp), filled = filled)
     }
 }
 

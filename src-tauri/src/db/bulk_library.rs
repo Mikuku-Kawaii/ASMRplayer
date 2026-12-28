@@ -158,7 +158,7 @@ fn state(conn: &Connection, id: &str, action: &BulkAction) -> AppResult<FieldSta
                 conn.query_row("SELECT tags_json FROM works WHERE id=?1", [id], |r| {
                     r.get(0)
                 })?;
-            let raw: Option<String> = conn.query_row("SELECT raw_metadata_json FROM work_sources WHERE work_id=?1 ORDER BY refreshed_at DESC LIMIT 1", [id], |r| r.get(0)).optional()?;
+            let raw: Option<String> = conn.query_row("SELECT raw_metadata_json FROM display_work_sources WHERE work_id=?1 ORDER BY refreshed_at DESC LIMIT 1", [id], |r| r.get(0)).optional()?;
             let meta = raw.and_then(|v| serde_json::from_str(&v).ok());
             let mut overrides = BTreeMap::new();
             if let Some(row) = &result.row {
@@ -363,6 +363,9 @@ impl Database {
             if applied && !has_seq { tx.execute("UPDATE library_batches SET execution_seq=(SELECT COALESCE(MAX(execution_seq),0)+1 FROM library_batches) WHERE id=?1", [id])?; }
             journal.phase = "applied".into(); store(&tx, &journal)?;
             tx.commit()?;
+            if applied && matches!(journal.action, BulkAction::Favorite { .. } | BulkAction::Collected { .. }) {
+                self.local_change(super::LocalChange::Edit);
+            }
             Ok(journal.report())
         })
     }
@@ -374,6 +377,7 @@ impl Database {
                 return Err(invalid("只能撤销最近一次批量修改"));
             }
             let mut journal = load(&tx, id)?;
+            let mut undone = false;
             for entry in &mut journal.entries {
                 if entry.item.status != "applied" && entry.item.status != "undoFailed" {
                     continue;
@@ -401,6 +405,7 @@ impl Database {
                     Ok(()) => {
                         tx.execute_batch("RELEASE bulk_undo")?;
                         entry.item.status = "undone".into();
+                        undone = true;
                         entry.item.error = None;
                     }
                     Err(e) => {
@@ -422,6 +427,9 @@ impl Database {
             .into();
             store(&tx, &journal)?;
             tx.commit()?;
+            if undone && matches!(journal.action, BulkAction::Favorite { .. } | BulkAction::Collected { .. }) {
+                self.local_change(super::LocalChange::Edit);
+            }
             Ok(journal.report())
         })
     }

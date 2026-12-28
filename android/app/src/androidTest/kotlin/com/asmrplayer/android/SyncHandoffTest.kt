@@ -35,6 +35,11 @@ class SyncHandoffTest {
         check(context.packageName.endsWith(".uitest"))
         val backend=AndroidBackend.get(context)
         val db=backend.database
+        // Download recovery validates UUID filenames on the next process start.
+        val taskId = com.asmrplayer.android.library.LibraryIndex.id("fixture", "handoff-paused")
+        db.library().downloadState(taskId, "REMOVED")
+        // Prime the status cache before a different writer commits the offer.
+        backend.sync.status()
         val wav=File(context.filesDir,"handoff-silence.wav")
         val bytes=48000*120*2
         val header=java.nio.ByteBuffer.allocate(44).order(java.nio.ByteOrder.LITTLE_ENDIAN)
@@ -100,9 +105,9 @@ class SyncHandoffTest {
         } }
         ui.onNodeWithText("待处理").performClick()
         ui.onNodeWithText("此分类暂无任务").assertIsDisplayed()
-        db.library().putDownload(DownloadTask("synthetic-paused","visual-v1","PAUSED",downloadedBytes=1_000_000,totalBytes=5_000_000))
+        db.library().putDownload(DownloadTask(taskId,"visual-v1","PAUSED",downloadedBytes=1_000_000,totalBytes=5_000_000))
         ui.waitUntil(5000) {ui.onAllNodesWithText("今晚也辛苦了.wav").fetchSemanticsNodes().isNotEmpty()}
-        ui.onNodeWithText("继续").assertIsEnabled()
+        ui.onNodeWithText("继续下载").assertIsEnabled()
         ui.onNodeWithText("已完成").performClick()
         ui.onNodeWithText("今晚也辛苦了.wav").assertDoesNotExist()
         ui.onNodeWithText("全部").performClick()

@@ -77,6 +77,7 @@ internal fun DiscoverPage(data: OnlineScreenState, tools: OnlineTools, bottom: D
     fun voice(value:String) { filter(data.filters.copy(voices=(data.filters.voices+value).distinct().take(5))) }
     var shownPage by rememberSaveable { mutableStateOf("") }
     val pageKey = "${data.account.apiBase}|${data.feedRevision}"
+    val entrance = Modifier.sectionEntrance(pageKey, categories.indexOfFirst { it.first == data.order })
     LaunchedEffect(data.page, data.loading, data.error, pageKey) {
         if (data.loading || data.page == null) return@LaunchedEffect
         val saved = anchor
@@ -162,7 +163,7 @@ internal fun DiscoverPage(data: OnlineScreenState, tools: OnlineTools, bottom: D
                 val local = state.lookup.byId[workId]
                 val ready = work.sourceId !in data.savingWorks
                 fun act(action: OnlineTools.CardAction) = tools.cardAction(data.account.apiBase, work.sourceId, action)
-                CardActions(work.title, menu = { close ->
+                CardActions(work.title, modifier = entrance, menu = { close ->
                     CardAction("作品详情", close) { open(data.account.apiBase, work.sourceId) }
                     val member = local?.inLibrary == true
                     val liked = local?.favorite == true
@@ -209,106 +210,154 @@ internal fun OnlineSourcePage(data: OnlineScreenState, tools: OnlineTools, openA
     var accountAction by rememberSaveable { mutableStateOf("source") }
     var token by remember(data.account.apiBase) { mutableStateOf("") }
     val idle = !data.accountSaving && !data.working
-    val listState = rememberLazyListState(initialFirstVisibleItemIndex = if (openAccount) 1 else 0)
-    LazyColumn(Modifier.navigationBarsPadding(), state = listState, contentPadding = PageSpace.padding, verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        item { MaintenanceCard("当前来源") {
-            if (editing) {
-                OutlinedTextField(origin, { origin = it }, label = { Text("API 来源地址") }, singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri), enabled = idle, modifier = Modifier.fillMaxWidth())
-                if (accountAction == "source") data.accountError?.let { MaintenanceHint(it, error = true) }
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    MotionButton({
-                        accountAction = "source"
-                        tools.saveOrigin(origin) { editing = false }
-                    }, enabled = idle && origin.isNotBlank() && origin.trim() != data.account.apiBase) { Text("保存来源") }
-                    MotionTextButton({ editing = false; origin = data.account.apiBase; tools.dismissAccountFeedback() }, enabled = idle) { Text("取消") }
+    val listState = rememberLazyListState(initialFirstVisibleItemIndex = if (openAccount) 2 else 0)
+    val account = data.account
+    val base = account.apiBase
+    val mirrors = listOf("https://api.asmr-200.com" to "镜像 200", "https://api.asmr.one" to "本站",
+        "https://api.asmr-100.com" to "镜像 100", "https://api.asmr-300.com" to "镜像 300")
+    val official = base in ProviderAccount.OFFICIAL_BASES
+    var name by remember(base) { mutableStateOf("") }
+    var password by remember(base) { mutableStateOf("") }
+    var relogin by remember(base) { mutableStateOf(false) }
+    var showToken by remember(base) { mutableStateOf(false) }
+    val canLogin = idle && !editing && name.isNotBlank() && password.isNotEmpty()
+    fun login() {
+        if (!canLogin) return
+        accountAction = "login"
+        tools.loginSiteAccount(base, name, password) { password = ""; name = ""; relogin = false; token = ""; showToken = false }
+    }
+    LazyColumn(Modifier.navigationBarsPadding(), state = listState, contentPadding = PageSpace.padding,
+        verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        item {
+            val source = if (official) "ASMR.one" else "自定义站点"
+            if (account.hasToken && !relogin) {
+                SettingsHero(Glyph.Globe, "当前来源", source, account.accountName?.let { "已登录 · $it" } ?: "已连接") {
+                    SettingsAction("同步收藏与播放列表", icon = Glyph.Refresh, tone = ActionTone.Accent,
+                        enabled = idle && !editing, click = tools::previewSiteLibrary)
+                    data.siteLibraryNotice?.let { MaintenanceHint(it) }
                 }
-            } else {
-                androidx.compose.foundation.text.selection.SelectionContainer { Text(data.account.apiBase, style = MaterialTheme.typography.bodyLarge) }
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Box {
-                        MotionOutlinedButton({ showPresets = true }, enabled = idle) { Text("选择站点") }
-                        DropdownMenu(expanded = showPresets, onDismissRequest = { showPresets = false }) {
-                            listOf(
-                                "https://api.asmr-200.com" to "镜像 200（默认）",
-                                "https://api.asmr.one" to "本站",
-                                "https://api.asmr-100.com" to "镜像 100",
-                                "https://api.asmr-300.com" to "镜像 300",
-                            ).forEach { (base, name) ->
-                                DropdownMenuItem(text = {
-                                    Column {
-                                        Text(name + if(base == data.account.apiBase) " · 当前" else "")
-                                        Text(base, style = MaterialTheme.typography.bodySmall)
-                                    }
-                                }, enabled = idle, onClick = {
-                                    showPresets = false
-                                    if(base != data.account.apiBase) {
-                                        accountAction = "source"
-                                        tools.saveOrigin(base)
-                                    }
-                                })
-                            }
+            } else SettingsHero(Glyph.Globe, "当前来源", source, if (relogin) "重新登录" else "未登录")
+        }
+        item {
+            PreferenceSection("站点与镜像") {
+                Box {
+                    SettingsRow(Glyph.Globe, if (official) "官方镜像" else "自定义站点",
+                        mirrors.firstOrNull { it.first == base }?.second ?: "选择站点", base,
+                        enabled = idle && !editing) { showPresets = true }
+                    DropdownMenu(expanded = showPresets, onDismissRequest = { showPresets = false }) {
+                        mirrors.forEachIndexed { index, (address, label) ->
+                            DropdownMenuItem(text = {
+                                Column {
+                                    Text(label + (if (index == 0) "（默认）" else "") + (if (address == base) " · 当前" else ""))
+                                    Text(address, style = MaterialTheme.typography.bodySmall)
+                                }
+                            }, enabled = idle, onClick = {
+                                showPresets = false
+                                if (address != base) {
+                                    accountAction = "source"
+                                    tools.saveOrigin(address)
+                                }
+                            })
                         }
                     }
-                    MotionOutlinedButton({ origin = data.account.apiBase; editing = true; tools.dismissAccountFeedback() }, enabled = idle) { Text("编辑地址") }
                 }
-                if (accountAction == "source") data.accountError?.let { MaintenanceHint(it, error = true) }
-            }
-        } }
-        item { MaintenanceCard("asmr.one 账号") {
-            val base = data.account.apiBase
-            val accountName = data.account.accountName
-            if (base in ProviderAccount.OFFICIAL_BASES) {
-                MaintenanceHint("切换官方镜像会保留登录。退出登录对所有官方镜像生效。")
-            }
-            var name by remember(base) { mutableStateOf("") }
-            var password by remember(base) { mutableStateOf("") }
-            var relogin by remember(base) { mutableStateOf(false) }
-            val canLogin = idle && !editing && name.isNotBlank() && password.isNotEmpty()
-            fun login() {
-                if (!canLogin) return
-                accountAction = "login"
-                tools.loginSiteAccount(base, name, password) { password = ""; name = ""; relogin = false }
-            }
-            if (accountName != null && !relogin) {
-                Text("已连接账号 · $accountName", style = MaterialTheme.typography.bodyMedium)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    MotionOutlinedButton({ name = accountName; relogin = true; tools.dismissAccountFeedback() }, enabled = idle) { Text("重新登录") }
-                    MotionTextButton({ accountAction = "login"; tools.saveToken(base, null) { name = ""; password = "" } }, enabled = idle) { Text("退出登录") }
-                }
-            } else if (ProviderAccount.allowsLogin(base)) {
-                OutlinedTextField(name, { name = it }, label = { Text("账号名") }, singleLine = true, enabled = idle && !editing,
-                    keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, imeAction = ImeAction.Next),
-                    modifier = Modifier.fillMaxWidth().semantics { contentType = ContentType.Username })
-                OutlinedTextField(password, { password = it }, label = { Text("密码") }, singleLine = true, enabled = idle && !editing,
-                    visualTransformation = PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
-                    keyboardActions = KeyboardActions(onDone = { login() }), modifier = Modifier.fillMaxWidth().semantics { contentType = ContentType.Password })
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    MotionButton(::login, enabled = canLogin) { Text(if (data.accountSaving && accountAction == "login") "正在登录…" else "登录 asmr.one") }
-                    if (relogin) MotionTextButton({ password = ""; relogin = false; tools.dismissAccountFeedback() }, enabled = idle) { Text("取消") }
-                }
-            } else MaintenanceHint("选择上方的 asmr.one 官方镜像即可登录。")
-            if (data.account.hasToken && !relogin) {
-                MotionOutlinedButton(tools::previewSiteLibrary, enabled = idle && !editing) { Text("同步收藏与播放列表") }
-                data.siteLibraryNotice?.let { MaintenanceHint(it) }
-            }
-            if (accountAction == "login") data.accountError?.let { MaintenanceHint(it, error = true) }
-        } }
-        item { MaintenanceCard {
-            DetailDisclosure("访问凭据", if (data.account.hasToken) "已设置 Token" else "未设置 · 可公开浏览") {
-                MaintenanceHint("官方镜像共用新保存的令牌，自定义地址单独保存。")
-                OutlinedTextField(token, { token = it }, label = { Text("站点访问令牌") }, placeholder = { Text("输入 asmr.one 账号的 Bearer Token") }, singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                    enabled = idle && !editing, modifier = Modifier.fillMaxWidth())
-                if (accountAction == "token") data.accountError?.let { MaintenanceHint(it, error = true) }
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    MotionButton({ accountAction = "token"; tools.saveToken(data.account.apiBase, token) { token = "" } },
-                        enabled = idle && !editing && token.isNotBlank()) { Text("保存 Token") }
-                    if (data.account.hasToken) MotionTextButton({ accountAction = "token"; tools.saveToken(data.account.apiBase, null) { token = "" } },
-                        enabled = idle && !editing) { Text("清除 Token") }
+                PreferenceLine(inset = true)
+                if (!editing) SettingsRow(Glyph.Edit, "编辑地址", enabled = idle) {
+                    origin = base
+                    editing = true
+                    tools.dismissAccountFeedback()
+                } else Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    OutlinedTextField(origin, { origin = it }, label = { Text("API 来源地址") }, singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri), enabled = idle, modifier = Modifier.fillMaxWidth())
+                    SettingsActions { mod ->
+                        SettingsAction("取消", tone = ActionTone.Neutral, modifier = mod, enabled = idle) {
+                            editing = false
+                            origin = base
+                            tools.dismissAccountFeedback()
+                        }
+                        SettingsAction("保存来源", modifier = mod, enabled = idle && origin.isNotBlank() && origin.trim() != base) {
+                            accountAction = "source"
+                            tools.saveOrigin(origin) { editing = false }
+                        }
+                    }
                 }
             }
-        } }
+            if (accountAction == "source") data.accountError?.let { SettingsNote(it, Glyph.Warning, error = true) }
+            if (official) {
+                Spacer(Modifier.height(10.dp))
+                SettingsNote("切换官方镜像会保留登录状态。", null)
+            }
+        }
+        item {
+            val accountName = account.accountName
+            PreferenceSection("账号与凭据") {
+                if (accountName != null && !relogin) {
+                    SettingsRow(Glyph.Account, "账号", "已连接", accountName, accent = true)
+                } else if (ProviderAccount.allowsLogin(base)) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedTextField(name, { name = it }, label = { Text("账号名") }, singleLine = true, enabled = idle && !editing,
+                            keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, imeAction = ImeAction.Next),
+                            modifier = Modifier.fillMaxWidth().semantics { contentType = ContentType.Username })
+                        OutlinedTextField(password, { password = it }, label = { Text("密码") }, singleLine = true, enabled = idle && !editing,
+                            visualTransformation = PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
+                            keyboardActions = KeyboardActions(onDone = { login() }), modifier = Modifier.fillMaxWidth().semantics { contentType = ContentType.Password })
+                        SettingsAction(if (data.accountSaving && accountAction == "login") "正在登录…" else "登录 asmr.one", icon = Glyph.Account, enabled = canLogin, click = ::login)
+                        if (relogin) MotionTextButton({
+                            password = ""
+                            relogin = false
+                            tools.dismissAccountFeedback()
+                        }, enabled = idle) { Text("取消") }
+                    }
+                } else SettingsRow(Glyph.Account, "账号", detail = "选择上方的 asmr.one 官方镜像即可登录。")
+                if (accountAction == "login") data.accountError?.let { SettingsNote(it, Glyph.Warning, error = true) }
+                PreferenceLine(inset = true)
+                SettingsRow(Glyph.Key, "访问凭据",
+                    if (showToken) "收起" else if (account.hasToken) "已设置 Token" else "未设置 · 可公开浏览",
+                    enabled = idle && !editing, arrow = !showToken) {
+                    showToken = !showToken
+                    token = ""
+                    tools.dismissAccountFeedback()
+                }
+                if (showToken) Column(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(token, { token = it }, label = { Text("站点访问令牌") },
+                        placeholder = { Text("输入 asmr.one 账号的 Bearer Token") }, singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                        enabled = idle && !editing, modifier = Modifier.fillMaxWidth())
+                    if (accountAction == "token") data.accountError?.let { SettingsNote(it, Glyph.Warning, error = true) }
+                    SettingsActions { mod ->
+                        if (account.hasToken) SettingsAction("清除 Token", tone = ActionTone.Neutral, modifier = mod, enabled = idle && !editing) {
+                            accountAction = "token"
+                            tools.saveToken(base, null) { token = ""; showToken = false }
+                        }
+                        SettingsAction("保存 Token", modifier = mod, enabled = idle && !editing && token.isNotBlank()) {
+                            accountAction = "token"
+                            tools.saveToken(base, token) { token = ""; showToken = false }
+                        }
+                    }
+                }
+                if (accountName != null && !relogin) Box(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 16.dp)) {
+                    SettingsActions { mod ->
+                        SettingsAction("重新登录", mod, Glyph.Account, ActionTone.Neutral, idle && !editing) {
+                            name = accountName
+                            relogin = true
+                            token = ""
+                            showToken = false
+                            tools.dismissAccountFeedback()
+                        }
+                        SettingsAction("退出登录", mod, Glyph.SignOut, ActionTone.Neutral, idle && !editing) {
+                            accountAction = "login"
+                            tools.saveToken(base, null) { name = ""; password = ""; token = ""; showToken = false }
+                        }
+                    }
+                }
+            }
+            if (official && account.hasToken) {
+                Spacer(Modifier.height(10.dp))
+                SettingsNote("退出登录对所有官方镜像生效。", null)
+            }
+        }
+        item { SettingsNote("官方镜像共用凭据，自定义站点单独保存。", Glyph.ShieldCheck) }
         if (data.accountSaving) item { LoadingRing() }
     }
     data.siteLibrary?.takeIf { it.account == data.account }?.let { dialog ->

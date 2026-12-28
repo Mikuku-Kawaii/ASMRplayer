@@ -163,7 +163,7 @@ class AccountLibraryImport(private val db: LibraryDatabase, private val provider
 
     suspend fun confirm(
         preview: AccountLibraryPreview, selection: AccountLibrarySelection,
-    ): Int = db.withTransaction {
+    ): Int = db.withLocalEdit {
         checkAccount(preview.account)
         require(preview.works.count { it.sourceId in selection.workIds } == selection.workIds.size &&
             preview.lists.count { it.id in selection.playlistIds } == selection.playlistIds.size) { "勾选项已变化，请重新预览。" }

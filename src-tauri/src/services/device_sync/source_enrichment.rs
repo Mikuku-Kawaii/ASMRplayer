@@ -30,7 +30,7 @@ impl SyncService {
                     let result = tokio::time::timeout(
                         Duration::from_secs(45),
                         self.source
-                            .sync_work_from_asmr_one(&work, Some(&source), false),
+                            .refresh_metadata(&work, &source, false, crate::providers::MetadataRefresh::DeviceSync),
                     )
                     .await;
                     let error = match result {

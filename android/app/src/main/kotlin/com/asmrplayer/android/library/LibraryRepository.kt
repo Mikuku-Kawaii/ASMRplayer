@@ -22,7 +22,8 @@ data class RootRelinkPreview(val rootId: String, val directoryTitle: String, val
 
 /** UI calls suspend intents and collects Flows. No Activity/Compose dependencies or player ownership. */
 class LibraryRepository(private val context: Context, private val db: LibraryDatabase,
-    private val remoteResolver: (suspend (String) -> ResolvedVersion)? = null) {
+    private val remoteResolver: (suspend (String) -> ResolvedVersion)? = null,
+    private val enrichImported: (Map<String, String>) -> Unit = {}) {
     private val dao = db.library()
     val collections = LibraryCollections(db)
     private val resolver = context.contentResolver
@@ -41,17 +42,26 @@ class LibraryRepository(private val context: Context, private val db: LibraryDat
     private val versionOrder = compareBy<VersionDetail, String>(NaturalOrder) { it.groupPath }
         .thenComparator { a, b -> NaturalOrder.compare(a.title, b.title) }.thenBy { it.format }
     fun versions(workId: String) = dao.observeVersions(workId).map { it.sortedWith(versionOrder) }
-    internal val versionsByWork = dao.observeAllVersions().map { rows ->
+    internal val versionsByWork = dao.observeAllVersions().distinctUntilChanged().map { rows ->
         rows.groupBy { it.workId }.mapValues { (_, versions) -> versions.sortedWith(versionOrder) }
     }.flowOn(Dispatchers.Default)
     fun assets(workId: String) = dao.observeAssets(workId)
     fun bookmarks(versionId: String) = dao.observeBookmarks(versionId)
     suspend fun work(id: String) = dao.work(id)
     suspend fun position(versionId: String) = dao.position(versionId)
-    suspend fun setMembership(workId: String, value: Boolean) { require(dao.membership(workId, value) == 1) }
+    suspend fun setMembership(workId: String, value: Boolean) {
+        require(dao.membership(workId, value) == 1)
+        db.onLocalChange(LocalChange.EDIT)
+    }
     suspend fun bookmark(id: String) = dao.bookmark(id)
-    suspend fun restoreBookmark(value: Bookmark) = dao.putBookmark(value)
-    suspend fun setFavorite(workId: String, favorite: Boolean) { require(dao.favorite(workId, favorite) == 1) }
+    suspend fun restoreBookmark(value: Bookmark) {
+        dao.putBookmark(value)
+        db.onLocalChange(LocalChange.EDIT)
+    }
+    suspend fun setFavorite(workId: String, favorite: Boolean) {
+        require(dao.favorite(workId, favorite) == 1)
+        db.onLocalChange(LocalChange.EDIT)
+    }
     suspend fun setRating(workId: String, rating: String) {
         require(rating in setOf("UNRATED", "SAFE", "NSFW")); require(dao.rating(workId, rating) == 1)
     }
@@ -215,7 +225,16 @@ class LibraryRepository(private val context: Context, private val db: LibraryDat
     }
 
     /** Only a COMPLETE enumeration reaches this transaction. Unchanged source rows retain stable IDs. */
-    internal suspend fun commit(root: LibraryRoot, preview: ScanPreview) = db.withTransaction {
+    internal suspend fun commit(root: LibraryRoot, preview: ScanPreview) {
+        val (missing, added) = db.withTransaction { commitScan(root, preview) }
+        if (added) db.onLocalChange(LocalChange.EDIT)
+        preview.works.forEach { com.asmrplayer.android.artwork.CoverArtwork.invalidate(LibraryIndex.id(root.id, "work", it.path)) }
+        if (missing.isNotEmpty()) enrichImported(missing)
+    }
+
+    private suspend fun commitScan(root: LibraryRoot, preview: ScanPreview): Pair<Map<String, String>, Boolean> {
+        val missing = mutableMapOf<String, String>()
+        var added = false
         val previous = dao.sourcesForRoot(root.id).associateBy { it.id }
         val syncedWorks = db.metadata().syncedWorksForRoot(root.id).toHashSet()
         val manualSubtitles = dao.manualSubtitles(root.id).groupBy { it.relativePath }
@@ -224,7 +243,9 @@ class LibraryRepository(private val context: Context, private val db: LibraryDat
             currentCoroutineContext().ensureActive()
             val workId = LibraryIndex.id(root.id, "work", work.path)
             val old = dao.work(workId)
+            if (old == null) added = true
             val synced = old?.takeIf { workId in syncedWorks }
+            if (synced == null && work.code != null) missing[workId] = work.code
             val syncedCover = synced?.coverUri?.takeIf { it.startsWith("https://") || it.startsWith("http://") }
             dao.putWork(LibraryWork(workId, root.id, work.path, synced?.title ?: work.title, synced?.code ?: work.code, syncedCover ?: work.cover?.uri,
                 old?.favorite ?: false, old?.rating ?: "UNRATED", old?.inLibrary ?: true))
@@ -249,8 +270,7 @@ class LibraryRepository(private val context: Context, private val db: LibraryDat
             }
         }
         dao.putRoot(root.copy(available = true, lastScanMs = System.currentTimeMillis()))
-    }.also {
-        preview.works.forEach { com.asmrplayer.android.artwork.CoverArtwork.invalidate(LibraryIndex.id(root.id, "work", it.path)) }
+        return missing to added
     }
 
     /** Single-document imports never enumerate parents. External pickers must provide persistable permission; owned share copies need none. */
@@ -258,6 +278,8 @@ class LibraryRepository(private val context: Context, private val db: LibraryDat
         require(uri.scheme == "content")
         if (uri.authority != "${context.packageName}.imports") resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
         resolver.openAssetFileDescriptor(uri, "r")?.use { } ?: throw IOException("文件不可读")
+        val code = LibraryIndex.workCode(title)
+        var importedWork: String? = null
         db.withTransaction {
             val existing = dao.sourceByUri(uri.toString())
             if (existing != null) {
@@ -266,12 +288,16 @@ class LibraryRepository(private val context: Context, private val db: LibraryDat
             } else {
                 val versionId = UUID.randomUUID().toString(); val workId = UUID.randomUUID().toString(); val trackId = UUID.randomUUID().toString()
                 val source = MediaSource(UUID.randomUUID().toString(), versionId, null, title, uri.toString())
-                dao.putWork(LibraryWork(workId, null, "", title))
+                dao.putWork(LibraryWork(workId, null, "", title, code))
+                importedWork = workId
                 dao.putTrack(LibraryTrack(trackId, workId, title, ""))
                 dao.putVersion(TrackVersion(versionId, trackId, title.substringAfterLast('.', "").lowercase()))
                 dao.putSource(source)
                 ResolvedVersion(versionId, source.id, source.uri, title)
             }
+        }.also {
+            if (importedWork != null) db.onLocalChange(LocalChange.EDIT)
+            if (code != null) importedWork?.let { id -> enrichImported(mapOf(id to code)) }
         }
     }
 
@@ -310,7 +336,10 @@ class LibraryRepository(private val context: Context, private val db: LibraryDat
 
     suspend fun addBookmark(versionId: String, positionMs: Long, note: String = ""): Bookmark {
         requireNotNull(dao.version(versionId)); require(positionMs >= 0 && note.length <= 4096)
-        return Bookmark(UUID.randomUUID().toString(), versionId, positionMs, note).also { dao.putBookmark(it) }
+        return Bookmark(UUID.randomUUID().toString(), versionId, positionMs, note).also { restoreBookmark(it) }
     }
-    suspend fun removeBookmark(id: String) = dao.deleteBookmark(id)
+    suspend fun removeBookmark(id: String) {
+        dao.deleteBookmark(id)
+        db.onLocalChange(LocalChange.EDIT)
+    }
 }

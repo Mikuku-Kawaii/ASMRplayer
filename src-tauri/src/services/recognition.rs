@@ -18,6 +18,12 @@ use tokio::{
 };
 
 const SETTINGS_KEY: &str = "recognition_translation_settings";
+
+pub(super) fn automatic_translation(db: &Database) -> bool {
+    db.get_setting(SETTINGS_KEY).ok().flatten()
+        .and_then(|raw| serde_json::from_str::<RecognitionSettings>(&raw).ok())
+        .is_some_and(|settings| settings.auto_translation)
+}
 #[path = "python_asr_assets.rs"]
 mod python_asr_assets;
 #[path = "model_download.rs"]

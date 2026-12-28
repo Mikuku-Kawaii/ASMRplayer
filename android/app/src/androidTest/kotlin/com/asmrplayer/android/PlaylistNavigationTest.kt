@@ -35,11 +35,17 @@ class PlaylistNavigationTest {
         }
         try {
             ui.onNode(hasText("歌单") and isSelectable()).performClick()
+            ui.onNodeWithText("我的歌单").assert(hasAnyAncestor(hasTestTag("home-header")))
+            ui.onNodeWithContentDescription("设置").assertHasClickAction()
             ui.onNodeWithText("当前队列",substring=true).assertExists()
+            ui.onNodeWithText("作品集").performClick()
+            ui.onNodeWithContentDescription("新建作品集").assertHasClickAction()
             ui.onNodeWithText("音轨歌单").performClick()
+            ui.onNodeWithText("音轨歌单").assertIsSelected()
             ui.onNodeWithContentDescription("新建音轨歌单").assertHasClickAction()
             ui.onNode(hasScrollToIndexAction() and SemanticsMatcher.keyIsDefined(SemanticsProperties.VerticalScrollAxisRange))
                 .performScrollToKey(legacy)
+            ui.onNodeWithContentDescription("播放歌单 测试旧歌单").assertHasClickAction()
             ui.onNodeWithText("测试旧歌单").performClick()
             ui.onNodeWithText("播放全部").assertHasClickAction()
             ui.onNodeWithText("加入队列").assertHasClickAction()

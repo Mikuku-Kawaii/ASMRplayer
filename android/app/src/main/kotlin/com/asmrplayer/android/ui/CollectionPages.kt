@@ -68,12 +68,14 @@ internal fun CollectionPage(favorites: Boolean, state: PlayerScreenState, model:
     var markerSearch by rememberSaveable { mutableStateOf("") }
     var searching by rememberSaveable { mutableStateOf(false) }
     val recordState = rememberSaveableStateHolder()
-    val effectiveQuery = when {
+    fun queryFor(page: String) = when {
         !favorites -> query
-        category == "tracks" -> trackSearch
-        category == "bookmarks" -> markerSearch
+        page == "tracks" -> trackSearch
+        page == "bookmarks" -> markerSearch
         else -> workSearch
     }
+    val effectiveQuery = queryFor(category)
+    val options = remember { listOf("works" to "作品", "tracks" to "收藏音轨", "bookmarks" to "时间标记") }
     fun updateSearch(text: String) {
         when (category) {
             "tracks" -> trackSearch = text
@@ -112,7 +114,7 @@ internal fun CollectionPage(favorites: Boolean, state: PlayerScreenState, model:
             "bookmarks" -> "搜索备注、作品或音轨"
             else -> "搜索作品、声优或标签"
         }
-        HomeHeader {
+        HomeHeader(Modifier.sectionEntrance(searchOpen, if (searchOpen) 1 else 0)) {
             if (searchOpen) {
                 val focus = remember { FocusRequester() }
                 androidx.activity.compose.BackHandler(enabled = active) { updateSearch(""); searching = false }
@@ -135,16 +137,18 @@ internal fun CollectionPage(favorites: Boolean, state: PlayerScreenState, model:
             }
         }
         if (favorites) {
-            val options = remember { listOf("works" to "作品", "tracks" to "收藏音轨", "bookmarks" to "时间标记") }
             PageTabs(category, options, Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
                 category = it; searching = false
             }
         }
-        if (favorites && recordFilters != null) {
-            recordState.SaveableStateProvider(category) {
-                CollectionList(category, state, model, effectiveQuery, bottom, open, recordFilters)
+        SectionMotion(category, Modifier.fillMaxSize(), order = { value -> options.indexOfFirst { it.first == value } }) { page ->
+            if (page != "works") {
+                recordState.SaveableStateProvider(page) {
+                    CollectionList(page, state, model, queryFor(page), bottom, open,
+                        if (page == "tracks") trackFilters else markerFilters)
+                }
+                return@SectionMotion
             }
-        } else {
             val showSummary = condition.conditionCount > 0
             val loadingUnfilteredLibrary = !favorites && !catalog.ready && catalog.error == null &&
                 query.isBlank() && !showSummary && libraryIsEmpty
@@ -178,13 +182,13 @@ internal fun CollectionPage(favorites: Boolean, state: PlayerScreenState, model:
                     LibraryWelcome(importAudio, browseOnline)
                 } else if (catalog.ready && catalog.error == null && works.isEmpty()) item(span = { GridItemSpan(maxLineSpan) }) {
                     Column {
-                        if (favorites && state.libraryReady && favoritesAreEmpty && effectiveQuery.isBlank() && !showSummary) {
+                        if (favorites && state.libraryReady && favoritesAreEmpty && queryFor(page).isBlank() && !showSummary) {
                             EmptyContent("还没有喜欢的作品", "点作品旁的爱心，就能在这里找到它。", Glyph.Heart)
                             MotionButton(browseOnline) { Text("去发现") }
                         } else {
                             EmptyContent("没有匹配的作品", "可更换搜索与筛选条件，或检查内容显示设置。", Glyph.Library)
                             if (!favorites) MotionButton(importAudio) { Text("导入作品") }
-                            else if (effectiveQuery.isNotBlank() || showSummary) {
+                            else if (queryFor(page).isNotBlank() || showSummary) {
                                 MotionTextButton({
                                     updateSearch("")
                                     searching = false
@@ -387,6 +391,8 @@ internal fun HistoryPage(state: PlayerScreenState, model: PlayerViewModel, open:
 @Composable
 internal fun QueuePage(state: PlayerScreenState, model: PlayerViewModel, bottom: Dp, locateCurrent: Boolean = false, directControls: Boolean = false) {
     val list = androidx.compose.foundation.lazy.rememberLazyListState()
+    val collection by model.collections.state.collectAsStateWithLifecycle()
+    val positions = remember(collection.history) { collection.history.associateBy { it.versionId } }
     val scope=rememberCoroutineScope()
     var editing by rememberSaveable { mutableStateOf(false) }
     val expected = remember(state.queue) { state.queue.map { it.id } }
@@ -410,6 +416,7 @@ internal fun QueuePage(state: PlayerScreenState, model: PlayerViewModel, bottom:
             if(state.queue.isEmpty())item { EmptyContent("队列还是空的","从音频库选择音轨开始收听。",Glyph.Queue) }
             itemsIndexed(state.queue,key={index,entry->"$index:${entry.id}"}) { index,entry ->
                 val work=state.lookup.forVersion(entry.id)
+                val version = work?.versions?.firstOrNull { it.id == entry.id }
                 val hidden=work!=null&&!visibleRating(work.rating,state)
                 CardActions(if (hidden) "音轨操作" else entry.title, enabled = !editing, menu = { close ->
                     CardAction("播放此音轨", close, state.connected) { model.select(index) }
@@ -423,7 +430,11 @@ internal fun QueuePage(state: PlayerScreenState, model: PlayerViewModel, bottom:
                                     style = MaterialTheme.typography.labelMedium,
                                     color = if (index == state.index) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
                                 Column(Modifier.weight(1f).clickable(enabled=state.connected && !editing){model.select(index)}.padding(vertical=10.dp)) {
-                                    Text(if(hidden)"内容已隐藏" else trackDisplayTitle(work?.versions?.firstOrNull{it.id==entry.id}?.title?.takeIf{it.isNotBlank()}?:entry.title),fontWeight=if(index==state.index)FontWeight.SemiBold else FontWeight.Medium,style=MaterialTheme.typography.titleSmall,maxLines=2,overflow=TextOverflow.Ellipsis)
+                                    Text(if(hidden)"内容已隐藏" else trackDisplayTitle(version?.title?.takeIf{it.isNotBlank()}?:entry.title),fontWeight=if(index==state.index)FontWeight.SemiBold else FontWeight.Medium,style=MaterialTheme.typography.titleSmall,maxLines=2,overflow=TextOverflow.Ellipsis)
+                                    if (!hidden && dragIndex != index) {
+                                        TrackProgressLine(state.trackProgress(index == state.index, model.positionMs,
+                                            version?.durationMs, positions[entry.id]))
+                                    }
                                     val showWork = index == 0 || state.lookup.forVersion(state.queue[index-1].id)?.id != work?.id
                                     if (index == state.index || dragIndex == index || (!hidden && showWork && work != null)) Text(if(dragIndex==index)"松开移至第 ${targetIndex+1} 首" else if(index==state.index)if(state.playRequested)"正在播放" else "当前音轨 · 已暂停" else if(hidden)"" else work?.title.orEmpty(),
                                         maxLines=1,overflow=TextOverflow.Ellipsis,style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)

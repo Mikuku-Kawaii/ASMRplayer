@@ -1,5 +1,6 @@
 package com.asmrplayer.android.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
@@ -18,7 +19,7 @@ import java.util.Locale
 @Composable
 fun DspPanel(config: DspConfig, connected: Boolean, update: (DspConfig) -> Unit, error: (String?) -> Unit, headphones: () -> Unit,
     loudnessStatus: String = "", analyzing: Boolean = false, progress: Int = -1, normalizationGainDb: Double = 0.0,
-    hasTrack: Boolean = false, analyze: (Boolean) -> Unit = {}) {
+    hasTrack: Boolean = false, analyze: (Boolean) -> Unit = {}, autoSwitch: Boolean = false) {
     var importDialog by rememberSaveable { mutableStateOf(false) }
     var preset by rememberSaveable { mutableStateOf("") }
     var importError by rememberSaveable { mutableStateOf<String?>(null) }
@@ -27,28 +28,55 @@ fun DspPanel(config: DspConfig, connected: Boolean, update: (DspConfig) -> Unit,
     var panel by remember { mutableStateOf<String?>(null) }
     var reset by remember { mutableStateOf(false) }
     val active=connected&&!config.bypass
-    LazyColumn(contentPadding=PageSpace.padding,verticalArrangement=Arrangement.spacedBy(12.dp)) {
-        item { MaintenanceCard {
-            DetailDisclosure("声音预设", if(config.bypass) "原声对比中" else TonePreset.entries.firstOrNull { it.matches(config) }?.title ?: "自定义") {
-                TonePresetCards(config, connected, update, showHeading = false)
+    val entrance = Modifier.sectionEntrance(section, if (section == "basic") 0 else 1)
+    val list = androidx.compose.foundation.lazy.rememberLazyListState()
+    BackHandler(section != "basic") { section = "basic" }
+    LaunchedEffect(section) { list.scrollToItem(0) }
+    LazyColumn(state = list, contentPadding = PageSpace.padding, verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        if (section == "basic") sectionItem(entrance) {
+            val tone = TonePreset.entries.firstOrNull { it.matches(config) }
+            var expanded by rememberSaveable { mutableStateOf(false) }
+            SettingsHero(Glyph.Sliders, "声音预设", if (config.bypass) "原声对比中" else tone?.title ?: "自定义",
+                if (config.bypass) "音效参数已保留，关闭对比后恢复。" else tone?.detail ?: "当前使用自定义音效。") {
+                SettingsAction(if (expanded) "收起预设" else "切换预设", icon = Glyph.Audio, tone = ActionTone.Accent) {
+                    expanded = !expanded
+                }
+                MotionReveal(expanded) { TonePresetCards(config, connected, update, showHeading = false) }
             }
-        } }
-        item { PageTabs(section,listOf("basic" to "常用调整","advanced" to "精细调整")){section=it} }
-        if(section=="basic") {
-            item { SettingsGroup("播放方案") {
-                DspToggleRow("原声对比","暂时跳过音效，保留所有参数",config.bypass,connected){update(config.copy(bypass=it))}
-                SettingsLink("耳机与我的方案","按输出设备管理"){headphones()}
+        }
+        if (section == "basic") {
+            sectionItem(entrance) { PreferenceSection("播放方案") {
+                SettingsToggle("原声对比", config.bypass, "暂时跳过音效，保留当前参数。", Glyph.Volume, connected) {
+                    update(config.copy(bypass = it))
+                }
+                PreferenceLine(inset = true)
+                PreferenceLink(Glyph.Headphones, "耳机与设备", if (autoSwitch) "自动切换" else "管理方案", go = headphones)
             } }
-            item { SettingsGroup("音量起伏") {
-                DspToggleRow("实时响度均衡","轻声适当提高，大声压低，正常音量尽量不变",config.leveler,active){update(config.copy(leveler=it))}
-                HorizontalDivider()
-                DspToggleRow("音轨响度统一","减小切歌音量差，在线音轨用前约 6 秒估算",config.normalize,active){update(config.copy(normalize=it))}
-                MotionTextButton({panel="loudness"}){Text("调整响度 · ${decimal(config.targetLufs)} LUFS")}
-                if(analyzing) {LoadingRing();Text("正在分析${if(progress>=0)" · $progress%" else ""}",style=MaterialTheme.typography.bodySmall)}
+            sectionItem(entrance) { PreferenceSection("响度") {
+                SettingsToggle("实时响度均衡", config.leveler, "轻声适当提高，大声压低。", enabled = active) {
+                    update(config.copy(leveler = it))
+                }
+                PreferenceLine()
+                SettingsToggle("音轨响度统一", config.normalize, "减少切歌时的音量差。", enabled = active) {
+                    update(config.copy(normalize = it))
+                }
+                PreferenceLine()
+                SettingsRow(null, "调整响度", "${decimal(config.targetLufs)} LUFS") { panel = "loudness" }
+                if (analyzing) { LoadingRing(); SettingsNote("正在分析${if (progress >= 0) " · $progress%" else ""}") }
             } }
-            item { SettingsGroup("声音质感") {
+            sectionItem(entrance) { PreferenceSection("精细调整") {
+                val balance = if (config.balanceDb == 0.0) "居中" else "${decimal(config.balanceDb)} dB"
+                PreferenceLink(Glyph.Audio, "声音质感与声道", "左右平衡 · $balance") { section = "tone" }
+                PreferenceLine(inset = true)
+                PreferenceLink(Glyph.Sliders, "参数均衡器", "AutoEQ · ${config.bands.size} / 10") { section = "advanced" }
+            } }
+        } else sectionItem(entrance) {
+            SettingsAction("返回常用调整", icon = Glyph.ArrowLeft, tone = ActionTone.Neutral) { section = "basic" }
+        }
+        if (section == "tone") {
+            sectionItem(entrance) { PreferenceSection("声音质感") {
                 DspToggleRow("减少低频震动","过滤低频轰鸣与碰触声",config.highPass,active){update(config.copy(highPass=it))}
-                MotionTextButton({panel="highpass"}){Text("截止频率 · ${config.cutoffHz.toInt()} Hz")}
+                SettingsRow(null, "截止频率", "${config.cutoffHz.toInt()} Hz") { panel = "highpass" }
                 HorizontalDivider()
                 DspToggleRow("柔和去齿音","减弱尖锐的高频齿音",config.deEsser,active){update(config.copy(deEsser=it))}
                 HorizontalDivider()
@@ -56,18 +84,17 @@ fun DspPanel(config: DspConfig, connected: Boolean, update: (DspConfig) -> Unit,
                 HorizontalDivider()
                 DspToggleRow("温暖音色","温和收敛高频",config.warm,active){update(config.copy(warm=it))}
             } }
-            item { SettingsGroup("声道与峰值") {
-                SettingsLink("左右平衡",if(config.balanceDb==0.0)"居中" else "${decimal(config.balanceDb)} dB"){panel="balance"}
+            sectionItem(entrance) { PreferenceSection("峰值") {
                 DspToggleRow("峰值限幅",if(config.leveler||config.normalize)"响度均衡开启时保持生效" else "抑制突发峰值",config.limiter||config.leveler||config.normalize,active&&!config.leveler&&!config.normalize){update(config.copy(limiter=it))}
-                MotionTextButton({panel="limiter"}){Text("限幅上限 · ${decimal(config.ceilingDb)} dBFS")}
+                SettingsRow(null, "限幅上限", "${decimal(config.ceilingDb)} dBFS") { panel = "limiter" }
             } }
-        } else {
-            item { SettingsGroup("增益与声道") {
-                SettingsLink("前置增益","${decimal(config.preampDb)} dB"){panel="preamp"}
+            sectionItem(entrance) { PreferenceSection("增益与声道") {
+                SettingsRow(null, "前置增益","${decimal(config.preampDb)} dB"){panel="preamp"}
                 SettingsLink("左右平衡","${decimal(config.balanceDb)} dB"){panel="balance"}
                 DspToggleRow("左右声道交换",null,config.swap,active){update(config.copy(swap=it))}
             } }
-            item {
+        } else if (section == "advanced") {
+            sectionItem(entrance) {
                 Text("参数均衡器 · ${config.bands.size}/10",style=MaterialTheme.typography.titleMedium)
                 Text("每个频段可独立开关和编辑",style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
                 FlowRow(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
@@ -77,9 +104,11 @@ fun DspPanel(config: DspConfig, connected: Boolean, update: (DspConfig) -> Unit,
             }
             items(config.bands.size) {index->
                 val band=config.bands[index]
-                SettingsGroup("频段 ${index+1}") {
-                    DspToggleRow(band.kind.label,"${band.frequencyHz.toInt()} Hz · ${decimal(band.gainDb)} dB · Q ${decimal(band.q)}",band.enabled,active){update(config.copy(bands=config.bands.toMutableList().apply{this[index]=band.copy(enabled=it)}))}
-                    Row {MotionTextButton({editIndex=index}){Text("编辑频段")};MotionTextButton({update(config.copy(bands=config.bands.filterIndexed{i,_->i!=index}))}){Text("移除频段")}}
+                Box(entrance) {
+                    SettingsGroup("频段 ${index+1}") {
+                        DspToggleRow(band.kind.label,"${band.frequencyHz.toInt()} Hz · ${decimal(band.gainDb)} dB · Q ${decimal(band.q)}",band.enabled,active){update(config.copy(bands=config.bands.toMutableList().apply{this[index]=band.copy(enabled=it)}))}
+                        Row {MotionTextButton({editIndex=index}){Text("编辑频段")};MotionTextButton({update(config.copy(bands=config.bands.filterIndexed{i,_->i!=index}))}){Text("移除频段")}}
+                    }
                 }
             }
         }
@@ -185,5 +214,5 @@ private fun decimal(value: Double) = String.format(Locale.ROOT, "%.1f", value)
 
 @Composable
 private fun DspToggleRow(title:String,detail:String?,checked:Boolean,enabled:Boolean,onChange:(Boolean)->Unit) {
-    Box(Modifier.padding(horizontal=16.dp,vertical=8.dp)) { ToggleRow(title,detail,checked,enabled,onChange) }
+    SettingsToggle(title, checked, detail, enabled = enabled, change = onChange)
 }

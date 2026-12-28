@@ -247,7 +247,7 @@ export function RecognitionSettings({ page = "all", onOpenGlossary }: { page?: "
       <div className="settings-group-body">
       {savedCloud && <p className="settings-field-hint">开启后会自动向 {savedCloud.id === "gemini" ? "Google" : savedCloud.name} 发送整首的字幕文字，可能产生费用。</p>}
       <div className="settings-row automatic-subtitle-row">
-        <SettingLabel htmlFor="automatic-translation" label="自动翻译" help="使用已保存的服务翻译当前音轨的全部台词，优先处理播放位置附近的字幕。识别和翻译可同时进行。检测到中文字幕时跳过。" />
+        <SettingLabel htmlFor="automatic-translation" label="自动翻译" help="开启自动抓取后，会先查找中文字幕。找不到时才使用已保存的服务翻译原文，优先处理播放位置附近的台词。识别和翻译可同时进行。" />
         <input id="automatic-translation" className="toggle-switch" type="checkbox" role="switch" checked={playbackSettings.autoTranslation} disabled={busy}
           onChange={e => savePlayback({ autoTranslation: e.target.checked })} />
       </div>
@@ -379,7 +379,7 @@ export function RecognitionSettings({ page = "all", onOpenGlossary }: { page?: "
     <section className="settings-card settings-group-card" data-settings-group="recognition" hidden={page === "translation"} aria-labelledby="automatic-subtitle-heading">
       <div className="settings-group-header"><h3 id="automatic-subtitle-heading">播放时识别</h3><small>自动保存</small></div>
       <div className="settings-group-body">
-      <div className="settings-row"><SettingLabel htmlFor="automatic-recognition" label="自动识别" help={`仅无字幕时：已有中文字幕、日语字幕或其他字幕都跳过识别，未完成的识别缓存可继续。全自动识别：即使已有字幕，也补齐识别原文，保留原字幕文件。缺少识别模型或运行库时跳过，不自动下载。`} /><Select id="automatic-recognition" value={snapshot.settings.autoRecognition ?? "off"} disabled={busy} options={[{ value: "off", label: "不自动识别" }, { value: "missing", label: "仅无字幕时自动识别" }, { value: "all", label: "全自动识别" }]} onValueChange={value => {
+      <div className="settings-row"><SettingLabel htmlFor="automatic-recognition" label="自动识别" help="开启自动抓取后，两种自动识别模式都会先查找字幕，找不到可用字幕时才识别。关闭自动抓取后，选择「全自动识别」可在已有字幕时补齐识别原文。缺少识别模型或运行库时跳过，不自动下载。" /><Select id="automatic-recognition" value={snapshot.settings.autoRecognition ?? "off"} disabled={busy} options={[{ value: "off", label: "不自动识别" }, { value: "missing", label: "仅无字幕时自动识别" }, { value: "all", label: "全自动识别" }]} onValueChange={value => {
         const autoRecognition = value as AutoRecognitionMode;
         void run(async () => { await callCommand("save_recognition_settings", { settings: { ...snapshot.settings, autoRecognition } }); setDraft(value => value ? { ...value, autoRecognition } : value); });
       }} /></div>

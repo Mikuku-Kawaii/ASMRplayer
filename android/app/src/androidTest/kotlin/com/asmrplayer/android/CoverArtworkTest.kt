@@ -39,7 +39,9 @@ class CoverArtworkTest {
         try {
             val uri=save(thumbnail,"thumbnail.png")
             val dao=AndroidBackend.get(context).database.library()
-            dao.putWork(LibraryWork(id,null,"","Synthetic cover",coverUri=uri))
+            // These covers are private to this test. Their files and server disappear
+            // afterwards and should never be loaded by later home/pager tests.
+            dao.putWork(LibraryWork(id,null,"","Synthetic cover",coverUri=uri,inLibrary=false))
             dao.putAsset(WorkAsset("$id-intermediate", id, "", "cover_logo.png", save(intermediate, "intermediate.png"), "png"))
             dao.putAsset(WorkAsset("$id-wrong",id,"","a_illustration.png",save(wrong,"wrong.png"),"png"))
             dao.putAsset(WorkAsset("$id-original",id,"","b_特典画像.png",save(original,"original.png"),"png"))
@@ -69,7 +71,8 @@ class CoverArtworkTest {
             val thumbnail = "${server.base}/media/cover"
             try {
                 backend.online.account.setApiBase(server.base)
-                backend.database.library().putWork(LibraryWork(workId, null, "", "Synced artwork", coverUri = thumbnail))
+                backend.database.library().putWork(LibraryWork(workId, null, "", "Synced artwork",
+                    coverUri = thumbnail, inLibrary = false))
                 backend.database.metadata().put(CatalogMetadata(workId, origin = server.base, sourceId = "123456"))
                 assertEquals(16, CoverArtwork.best(context, thumbnail, workId, 384)!!.width)
                 assertEquals(0, server.treeRequests.get())

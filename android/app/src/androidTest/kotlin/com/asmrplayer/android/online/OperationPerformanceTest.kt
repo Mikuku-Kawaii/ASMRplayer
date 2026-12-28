@@ -53,7 +53,8 @@ class OperationPerformanceTest {
             }
             for(i in 0 until n.childCount)n.getChild(i)?.let(::visit)
         }
-        waitFor(10000){inst.uiAutomation.rootInActiveWindow?.let(::visit);matches.isNotEmpty()}
+        try { waitFor(10000){inst.uiAutomation.rootInActiveWindow?.let(::visit);matches.isNotEmpty()} }
+        catch (e: IllegalStateException) { throw IllegalStateException("No visible control matching $label", e) }
         return if(bottom)matches.maxBy{it.centerY()} else matches.first()
     }
     private fun transcriptBounds(): Rect {
@@ -111,6 +112,8 @@ class OperationPerformanceTest {
         backend.library.works.first().filter { it.id != imported.workId && it.title == "Synthetic online work" && it.inLibrary }
             .forEach { backend.library.setMembership(it.id,false) }
         val cover = File(context.filesDir, "frame-cover.png")
+        val silence = if (InstrumentationRegistry.getArguments().getString("detailCheck") == "true")
+            File(context.filesDir, "frame-silence.wav").apply { writeBytes(server.bytes) } else null
         val bitmap = Bitmap.createBitmap(128, 96, Bitmap.Config.ARGB_8888)
         bitmap.eraseColor(0xff647aa4.toInt())
         cover.outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }; bitmap.recycle()
@@ -123,6 +126,8 @@ class OperationPerformanceTest {
                 for (j in 0..2) {
                     val track = "$id-$j"
                     dao.putTrack(LibraryTrack(track,id,"音轨 $j","WAV")); dao.putVersion(TrackVersion(track,track,"wav"))
+                    if (silence != null && j == 0) dao.putSource(MediaSource(track, track, null,
+                        silence.name, Uri.fromFile(silence).toString(), silence.length()))
                 }
             }
             for (lang in listOf("original","translation")) {
@@ -190,8 +195,49 @@ class OperationPerformanceTest {
             main { LibraryPlayback.play(p,listOf(version),resume=false) }.get(12,TimeUnit.SECONDS)
             waitFor(15000) {main{p.isPlaying && p.currentPosition>300}}
             main {p.addListener(playbackListener)}
-            val tabs=listOf("音频库","发现","喜欢","队列").map {center(bounds(it,bottom=true))}
+            val tabs=listOf("音频库","发现","喜欢","歌单").map {center(bounds(it,bottom=true))}
             val args = InstrumentationRegistry.getArguments()
+            if (args.getString("detailCheck") == "true") {
+                val card = center(bounds("打开 作品 ", partial = true))
+                fun visit() {
+                    tap(card)
+                    SystemClock.sleep(600)
+                    val back = center(bounds("返回"))
+                    tap(back)
+                    SystemClock.sleep(650)
+                    bounds("打开 作品 ", partial = true)
+                }
+                visit()
+                repeat(3) { measure("detail", it + 1, ::visit) }
+                tap(card)
+                SystemClock.sleep(650)
+                val track = center(bounds("音轨 3", partial = true))
+                val info = center(bounds("介绍"))
+                val files = center(bounds("附件"))
+                fun sections() {
+                    for (tab in listOf(info, track, files, track)) {
+                        tap(tab)
+                        SystemClock.sleep(380)
+                    }
+                }
+                sections()
+                repeat(3) { measure("sections", it + 1, ::sections) }
+                bounds("选择音轨")
+                val song = center(bounds("音轨 0", partial = true))
+                fun playAndReturn() {
+                    tap(song)
+                    SystemClock.sleep(720)
+                    tap(center(bounds("收起播放页")))
+                    SystemClock.sleep(650)
+                    bounds("选择音轨")
+                }
+                playAndReturn()
+                repeat(3) { measure("player", it + 1, ::playAndReturn) }
+                main { LibraryPlayback.play(p,listOf(version),resume=false) }.get(12,TimeUnit.SECONDS)
+                waitFor(15000) {main{p.isPlaying && p.currentMediaItem?.mediaId==version}}
+                tap(center(bounds("返回")))
+                SystemClock.sleep(700)
+            }
             if (args.getString("refreshCheck") == "true") {
                 val model = main { ViewModelProvider(requireNotNull(ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED).filterIsInstance<MainActivity>().firstOrNull()))[PlayerViewModel::class.java] }
                 for (index in tabs.indices) {
@@ -225,6 +271,10 @@ class OperationPerformanceTest {
             fun scrollRun(){repeat(4){drag(a,b)};repeat(4){drag(b,a)};SystemClock.sleep(300)}
             scrollRun()
             repeat(3){measure("library",it+1,::scrollRun)}
+            if (args.getString("navigationOnly") == "true") {
+                check(main {p.isPlaying && p.currentMediaItem?.mediaId==version})
+                return
+            }
             if (args.getString("glassCheck") == "true") {
                 val host = requireNotNull(activity())
                 val model = main { ViewModelProvider(host)[PlayerViewModel::class.java] }

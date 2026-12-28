@@ -66,7 +66,7 @@ impl Database {
         self.with_conn(|conn| read(conn, version_id))
     }
     pub fn toggle_version_favorite(&self, version_id: &str) -> AppResult<MediaAffinity> {
-        self.with_conn(|conn| {
+        self.with_local_edit(|conn| {
             let tx = conn.transaction()?;
             let before = read(&tx, version_id)?;
             if before.is_version_favorite {

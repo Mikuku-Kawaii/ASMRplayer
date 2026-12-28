@@ -21,6 +21,13 @@ import androidx.compose.ui.unit.dp
 
 internal val LocalUiMotion = compositionLocalOf { true }
 
+/** Overlay only slow requests. Adding a row here would shift the content during navigation. */
+@Composable
+internal fun RouteLoadingIndicator() {
+    val visible by produceState(false) { kotlinx.coroutines.delay(250); value = true }
+    if (visible) LinearProgressIndicator(Modifier.statusBarsPadding().fillMaxWidth().height(3.dp))
+}
+
 /** Also reacts when the system animation setting changes while this screen is open. */
 @Composable
 internal fun rememberUiMotion(lowEffects: Boolean): Boolean {
@@ -53,26 +60,39 @@ internal fun motionColor(target: Color): Color = animateColorAsState(target,
 /** Animate the semantic palette together, including contrast pairs, when choosing a preset. */
 @Composable
 internal fun motionColors(target: ColorScheme, enabled: Boolean): ColorScheme {
-    @Composable fun color(value: Color) = animateColorAsState(value,
-        if (enabled) tween(220) else snap(), label = "theme color").value
+    // Keep the same scheme instance when playback, navigation or library state changes.
+    var displayed by remember { mutableStateOf(target) }
+    LaunchedEffect(target, enabled) {
+        if (enabled && displayed !== target) {
+            val from = displayed
+            animate(0f, 1f, animationSpec = tween(220)) { fraction, _ ->
+                displayed = if (fraction >= 1f) target else blendScheme(from, target, fraction)
+            }
+        } else displayed = target
+    }
+    return if (enabled) displayed else target
+}
+
+private fun blendScheme(from: ColorScheme, target: ColorScheme, fraction: Float): ColorScheme {
+    fun color(a: Color, b: Color) = if (a == b) a else androidx.compose.ui.graphics.lerp(a, b, fraction)
     return target.copy(
-        primary = color(target.primary), onPrimary = color(target.onPrimary),
-        primaryContainer = color(target.primaryContainer), onPrimaryContainer = color(target.onPrimaryContainer),
-        inversePrimary = color(target.inversePrimary), secondary = color(target.secondary),
-        onSecondary = color(target.onSecondary), secondaryContainer = color(target.secondaryContainer),
-        onSecondaryContainer = color(target.onSecondaryContainer), tertiary = color(target.tertiary),
-        onTertiary = color(target.onTertiary), tertiaryContainer = color(target.tertiaryContainer),
-        onTertiaryContainer = color(target.onTertiaryContainer), background = color(target.background),
-        onBackground = color(target.onBackground), surface = color(target.surface), onSurface = color(target.onSurface),
-        surfaceVariant = color(target.surfaceVariant), onSurfaceVariant = color(target.onSurfaceVariant),
-        surfaceTint = color(target.surfaceTint), inverseSurface = color(target.inverseSurface),
-        inverseOnSurface = color(target.inverseOnSurface), error = color(target.error), onError = color(target.onError),
-        errorContainer = color(target.errorContainer), onErrorContainer = color(target.onErrorContainer),
-        outline = color(target.outline), outlineVariant = color(target.outlineVariant), scrim = color(target.scrim),
-        surfaceBright = color(target.surfaceBright), surfaceDim = color(target.surfaceDim),
-        surfaceContainer = color(target.surfaceContainer), surfaceContainerLow = color(target.surfaceContainerLow),
-        surfaceContainerLowest = color(target.surfaceContainerLowest), surfaceContainerHigh = color(target.surfaceContainerHigh),
-        surfaceContainerHighest = color(target.surfaceContainerHighest))
+        primary = color(from.primary, target.primary), onPrimary = color(from.onPrimary, target.onPrimary),
+        primaryContainer = color(from.primaryContainer, target.primaryContainer), onPrimaryContainer = color(from.onPrimaryContainer, target.onPrimaryContainer),
+        inversePrimary = color(from.inversePrimary, target.inversePrimary), secondary = color(from.secondary, target.secondary),
+        onSecondary = color(from.onSecondary, target.onSecondary), secondaryContainer = color(from.secondaryContainer, target.secondaryContainer),
+        onSecondaryContainer = color(from.onSecondaryContainer, target.onSecondaryContainer), tertiary = color(from.tertiary, target.tertiary),
+        onTertiary = color(from.onTertiary, target.onTertiary), tertiaryContainer = color(from.tertiaryContainer, target.tertiaryContainer),
+        onTertiaryContainer = color(from.onTertiaryContainer, target.onTertiaryContainer), background = color(from.background, target.background),
+        onBackground = color(from.onBackground, target.onBackground), surface = color(from.surface, target.surface), onSurface = color(from.onSurface, target.onSurface),
+        surfaceVariant = color(from.surfaceVariant, target.surfaceVariant), onSurfaceVariant = color(from.onSurfaceVariant, target.onSurfaceVariant),
+        surfaceTint = color(from.surfaceTint, target.surfaceTint), inverseSurface = color(from.inverseSurface, target.inverseSurface),
+        inverseOnSurface = color(from.inverseOnSurface, target.inverseOnSurface), error = color(from.error, target.error), onError = color(from.onError, target.onError),
+        errorContainer = color(from.errorContainer, target.errorContainer), onErrorContainer = color(from.onErrorContainer, target.onErrorContainer),
+        outline = color(from.outline, target.outline), outlineVariant = color(from.outlineVariant, target.outlineVariant), scrim = color(from.scrim, target.scrim),
+        surfaceBright = color(from.surfaceBright, target.surfaceBright), surfaceDim = color(from.surfaceDim, target.surfaceDim),
+        surfaceContainer = color(from.surfaceContainer, target.surfaceContainer), surfaceContainerLow = color(from.surfaceContainerLow, target.surfaceContainerLow),
+        surfaceContainerLowest = color(from.surfaceContainerLowest, target.surfaceContainerLowest), surfaceContainerHigh = color(from.surfaceContainerHigh, target.surfaceContainerHigh),
+        surfaceContainerHighest = color(from.surfaceContainerHighest, target.surfaceContainerHighest))
 }
 
 @Composable

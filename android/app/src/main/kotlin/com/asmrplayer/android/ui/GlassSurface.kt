@@ -30,13 +30,17 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 
+// Blur operates on a downsampled strip. Scale its kernel by the same factor to keep the
+// visible radius constant on high-density displays.
+private val backdropScale = if (Build.VERSION.SDK_INT >= 33) .25f else .5f
+
 /** Only the page records into this layer. Controls are drawn as siblings, never sampled. */
 class GlassBackdrop(val layer: GraphicsLayer, val filtered: GraphicsLayer, val blur: androidx.compose.ui.graphics.RenderEffect?, val margin: Int, val refraction: Boolean) {
     var origin by mutableStateOf(Offset.Zero)
     var dockBounds by mutableStateOf(Rect.Zero)
     // Drawing coordinates are consumed in the same frame; they are not UI state.
     var filteredOrigin = Offset.Zero
-    val sampleScale = if (Build.VERSION.SDK_INT >= 33) .5f else 1f
+    val sampleScale = backdropScale
 }
 
 @Composable
@@ -44,7 +48,7 @@ fun rememberGlassBackdrop(refraction: Boolean = true): GlassBackdrop {
     val layer = rememberGraphicsLayer()
     val filtered = rememberGraphicsLayer()
     val density = LocalDensity.current
-    val radius = with(density) { 24.dp.toPx() } * (if (Build.VERSION.SDK_INT >= 33) .5f else 1f)
+    val radius = with(density) { 24.dp.toPx() } * backdropScale
     val margin = with(density) { 76.dp.roundToPx() }
     val blur = remember(radius) { if(Build.VERSION.SDK_INT>=31) {
         val saturation = android.graphics.ColorMatrix().apply {
@@ -95,7 +99,7 @@ fun GlassSurface(source: GlassBackdrop, lowEffects: Boolean, modifier: Modifier 
     val margin = with(density) { 22.dp.roundToPx() }
     val edge = with(density) { 14.dp.toPx() }
     val strength = with(density) { (if(active) 6.8.dp else 4.dp).toPx() }
-    val optical = remember(source.refraction) { if (source.refraction && Build.VERSION.SDK_INT >= 33) GlassRefraction() else null }
+    val optical = remember(source.refraction, lowEffects) { if (!lowEffects && source.refraction && Build.VERSION.SDK_INT >= 33) GlassRefraction() else null }
     val shape = RoundedCornerShape(50)
     val scheme = MaterialTheme.colorScheme
     val sampling = Build.VERSION.SDK_INT >= 31 && !lowEffects

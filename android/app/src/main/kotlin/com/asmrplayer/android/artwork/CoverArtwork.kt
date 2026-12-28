@@ -68,18 +68,18 @@ internal object CoverArtwork {
     suspend fun best(context: Context, uri: String?, workId: String?, maxEdge: Int) =
         best(context, request(context, uri, workId, maxEdge))
 
-    suspend fun best(context: Context, request: Request): Bitmap? = withContext(Dispatchers.IO) {
+    suspend fun best(context: Context, request: Request, firstMatch: ((Bitmap) -> Unit)? = null): Bitmap? = withContext(Dispatchers.IO) {
         peek(request)?.let { return@withContext it }
         val key = request.key
         locks[(key.hashCode() and Int.MAX_VALUE) % locks.size].withLock {
             peek(request)?.let { return@withLock it }
             if (recentlyFailed(request)) return@withLock null
             val result = try {
-                if (key.edge > 1024) largeImageSlot.withLock { slots.withPermit { select(context, request) } }
+                if (key.edge > 1024) largeImageSlot.withLock { slots.withPermit { select(context, request, firstMatch) } }
                 else slots.withPermit { select(context, request) }
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) { Selection(null) }
-            val bitmap = result.bitmap
+            val bitmap = result.bitmap?.apply { prepareToDraw() }
             if (bitmap == null) failures.put(key, android.os.SystemClock.elapsedRealtime() + 20_000)
             else if (bitmap.allocationByteCount <= cache.maxSize()) {
                 val validUntil = if (result.retryUpgrade) android.os.SystemClock.elapsedRealtime() + 30_000 else Long.MAX_VALUE
@@ -89,7 +89,7 @@ internal object CoverArtwork {
         }
     }
 
-    private suspend fun select(context: Context, request: Request): Selection {
+    private suspend fun select(context: Context, request: Request, firstMatch: ((Bitmap) -> Unit)? = null): Selection {
         val key = request.key
         val owner = key.workId?.let {
             val epoch = context.getSharedPreferences("artwork-revisions", Context.MODE_PRIVATE).getLong(it, 0)
@@ -104,7 +104,7 @@ internal object CoverArtwork {
         val workId = key.workId ?: return Selection(reference?.let { readUri(context, it, key.edge, null) })
         val onlineWork = source?.takeIf { workId == LibraryIndex.id("asmr_one", it.origin, it.sourceId) }
         return loadOriginal(context, workId, key.edge, reference, key.revision, requireNotNull(owner),
-            onlineWork?.sourceId, account)
+            onlineWork?.sourceId, account, firstMatch)
     }
 
     fun refresh(context: Context, workId: String) {
@@ -140,7 +140,8 @@ internal object CoverArtwork {
 
     /** Resolve attachment identities on demand; do not persist expiring media URLs. */
     private suspend fun loadOriginal(context: Context, workId: String, maxEdge: Int, referenceUri: String?,
-        revision: Long, owner: String, sourceId: String?, account: ProviderAccountState): Selection {
+        revision: Long, owner: String, sourceId: String?, account: ProviderAccountState,
+        firstMatch: ((Bitmap) -> Unit)?): Selection {
         val backend=AndroidBackend.get(context)
         val dao=backend.database.library()
         val local=dao.observeAssets(workId).first().filter { it.available && coverComparisonCandidate(it.relativePath) }
@@ -165,6 +166,8 @@ internal object CoverArtwork {
         fun edge(bitmap: Bitmap?) = bitmap?.let { maxOf(it.width, it.height) } ?: 0
         var best: Bitmap? = null
         fun consider(bitmap: Bitmap?) {
+            // Let the detail page show an already validated cover while larger originals are resolved.
+            if (best == null && bitmap != null) firstMatch?.invoke(bitmap)
             if (edge(bitmap) > edge(best)) best = bitmap
         }
         suspend fun scan(candidates: List<Candidate>) {

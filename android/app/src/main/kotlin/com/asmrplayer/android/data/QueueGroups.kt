@@ -56,7 +56,7 @@ interface QueueGroupDao {
 /** Saved lists hold stable work or version IDs. Playback state belongs to the media session. */
 class QueueGroupRepository(private val db: LibraryDatabase) {
     val groups = db.queueGroups().observe()
-    suspend fun create(name: String, ids: List<String> = emptyList(), works: List<CollectionWork>? = null): String = db.withTransaction {
+    suspend fun create(name: String, ids: List<String> = emptyList(), works: List<CollectionWork>? = null): String = db.withLocalEdit {
         val title = name.trim(); require(title.isNotBlank() && title.length <= 80)
         validate(ids)
         if (works != null) { require(ids.isEmpty()); validateWorks(works) }
@@ -64,14 +64,14 @@ class QueueGroupRepository(private val db: LibraryDatabase) {
         db.queueGroups().put(QueueGroup(id, title, QueueGroup.encode(ids), (db.queueGroups().all().maxOfOrNull { it.sortOrder } ?: -1) + 1, works?.let(CollectionWork::encode)))
         id
     }
-    suspend fun rename(id: String, name: String) = db.withTransaction {
+    suspend fun rename(id: String, name: String) = db.withLocalEdit {
         require(name.trim().isNotBlank() && name.trim().length <= 80)
         db.queueGroups().get(id)?.let { db.queueGroups().put(it.copy(name = name.trim())) }
     }
     private suspend fun validateWorks(items: List<CollectionWork>) {
         for (item in items) require(item.valid() && db.library().work(item.id) != null)
     }
-    suspend fun addWorks(id: String, items: List<CollectionWork>): List<String> = db.withTransaction {
+    suspend fun addWorks(id: String, items: List<CollectionWork>): List<String> = db.withLocalEdit {
         val group = requireNotNull(db.queueGroups().get(id)).also { require(it.isWorks) }
         validateWorks(items)
         val seen = group.ids().toMutableSet()
@@ -79,7 +79,7 @@ class QueueGroupRepository(private val db: LibraryDatabase) {
         db.queueGroups().put(group.copy(workItems = CollectionWork.encode(group.works() + added)))
         added.map { it.id }
     }
-    suspend fun add(id: String, ids: List<String>): List<String> = db.withTransaction {
+    suspend fun add(id: String, ids: List<String>): List<String> = db.withLocalEdit {
         validate(ids)
         val group = requireNotNull(db.queueGroups().get(id))
         require(!group.isWorks)
@@ -88,29 +88,29 @@ class QueueGroupRepository(private val db: LibraryDatabase) {
         added
     }
     suspend fun remove(id: String, version: String) = removeItems(id, setOf(version))
-    suspend fun removeItems(id: String, ids: Set<String>) = db.withTransaction {
+    suspend fun removeItems(id: String, ids: Set<String>) = db.withLocalEdit {
         db.queueGroups().get(id)?.let { g ->
             db.queueGroups().put(if (g.isWorks) g.copy(workItems = CollectionWork.encode(g.works().filterNot { it.id in ids }))
                 else g.copy(versionIds = QueueGroup.encode(g.ids().filterNot(ids::contains))))
         }
     }
-    suspend fun move(id: String, version: String, target: Int, expected: List<String>) = db.withTransaction {
+    suspend fun move(id: String, version: String, target: Int, expected: List<String>) = db.withLocalEdit {
         val group = requireNotNull(db.queueGroups().get(id)); require(group.ids() == expected)
         val ordered = expected.toMutableList(); require(ordered.remove(version) && target in 0..ordered.size)
         ordered.add(target, version)
         val members = group.works().associateBy { it.id }
         db.queueGroups().put(if (group.isWorks) group.copy(workItems = CollectionWork.encode(ordered.map(members::getValue))) else group.copy(versionIds = QueueGroup.encode(ordered)))
     }
-    suspend fun moveGroup(id: String, delta: Int) = db.withTransaction {
-        val all = db.queueGroups().all(); val kind = all.firstOrNull { it.id == id }?.isWorks ?: return@withTransaction
+    suspend fun moveGroup(id: String, delta: Int) = db.withLocalEdit {
+        val all = db.queueGroups().all(); val kind = all.firstOrNull { it.id == id }?.isWorks ?: return@withLocalEdit
         val groups = all.filter { it.isWorks == kind }.toMutableList(); val index = groups.indexOfFirst { it.id == id }
         if (index >= 0 && index + delta in groups.indices) {
             val item = groups.removeAt(index); groups.add(index + delta, item)
             groups.forEachIndexed { order, group -> db.queueGroups().put(group.copy(sortOrder = order.toLong())) }
         }
     }
-    suspend fun delete(id: String) = db.withTransaction { db.queueGroups().delete(id) }
-    suspend fun restore(group: QueueGroup) = db.withTransaction { db.queueGroups().put(group) }
+    suspend fun delete(id: String) = db.withLocalEdit { db.queueGroups().delete(id) }
+    suspend fun restore(group: QueueGroup) = db.withLocalEdit { db.queueGroups().put(group) }
     private suspend fun validate(ids: List<String>) {
         require(ids.size <= 500 && ids.all { db.library().version(it) != null })
     }

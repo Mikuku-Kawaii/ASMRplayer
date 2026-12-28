@@ -82,7 +82,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
     private val syncStatusMutable = MutableStateFlow<com.asmrplayer.android.sync.SyncStatus?>(null)
     val syncStatus = syncStatusMutable.asStateFlow()
-    private var announcedResume: String? = null
+    private val resumeNotices = application.getSharedPreferences("sync-resume-notices", Application.MODE_PRIVATE)
     private val foreground = MutableStateFlow(true)
     internal val floatingSubtitles = AndroidBackend.get(application).floatingSubtitles
     fun setForeground(visible: Boolean) {
@@ -166,9 +166,15 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                         val status=withContext(Dispatchers.IO) { AndroidBackend.get(getApplication()).sync.status() }
                         syncStatusMutable.value=status
                         status.resume?.let { resume ->
-                            if(announcedResume!=resume.optString("id")) {
-                                announcedResume=resume.optString("id")
-                                feedback("另一台设备有更新的收听位置", "继续收听") {resumeSynced(resume.getString("id"),status.provider)}
+                            val notice = resume.optString("noticeId", resume.getString("id"))
+                            val key = status.provider.name
+                            if (resumeNotices.getString(key, null) != notice) {
+                                resumeNotices.edit().putString(key, notice).apply()
+                                feedback("另一台设备有更新的收听位置", "继续收听") {
+                                    val latest = syncStatusMutable.value?.takeIf { it.provider == status.provider }?.resume
+                                    if (latest != null && latest.optString("noticeId", latest.getString("id")) == notice)
+                                        resumeSynced(latest.getString("id"), status.provider)
+                                }
                             }
                         }
                     } catch(e:CancellationException) { throw e } catch(_:Exception) { /* Sync page exposes binding errors. */ }

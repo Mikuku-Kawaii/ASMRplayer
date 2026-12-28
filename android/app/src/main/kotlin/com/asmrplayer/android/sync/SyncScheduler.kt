@@ -3,6 +3,7 @@ package com.asmrplayer.android.sync
 import android.content.Context
 import androidx.work.*
 import com.asmrplayer.android.data.AndroidBackend
+import com.asmrplayer.android.data.LocalChange
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -16,6 +17,10 @@ data class AutoSyncPolicy(
 object SyncScheduler {
     private const val PERIODIC = "device-sync-periodic"
     private const val FOREGROUND = "device-sync-foreground"
+    private const val CHANGE = "device-sync-change"
+    private const val EDIT_WINDOW_MS = 600L
+    private const val POSITION_INTERVAL_MS = 120_000L
+    private val queued = mutableMapOf<Storage, LocalChange>()
 
     private fun saved(c: Context): Storage? {
         val value =
@@ -36,13 +41,16 @@ object SyncScheduler {
             )
     }
 
+    @Synchronized
     fun select(c: Context, id: Storage) {
+        val old = saved(c)
         check(
             c.getSharedPreferences("sync-selection", Context.MODE_PRIVATE)
                 .edit()
                 .putString("provider", id.name)
                 .commit()
         )
+        if (old != null && old != id) discard(c, old)
         WorkManager.getInstance(c).cancelUniqueWork(FOREGROUND)
         configure(c)
     }
@@ -61,6 +69,7 @@ object SyncScheduler {
 
     fun error(c: Context, id: Storage) = prefs(c, id).getString("error", "") ?: ""
 
+    @Synchronized
     fun save(c: Context, p: AutoSyncPolicy, id: Storage) {
         require(p.intervalMinutes in listOf(15, 30, 60, 180, 360))
         check(
@@ -71,6 +80,7 @@ object SyncScheduler {
                 .putInt("interval", p.intervalMinutes)
                 .commit()
         )
+        if (!p.periodic) discard(c, id)
         configure(c)
         if (!p.foreground) WorkManager.getInstance(c).cancelUniqueWork(FOREGROUND)
     }
@@ -122,13 +132,66 @@ object SyncScheduler {
             )
     }
 
-    internal fun attempted(c: Context, id: Storage) {
-        prefs(c, id).edit().putLong("attempt", System.currentTimeMillis()).apply()
+    // Keep the first deadline, even with frequent playback checkpoints.
+    // An edit may overtake a pending position, never the other way around.
+    @Synchronized
+    internal fun changed(c: Context, change: LocalChange) {
+        val id = saved(c) ?: return
+        if (queued[id] == LocalChange.EDIT || queued[id] == change || !policy(c, id).periodic) return
+        val batch = prefs(c, id).getLong("batch", 1L)
+        val delay = if (change == LocalChange.EDIT) EDIT_WINDOW_MS else POSITION_INTERVAL_MS
+        try {
+            val request = OneTimeWorkRequestBuilder<AutoSyncWorker>()
+                .setInitialDelay(delay, TimeUnit.MILLISECONDS)
+                .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+                .setInputData(workDataOf("provider" to id.name, "batch" to batch))
+                .addTag("$CHANGE-$id")
+                .build()
+            WorkManager.getInstance(c).enqueueUniqueWork(
+                "$CHANGE-$id-$batch-$change", ExistingWorkPolicy.KEEP, request
+            )
+            queued[id] = change
+        } catch (_: Exception) {
+            // A scheduling failure must not turn a committed edit into a UI error.
+            result(c, false, id)
+        }
     }
 
-    internal fun result(c: Context, success: Boolean, id: Storage) {
+    // Advance before taking the snapshot. Changes during an upload therefore
+    // have a different work name and cannot be dropped by KEEP.
+    @Synchronized
+    internal fun attempted(c: Context, id: Storage): Long {
+        queued.remove(id)
+        val p = prefs(c, id)
+        val batch = p.getLong("batch", 1L)
+        p.edit().putLong("batch", batch + 1).putLong("attempt", System.currentTimeMillis()).apply()
+        return batch
+    }
+
+    @Synchronized
+    internal fun discard(c: Context, id: Storage) {
+        queued.remove(id)
+        val p = prefs(c, id)
+        val batch = p.getLong("batch", 1L)
+        p.edit().putLong("batch", batch + 1).putLong("covered", batch).apply()
+        WorkManager.getInstance(c).cancelAllWorkByTag("$CHANGE-$id")
+    }
+
+    internal fun shouldRun(c: Context, id: Storage, batch: Long, periodic: Boolean): Boolean {
+        if (saved(c) != id) return false
+        val policy = policy(c, id)
+        val p = prefs(c, id)
+        if (batch > 0) return policy.periodic && batch > p.getLong("covered", 0L)
+        if (!(if (periodic) policy.periodic else policy.foreground)) return false
+        return System.currentTimeMillis() - p.getLong("success", 0L) !in 0L until 60_000L
+    }
+
+    internal fun result(c: Context, success: Boolean, id: Storage, batch: Long = 0L) {
         prefs(c, id)
             .edit()
+            .apply {
+                if (success) putLong("covered", batch).putLong("success", System.currentTimeMillis())
+            }
             .putString("error", if (success) "" else "自动同步未完成，将在下次触发时重试；可手动同步查看原因")
             .apply()
     }
@@ -141,16 +204,12 @@ class AutoSyncWorker(context: Context, params: WorkerParameters) :
             val id =
                 Storage.entries.find { it.name == inputData.getString("provider") }
                     ?: return@withContext Result.success()
-            if (id != SyncScheduler.selected(applicationContext))
-                return@withContext Result.success()
-            val p = SyncScheduler.policy(applicationContext, id)
-            if (!(if (inputData.getBoolean("periodic", false)) p.periodic else p.foreground))
-                return@withContext Result.success()
-            SyncScheduler.attempted(applicationContext, id)
+            val batch = inputData.getLong("batch", 0L)
+            val periodic = inputData.getBoolean("periodic", false)
+            if (!SyncScheduler.shouldRun(applicationContext, id, batch, periodic)) return@withContext Result.success()
             try {
                 val repo = AndroidBackend.get(applicationContext).sync
-                if (!repo.connected()) return@withContext Result.success()
-                repo.sync(id)
+                repo.syncAutomatically(id, batch, periodic)
                 Result.success()
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e

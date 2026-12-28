@@ -192,9 +192,22 @@ pub enum ListeningStatus {
     Played,
 }
 
+/// A second library entry with the same complete audio inventory. Its playback
+/// timeline and library operations still belong to its own work ID.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OnlineCopy {
+    pub id: String,
+    pub resume: bool,
+    pub favorite: bool,
+    pub downloaded: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub online_copy: Option<OnlineCopy>,
     #[serde(default)]
     pub has_recognized_subtitle: bool,
     #[serde(default)]
@@ -323,6 +336,10 @@ pub struct DirectoryGroupOption {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkDetailDto {
+    #[serde(default)]
+    pub authors: String,
+    #[serde(default)]
+    pub metadata_provider: String,
     #[serde(default)]
     pub has_recognized_subtitle: bool,
     #[serde(default)]
@@ -1314,6 +1331,8 @@ pub fn compute_sleep_fade_multiplier(remaining_seconds: i64, fade_out_seconds: i
 pub struct PlaybackSnapshot {
     pub event_seq: u64,
     pub session_generation: u64,
+    #[serde(default)]
+    pub fetching_subtitles: bool,
     pub state: String, // "idle" | "resolving" | "loading" | "playing" | "paused" | "buffering" | "ended" | "error"
     pub current_queue_item_id: Option<String>,
     pub current_work_id: Option<String>,

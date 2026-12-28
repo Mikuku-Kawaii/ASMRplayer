@@ -46,6 +46,8 @@ internal fun DownloadPage(data: OnlineScreenState, state: PlayerScreenState, mod
     var notificationHint by rememberSaveable { mutableStateOf(true) }
     var details by rememberSaveable { mutableStateOf<String?>(null) }
     var filter by rememberSaveable { mutableStateOf("all") }
+    val filters = listOf("all" to "全部","active" to "下载中","attention" to "待处理","done" to "已完成")
+    val entrance = Modifier.sectionEntrance(filter, filters.indexOfFirst { it.first == filter })
     val tasks = data.tasks.filter { when (filter) {
         "done" -> it.state == "COMPLETED"
         "active" -> it.state in setOf("QUEUED", "DOWNLOADING", "VERIFYING")
@@ -53,6 +55,7 @@ internal fun DownloadPage(data: OnlineScreenState, state: PlayerScreenState, mod
         else -> true
     } }
     val grouped = tasks.groupBy { state.lookup.forVersion(it.versionId)?.id ?: data.assets[it.assetId]?.workId }
+    val motion = LocalUiMotion.current
     var expanded by rememberSaveable(filter) { mutableStateOf<String?>(null) }
     LazyColumn(Modifier.navigationBarsPadding(), contentPadding = PageSpace.padding, verticalArrangement = Arrangement.spacedBy(8.dp)) {
         item {
@@ -63,7 +66,7 @@ internal fun DownloadPage(data: OnlineScreenState, state: PlayerScreenState, mod
                 }
                 MotionTextButton({ open("storage") }) { Text("存储") }
             }
-            PageTabs(filter,listOf("all" to "全部","active" to "下载中","attention" to "待处理","done" to "已完成")){filter=it}
+            PageTabs(filter,filters){filter=it}
         }
         if (!notifications && notificationHint && data.tasks.any { it.state in setOf("QUEUED", "DOWNLOADING", "VERIFYING") }) item {
             MaintenanceRow("后台通知未开启") {
@@ -83,7 +86,7 @@ internal fun DownloadPage(data: OnlineScreenState, state: PlayerScreenState, mod
             MaintenanceStatus(error, error = true)
             MotionTextButton(model.online::observeTasks) { Text("重新读取任务") }
         } }
-        if (data.tasksReady && data.tasksError == null && tasks.isEmpty()) item {
+        if (data.tasksReady && data.tasksError == null && tasks.isEmpty()) sectionItem(entrance) {
             MaintenanceCard {
                 Text(when (filter) { "active" -> "没有正在下载的文件"; "attention" -> "没有暂停或失败的任务"; "done" -> "还没有已完成的下载"; else -> "这里还没有下载任务" }, style = MaterialTheme.typography.titleMedium)
                 MaintenanceHint(if (data.tasks.isEmpty()) "在发现页打开作品，选择音轨分组或单个文件下载。" else "其他文件可在“全部”中查看。")
@@ -93,7 +96,7 @@ internal fun DownloadPage(data: OnlineScreenState, state: PlayerScreenState, mod
         }
         grouped.forEach { (workId,groupTasks) ->
             val key = workId ?: "other"
-            item(key="group:$key") {
+            sectionItem(entrance, key = "group:$key") {
                 val work = state.lookup.byId[workId]
                 val done = groupTasks.count { it.state == "COMPLETED" }
                 val failed = groupTasks.count { it.state == "FAILED" }
@@ -123,7 +126,7 @@ internal fun DownloadPage(data: OnlineScreenState, state: PlayerScreenState, mod
                 val canPause = groupTasks.filter { it.state in setOf("QUEUED","DOWNLOADING") && it.id !in data.taskBusy }
                 val canResume = groupTasks.filter { it.state in setOf("PAUSED","FAILED") && it.id !in data.taskBusy }
                 item(key="actions:$key") {
-                    FlowRow(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                    FlowRow(if (motion) Modifier.animateItem() else Modifier, horizontalArrangement=Arrangement.spacedBy(8.dp)) {
                         if (canPause.isNotEmpty()) MotionTextButton({canPause.forEach {model.online.taskAction(it.id,"pause")}}){Text("暂停本组")}
                         if (canResume.isNotEmpty()) MotionTextButton({canResume.forEach {model.online.taskAction(it.id,"resume")}}){Text("继续或重试本组")}
                     }
@@ -142,7 +145,7 @@ internal fun DownloadPage(data: OnlineScreenState, state: PlayerScreenState, mod
                 if (work != null && !hidden) DropdownMenuItem(text = { Text("查看作品") }, onClick = { close(); open("audio:${work.id}") })
                 DropdownMenuItem(text = { Text("删除下载", color = MaterialTheme.colorScheme.error) }, enabled = !busy, onClick = { close(); removing = task.id })
             }
-            CardActions(fileTitle, menu = actions) {
+            CardActions(fileTitle, modifier = if (motion) Modifier.animateItem() else Modifier, menu = actions) {
                 Column(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f).clickable { details = task.id }.heightIn(min = 48.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {

@@ -37,6 +37,23 @@ class SubtitleAutoMatchTest {
         online.account.setApiBase(ProviderAccount.DEFAULT_BASE)
         server.close(); db.close(); files.forEach { it.delete() }; Unit
     }
+    @Test fun manualFetchAddsOnlySubtitleAssetsToALocalWorkWhileAutomaticFetchIsOff() = runBlocking {
+        val dao = db.library()
+        dao.putWork(LibraryWork("local", null, "", "Synthetic", "RJ123456"))
+        dao.putTrack(LibraryTrack("track", "local", "01", "WAV"))
+        dao.putVersion(TrackVersion("local-version", "track", "wav"))
+        subtitles.packs.enable(false)
+        val before = server.requests.size
+        assertNull(subtitles.refreshOnlineSources("local-version", false))
+        assertEquals(before, server.requests.size)
+        assertEquals(1, subtitles.refreshOnlineSources("local-version", true))
+        assertFalse(subtitles.packs.enabled.value)
+        assertEquals("subtitle", dao.observeRemoteAssets("local").first().single().kind)
+        assertEquals("local-version", dao.observeVersions("local").first().single().id)
+        assertNull(dao.remote("local-version"))
+        assertEquals(12000, subtitles.load("local-version").original!!.cues.size)
+    }
+
     @Test fun existingOnlineWorkLoadsWithoutManualSelectionAndHonorsDisable() = runBlocking {
         val id = imported.versionIds.single()
         assertTrue(subtitles.sources(id).first().isEmpty())

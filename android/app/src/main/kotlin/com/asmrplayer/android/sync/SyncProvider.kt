@@ -17,7 +17,17 @@ enum class Storage(val title: String) {
     SUPABASE("Supabase"),
 }
 
-internal data class BindingStatus(val configured: Boolean, val connected: Boolean)
+internal data class BindingStatus(val configured: Boolean, val connected: Boolean, val label: String? = null)
+
+// Only expose an already-masked identifier to the settings UI.
+internal fun maskedAccount(name: String): String? {
+    val trimmed = name.trim()
+    if (trimmed.isEmpty()) return null
+    val domain = trimmed.substringAfterLast('@', "").takeIf {
+        it.contains('.') && it.all { c -> c.isLetterOrDigit() || c in ".-" }
+    }
+    return trimmed.take(1) + "•••" + (domain?.let { "@$it" } ?: "")
+}
 
 internal sealed interface LoginInput {
     data class Email(val email:String,val password:String,val signup:Boolean=false):LoginInput
@@ -67,9 +77,9 @@ private const val GISTS = "https://api.github.com/gists"
 private const val GRAPH = "https://graph.microsoft.com/v1.0/me/drive/special/approot"
 private const val DESCRIPTION = "ASMR Player sync v1"
 
-private fun filename(device: String) = "asmr-sync-v1-$device.json"
+internal fun filename(device: String) = "asmr-sync-v1-$device.json"
 
-private val snapshot =
+internal val snapshot =
     Regex(
         "asmr-sync-v1-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\\.json"
     )

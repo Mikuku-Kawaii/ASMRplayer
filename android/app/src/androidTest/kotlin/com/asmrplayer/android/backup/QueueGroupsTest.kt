@@ -134,7 +134,7 @@ class QueueGroupsTest {
                 old.execSQL("INSERT INTO playback_session VALUES(1,'[]',-1,123,NULL,NULL,NULL,NULL,0)")
                 old.version=7
             }
-            val migrated=Room.databaseBuilder(context,LibraryDatabase::class.java,name).addMigrations(MIGRATION_7_8,MIGRATION_8_9).build()
+            val migrated=Room.databaseBuilder(context,LibraryDatabase::class.java,name).addMigrations(MIGRATION_7_8,MIGRATION_8_9, MIGRATION_9_10).build()
             try {
                 assertTrue(migrated.library().work("work")!!.favorite)
                 assertEquals(123L,migrated.library().session()!!.positionMs)

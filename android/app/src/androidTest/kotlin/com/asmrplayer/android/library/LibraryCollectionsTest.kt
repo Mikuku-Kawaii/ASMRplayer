@@ -129,7 +129,7 @@ class LibraryCollectionsTest {
                 old.execSQL("INSERT INTO playback_session VALUES(1,'[\"version\"]',0,123,NULL,NULL,NULL,NULL,0)")
                 old.version = 3
             }
-            val migrated = Room.databaseBuilder(context, LibraryDatabase::class.java, name).addMigrations(MIGRATION_3_4, MIGRATION_4_5, com.asmrplayer.android.sync.MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8).build()
+            val migrated = Room.databaseBuilder(context, LibraryDatabase::class.java, name).addMigrations(MIGRATION_3_4, MIGRATION_4_5, com.asmrplayer.android.sync.MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10).build()
             try {
                 assertTrue(migrated.library().work("work")!!.favorite)
                 assertTrue(migrated.library().work("work")!!.inLibrary)

@@ -18,7 +18,6 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.input.pointer.pointerInput
@@ -72,6 +71,7 @@ internal fun QueueGroupsPage(state: PlayerScreenState, model: PlayerViewModel, b
     }
     val works = category ?: (counts.second == 0 && counts.first > 0)
     val motion = LocalUiMotion.current
+    val entrance = Modifier.sectionEntrance(works, if (works) 0 else 1)
     val label = if (works) "作品集" else "音轨歌单"
     val groups = remember(data.groups, works) { data.groups.filter { it.isWorks == works } }
     val current = if (works) state.currentWork?.id else state.queue.getOrNull(state.index)?.id
@@ -95,7 +95,6 @@ internal fun QueueGroupsPage(state: PlayerScreenState, model: PlayerViewModel, b
 
     PlaylistSurface {
         BoxWithConstraints(Modifier.fillMaxSize()) {
-            val side = if (maxWidth >= 390.dp) 24.dp else 16.dp
             val scale = LocalDensity.current.fontScale
             val columns = when {
                 maxWidth >= 600.dp -> GridCells.Adaptive(160.dp * scale.coerceIn(1f, 1.6f))
@@ -103,37 +102,37 @@ internal fun QueueGroupsPage(state: PlayerScreenState, model: PlayerViewModel, b
                 else -> GridCells.Fixed(2)
             }
             Column {
-                Row(Modifier.fillMaxWidth().heightIn(min = 62.dp).padding(horizontal = side),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    Text("我的歌单", Modifier.weight(1f).semantics { heading() }, fontSize = 28.sp, fontWeight = FontWeight.Bold)
-                    val c = MaterialTheme.colorScheme
-                    MotionIconButton({
+                HomeHeader {
+                    Text("我的歌单", Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleLarge,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    GlyphButton(Glyph.Plus, "新建$label", {
                         category = works
                         creating = true
-                    }, Modifier.size(48.dp).background(c.primaryContainer, CircleShape)
-                        .semantics { contentDescription = "新建$label" }, enabled = !data.busy && !creating) {
-                        AppGlyph(Glyph.Plus, Modifier.size(23.dp), c.primary)
-                    }
+                    }, enabled = !data.busy && !creating)
+                    GlyphButton(Glyph.Settings, "设置", { open("settings") })
                 }
                 LazyVerticalGrid(columns, Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(start = side, end = side, top = 4.dp, bottom = bottom),
-                    horizontalArrangement = Arrangement.spacedBy(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = bottom),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     item(span = { GridItemSpan(maxLineSpan) }, contentType = "queue") {
                         PlaylistQueueLink(state, open)
                     }
                     item(span = { GridItemSpan(maxLineSpan) }, contentType = "tabs") {
-                        PlaylistTypes(works, counts) { category = it }
+                        PageTabs(works, listOf(true to "作品集", false to "音轨歌单"),
+                            counts = mapOf(true to counts.first, false to counts.second)) { category = it }
                     }
                     if (data.error != null) item(span = { GridItemSpan(maxLineSpan) }) { GroupFeedback(data) }
                     if (!data.ready && data.error == null) item(span = { GridItemSpan(maxLineSpan) }) { LoadingRing() }
                     if (data.ready && groups.isEmpty() && !creating) item(span = { GridItemSpan(maxLineSpan) }) {
-                        EmptyContent("还没有$label", if (works) "点击右上角加号新建作品集，或从音频库和发现添加整部作品。"
-                            else "点击右上角加号新建歌单，或从作品详情挑选音轨。", Glyph.Queue)
+                        Box(entrance) {
+                            EmptyContent("还没有$label", if (works) "点击右上角加号新建作品集，或从音频库和发现添加整部作品。"
+                                else "点击右上角加号新建歌单，或从作品详情挑选音轨。", Glyph.Queue)
+                        }
                     }
                     items(groups, key = { it.id }, contentType = { "playlist" }) { group ->
                         val tile = if (motion) Modifier.animateItem(fadeInSpec = tween(160),
                             placementSpec = tween(240, easing = MotionEase), fadeOutSpec = tween(110)) else Modifier
-                        PlaylistTile(group, state, playing = group == playingGroup, modifier = tile,
+                        PlaylistTile(group, state, playing = group == playingGroup, modifier = tile.then(entrance),
                             open = { open("queue-group:${group.id}") },
                             play = { append -> model.playSaved(group, append = append) })
                     }
@@ -161,7 +160,12 @@ internal fun SavedQueuePage(id: String, state: PlayerScreenState, model: PlayerV
     val ids = remember(group) { group.ids() }
     val info = rememberPlaylistInfo(group, state)
     val collection by model.collections.state.collectAsStateWithLifecycle()
-    val history = remember(collection.history) { collection.history.groupBy { it.workId } }
+    val history = remember(collection.history, group.isWorks) {
+        if (group.isWorks) collection.history.groupBy { it.workId } else emptyMap()
+    }
+    val positions = remember(collection.history, group.isWorks) {
+        if (group.isWorks) emptyMap() else collection.history.associateBy { it.versionId }
+    }
     val compatible = data.groups.filter { it.isWorks == group.isWorks }
     val itemName = if (group.isWorks) "作品" else "音轨"
     var converting by rememberSaveable(id) { mutableStateOf(false) }
@@ -243,7 +247,8 @@ internal fun SavedQueuePage(id: String, state: PlayerScreenState, model: PlayerV
                     PlaylistMemberRow(
                         index, ids.lastIndex, work?.takeUnless { hidden }, title,
                         if (dragging == index) "松开移至第 ${target + 1} 项" else subtitle,
-                        if (group.isWorks || hidden) null else entry?.durationMs?.takeIf { it > 0 }?.let(::playlistDuration) ?: "—",
+                        if (group.isWorks || hidden || entry == null) null
+                        else state.trackProgress(current, model.positionMs, entry.durationMs, positions[version]),
                         current, current && state.playRequested && !state.ended, canOpen, editing,
                         modifier = if (motion) Modifier.animateItem(fadeInSpec = tween(150),
                             placementSpec = tween(230, easing = MotionEase), fadeOutSpec = tween(110)) else Modifier,
@@ -306,12 +311,6 @@ internal fun SavedQueuePage(id: String, state: PlayerScreenState, model: PlayerV
         if(compatible.indexOf(group)<compatible.lastIndex)SettingsLink("下移歌单",""){model.queueGroups.moveGroup(id,1);options=false}
         SettingsLink("删除歌单","保留音频文件与当前播放队列"){model.queueGroups.delete(group){options=false;back()}}
     }
-}
-
-private fun playlistDuration(ms: Long): String {
-    val seconds = ms / 1_000
-    return if (seconds < 3_600) "%02d:%02d".format(seconds / 60, seconds % 60)
-    else "%d:%02d:%02d".format(seconds / 3_600, seconds / 60 % 60, seconds % 60)
 }
 
 internal data class PlaylistChoice(val id:String,val title:String,val subtitle:String)

@@ -9,6 +9,8 @@ use tokio::sync::Notify;
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct AutomaticAttempt {
     generation: u64,
+    lookup: u64,
+    fetch_first: bool,
     version: String,
     settings: RecognitionSettings,
     next: Option<Next>,
@@ -91,6 +93,7 @@ pub(super) struct Track {
     changed: Notify,
     pub(super) version: String,
     generation: u64,
+    lookup: u64,
     pub(super) settings: RecognitionSettings,
     pub(super) automatic: bool,
     follow_playback: bool,
@@ -175,6 +178,12 @@ impl Track {
         }
         let now = service.playback.build_tick();
         now.session_generation == self.generation
+            && service.playback.subtitle_lookup(
+                self.generation,
+                &self.version,
+                self.next.is_some(),
+                false,
+            ) == Some(self.lookup)
             && (now.state == "playing"
                 || now.state == "paused" && self.settings.recognize_while_paused)
             && if let Some(next) = &self.next {
@@ -335,9 +344,27 @@ impl SubtitleTaskService {
             *attempted = None;
             return;
         }
-        let next = self.next_target(generation, &version, &settings);
+        // A pending lookup is not a failed attempt. Leave the plan retryable until
+        // playback has published a match or exhausted the available sources.
+        let fetch_first = super::super::subtitle_packs::enabled(&self.db);
+        let Some(lookup) = self
+            .playback
+            .subtitle_lookup(generation, &version, false, fetch_first)
+        else {
+            return;
+        };
+        // A slow next track must not delay work on the current one.
+        let next = self
+            .next_target(generation, &version, &settings)
+            .filter(|n| {
+                self.playback
+                    .subtitle_lookup(generation, &n.version, true, fetch_first)
+                    .is_some()
+            });
         let plan = AutomaticAttempt {
             generation,
+            lookup,
+            fetch_first,
             version: version.clone(),
             settings: settings.clone(),
             next,
@@ -346,7 +373,8 @@ impl SubtitleTaskService {
             return;
         }
         *attempted = Some(plan.clone());
-        if settings.auto_recognition != AutoRecognitionMode::All
+        if !fetch_first
+            && settings.auto_recognition != AutoRecognitionMode::All
             && self.prepare(std::slice::from_ref(&version)).await.is_err()
         {
             return;
@@ -376,7 +404,8 @@ impl SubtitleTaskService {
         }
         {
             let mut data = current.data.lock();
-            if settings.auto_recognition == AutoRecognitionMode::All
+            if !fetch_first
+                && settings.auto_recognition == AutoRecognitionMode::All
                 && !data.doc.original.is_empty()
             {
                 let Document { doc, expected, .. } = &mut *data;
@@ -485,13 +514,42 @@ impl SubtitleTaskService {
             .preferences
             .for_work(&self.subtitle_work_context(Some(version))?.work_id);
         let (_, _, expected, active) = self.playback.subtitle_context();
-        let mut doc = self.task_document(version, &settings, true)?;
+        let lookup = if next.is_some() {
+            self.playback
+                .subtitle_lookup(plan.generation, version, true, false)
+                .ok_or_else(|| error("正在抓取下一首字幕"))?
+        } else {
+            plan.lookup
+        };
+        // With discovery enabled even "all" must not replace a usable external
+        // subtitle with a previously recognized transcript.
+        let mut doc = if plan.fetch_first {
+            let cues = if next.is_some() {
+                self.playback
+                    .prepared_subtitles(plan.generation, version)
+                    .unwrap_or_default()
+            } else {
+                expected.clone()
+            };
+            self.document_from_cues(version, cues)?
+        } else {
+            self.task_document(version, &settings, true)?
+        };
         let duration = next
             .as_ref()
             .map_or_else(|| self.playback.build_tick().duration_ms, |n| n.duration)
             .unwrap_or(0);
-        let mut recognize = !doc.recognition_complete
-            && self.automatic_recognition_allowed(&doc, &settings)?
+        let needs_audio = if doc.recognition_complete {
+            false
+        } else if plan.fetch_first {
+            // An unreadable attachment is a miss, not a reason to suppress ASR.
+            settings.auto_recognition != AutoRecognitionMode::Off
+                && !doc.source_key.starts_with("external:")
+                && doc.reference_subtitles.is_empty()
+        } else {
+            self.automatic_recognition_allowed(&doc, &settings)?
+        };
+        let mut recognize = needs_audio
             && self
                 .recognition
                 .require_engine_for(&settings.preferences.recognition_engine)
@@ -555,6 +613,7 @@ impl SubtitleTaskService {
         Ok(Arc::new(Track {
             version: version.clone(),
             generation: plan.generation,
+            lookup,
             automatic: true,
             follow_playback: true,
             data: Mutex::new(Document {
@@ -605,6 +664,7 @@ impl SubtitleTaskService {
         let track = Arc::new(Track {
             version: doc.version_id.clone(),
             generation,
+            lookup: 0,
             automatic: false,
             follow_playback,
             recognize,

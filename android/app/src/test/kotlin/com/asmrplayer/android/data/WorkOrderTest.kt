@@ -22,6 +22,26 @@ class WorkOrderTest {
         assertTrue(plan.ids.size <= MAX_PLAYBACK_VERSIONS)
     }
 
+    @Test fun preparedTrackQueueMatchesEveryTappedRowInTheVisibleDirectory() {
+        val groups = listOf("wav", "mp3", "特典").map { path ->
+            List(5) { track(path, if (path == "wav") "wav" else "mp3", it.toString()) }
+        }
+        for (mode in ContinuationMode.entries) {
+            val prefs = FilePreferences(format = AudioFormatPreference.Wav, continuation = mode)
+            val edits = WorkOrder(excluded = setOf("mp3:mp3"))
+            for (group in groups) for (items in listOf(group, groups.flatten())) for (explicit in listOf(false, true)) {
+                val visible = group.map { it.id }
+                val queues = FolderSequence.queues(items, prefs, edits, visible, explicit)
+                val work = if (mode == ContinuationMode.Off) visible
+                    else FolderSequence.plan(items, prefs, edits, visible.first().takeIf { explicit }).ids
+                assertEquals(work, queues.work)
+                visible.forEach { id ->
+                    assertEquals(FolderSequence.plan(items, prefs, edits, id).ids, queues.fromTrack)
+                }
+            }
+        }
+    }
+
     @Test fun desktopAndAndroidFollowTheSameFolderTree() {
         val cases = JSONArray(File("../../src-tauri/src/services/work_order_cases.json").readText())
         for (i in 0 until cases.length()) {

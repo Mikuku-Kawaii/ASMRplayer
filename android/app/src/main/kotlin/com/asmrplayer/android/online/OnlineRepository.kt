@@ -8,6 +8,8 @@ import com.asmrplayer.android.library.ResolvedVersion
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import org.json.JSONObject
 
 class AsmrOneProvider(val account: ProviderAccount, val http: HttpTransport,
@@ -109,6 +111,9 @@ class AsmrOneProvider(val account: ProviderAccount, val http: HttpTransport,
             }
             recovered ?: throw error
         }
+        when (body.trim()) {
+            "", "null", "{}", "[]" -> throw OnlineException(OnlineError.NOT_FOUND, "来源未找到该作品")
+        }
         return parse { readWork(body) }.also {
             if (!lookup.matches(it)) throw OnlineException(OnlineError.SOURCE_CHANGED, "来源返回的作品身份不一致")
         }
@@ -185,10 +190,18 @@ data class ImportedOnlineWork(val workId: String, val versionsByPath: Map<String
     val versionIds get() = versionsByPath.values.toList()
 }
 
-class OnlineRepository(private val db: LibraryDatabase, val provider: AsmrOneProvider) {
+class OnlineRepository internal constructor(
+    private val db: LibraryDatabase,
+    val provider: AsmrOneProvider,
+    private val lookupStore: suspend (String) -> Dlsite.Product,
+) {
+    constructor(db: LibraryDatabase, provider: AsmrOneProvider) :
+        this(db, provider, { Dlsite.fetch(provider.http, it) })
+
     private val dao = db.library()
     val account get() = provider.account
     val accountLibrary = AccountLibraryImport(db, provider)
+    private val metadataSlots = Semaphore(4)
     fun assets(workId: String) = dao.observeRemoteAssets(workId)
     suspend fun browse(query: String = "", page: Int = 1, order: String = "release", ascending: Boolean = false, filters:BrowseFilters=BrowseFilters()): OnlinePage {
         val prefs = dao.observePreferences().first() ?: LibraryPreference()
@@ -235,9 +248,11 @@ class OnlineRepository(private val db: LibraryDatabase, val provider: AsmrOnePro
         val revision = detailCache.get(DetailKey(selectedAccount, detail.work.sourceId))
             ?.takeIf { it.value === detail }?.fetchedAt ?: System.currentTimeMillis()
         var artworkChanged = !reuseDetail
+        var addedToLibrary = false
         return db.withTransaction {
             val workId = LibraryIndex.id("asmr_one", base, detail.work.sourceId)
             val old = dao.work(workId)
+            addedToLibrary = addToLibrary && old?.inLibrary != true
             artworkChanged = artworkChanged || old == null || old.coverUri != detail.work.coverUrl
             dao.putWork(LibraryWork(workId, null, "", detail.work.title, detail.work.code, detail.work.coverUrl,
                 old?.favorite ?: false, old?.rating ?: detail.work.rating, old?.inLibrary == true || addToLibrary))
@@ -265,18 +280,55 @@ class OnlineRepository(private val db: LibraryDatabase, val provider: AsmrOnePro
                 }
             }
             ImportedOnlineWork(workId, versionsByPath, assetIds, coverId)
-        }.also { if (artworkChanged) com.asmrplayer.android.artwork.CoverArtwork.invalidate(it.workId) }
+        }.also {
+            if (addedToLibrary) db.onLocalChange(LocalChange.EDIT)
+            if (artworkChanged) com.asmrplayer.android.artwork.CoverArtwork.invalidate(it.workId)
+        }
     }
     /** Refresh only provider metadata. Collection membership and track identities stay owned by the library. */
-    suspend fun refreshMetadata(workId:String, sourceId:String) {
-        val selectedAccount=account.state.value
-        val work=provider.work(sourceId,selectedAccount.apiBase)
-        check(account.state.value==selectedAccount) { "来源已切换，请重试" }
+    internal suspend fun enrichImported(candidates: Map<String, String>) = coroutineScope {
+        val selected = account.state.value
+        candidates.entries.chunked(4).forEach { batch ->
+            if (account.state.value != selected) return@coroutineScope
+            batch.map { (id, code) -> async {
+                metadataSlots.withPermit {
+                    try { refreshMetadata(id, code, automatic = true) }
+                    catch (e: CancellationException) { throw e }
+                    catch (_: Exception) { /* Keep the local entry. Retry on rescan or manual refresh. */ }
+                }
+            } }.awaitAll()
+        }
+    }
+
+    suspend fun refreshMetadata(workId: String, sourceId: String, automatic: Boolean = false) {
+        val selectedAccount = account.state.value
+        val code = Dlsite.code(sourceId)
+        var store: Dlsite.Product? = null
+        val work = try {
+            provider.work(sourceId, selectedAccount.apiBase)
+        } catch (e: OnlineException) {
+            if (e.code != OnlineError.NOT_FOUND || code == null) throw e
+            lookupStore(code).also { store = it }.work
+        }
+        check(account.state.value == selectedAccount) { "来源已切换，请重试" }
         db.withTransaction {
             val old=requireNotNull(dao.work(workId)) { "作品已移除" }
-            dao.putWork(old.copy(title=work.title,code=work.code,coverUri=work.coverUrl ?: old.coverUri,
+            val previous = db.metadata().forWork(workId)
+            if (automatic && (old.code != code || previous != null)) return@withTransaction
+            val cover = if (automatic) old.coverUri ?: work.coverUrl else work.coverUrl ?: old.coverUri
+            dao.putWork(old.copy(title=work.title,code=work.code,coverUri=cover,
                 rating=if(old.rating=="UNRATED") work.rating else old.rating))
-            db.metadata().put(work.catalogMetadata(workId, selectedAccount.apiBase))
+            // A filename match doesn't verify any media. Keep file fingerprints
+            // stable when importing offline works, including ASMR.one matches.
+            val displayOnly = automatic || store != null
+            val metadata = work.catalogMetadata(workId, selectedAccount.apiBase)
+            db.metadata().put(metadata.copy(
+                origin = if (displayOnly) previous?.origin.orEmpty() else metadata.origin,
+                sourceId = if (displayOnly) previous?.sourceId.orEmpty() else metadata.sourceId,
+                authors = store?.authors ?: previous?.authors?.takeIf { old.code == work.code }.orEmpty(),
+                metadataProvider = if (store == null) "asmr_one" else "dlsite",
+                hasSubtitle = metadata.hasSubtitle || (store != null && previous?.hasSubtitle == true),
+            ))
         }
         com.asmrplayer.android.artwork.CoverArtwork.invalidate(workId)
     }

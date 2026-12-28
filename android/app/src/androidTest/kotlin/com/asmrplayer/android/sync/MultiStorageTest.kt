@@ -1,6 +1,11 @@
 package com.asmrplayer.android.sync
 
 import androidx.test.platform.app.InstrumentationRegistry
+import java.net.URL
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -21,12 +26,157 @@ class MultiStorageTest {
         return journal.getJSONObject("doc")
     }
 
+    @Test fun webDavCreatesOnlyMissingAppFolderAndConfirmsAccess() {
+        val root = "https://files.example.test/dav/"
+        val target = root + "ASMRplayer/"
+        val xml = """<D:multistatus xmlns:D="DAV:"><D:response><D:href>/dav/ASMRplayer/</D:href></D:response></D:multistatus>"""
+        val calls = mutableListOf<String>()
+        fun list(base: String, vararg codes: Int): Result<Set<String>> {
+            calls.clear()
+            val folder = WebDavDirectory.folder(URL(base + DAV_SHARED_FILE))
+            val client = OkHttpClient.Builder().addInterceptor { chain ->
+                val request = chain.request()
+                assertEquals(if (base.endsWith("/ASMRplayer/")) base else base + "ASMRplayer/", request.url.toString())
+                assertEquals("Basic YTpi", request.header("Authorization"))
+                calls += request.method
+                if (request.method == "PROPFIND") assertEquals("1", request.header("Depth"))
+                else assertNull(request.body)
+                Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
+                    .code(codes[calls.lastIndex]).message("fixture").body(xml.toResponseBody()).build()
+            }.build()
+            return runCatching { requireNotNull(WebDavDirectory.list(folder, "Basic YTpi", client)) }
+        }
+        for (code in listOf(201, 405, 409)) {
+            assertTrue(list(root, 404, code, 207).getOrThrow().isEmpty())
+            assertEquals(listOf("PROPFIND", "MKCOL", "PROPFIND"), calls)
+        }
+        assertTrue(list(root, 207).getOrThrow().isEmpty())
+        assertEquals(listOf("PROPFIND"), calls)
+        assertTrue(list(root, 401).exceptionOrNull()?.message.orEmpty().contains("用户名和密码或应用密码"))
+        assertEquals(listOf("PROPFIND"), calls)
+        for (base in listOf(root + "custom/", "https://nas.test:9000/", "https://cloud.test/storage/alice%20b/", target)) {
+            assertTrue(list(base, 404, 201, 207).getOrThrow().isEmpty())
+            assertEquals(listOf("PROPFIND", "MKCOL", "PROPFIND"), calls)
+        }
+        assertTrue(list(root, 404, 403).isFailure)
+        assertEquals(listOf("PROPFIND", "MKCOL"), calls)
+        assertTrue(list(root, 404, 405, 404).isFailure)
+        assertEquals(listOf("PROPFIND", "MKCOL", "PROPFIND"), calls)
+        assertTrue(list(root, 500).isFailure)
+        assertEquals(listOf("PROPFIND"), calls)
+    }
+
+    @Test fun webDavUsesDeviceFilesAndReadsSharedJournalWithoutStrongEtag() {
+        val peer = "asmr-sync-v1-2911994d-3d81-49e1-9ae0-fab40460f33e.json"
+        val root = "https://files.example.test/dav/"
+        val folder = root + "ASMRplayer/"
+        val xml = """<D:multistatus xmlns:D="DAV:">
+            <D:response><D:href>/dav/ASMRplayer/</D:href><D:propstat><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+            <D:response><D:href>/dav/ASMRplayer/$DAV_SHARED_FILE</D:href></D:response>
+            <D:response><D:href>https://untrusted.invalid/$peer</D:href></D:response>
+            <D:response><D:href>/dav/ASMRplayer/unrelated.txt</D:href></D:response>
+        </D:multistatus>"""
+        val calls = mutableListOf<String>()
+        var putStatus = 201
+        val dav = WebDavProvider(context, { resolved, auth ->
+            assertEquals(folder, resolved.url.toString())
+            assertTrue(resolved.createIfMissing)
+            assertTrue(auth.startsWith("Basic "))
+            WebDavDirectory.parse(xml.toByteArray())
+        }) { url ->
+            assertTrue(url.toString().startsWith(folder))
+            val file = url.toString().removePrefix(folder)
+            val output = java.io.ByteArrayOutputStream()
+            object : javax.net.ssl.HttpsURLConnection(url) {
+                override fun usingProxy() = false
+                override fun connect() = Unit
+                override fun disconnect() = Unit
+                override fun getCipherSuite() = "fixture"
+                override fun getLocalCertificates(): Array<java.security.cert.Certificate>? = null
+                override fun getServerCertificates() = emptyArray<java.security.cert.Certificate>()
+                override fun getInputStream() = remote().toString().byteInputStream()
+                override fun getOutputStream() = output
+                override fun getHeaderField(name: String) = "W/\"weak\""
+                override fun getResponseCode(): Int {
+                    calls += "$requestMethod $file"
+                    assertFalse(instanceFollowRedirects)
+                    if (requestMethod == "PUT") {
+                        assertEquals(name, file)
+                        assertTrue(SyncProtocol.selected(JSONObject(output.toString("UTF-8"))).getBoolean(key))
+                        return putStatus
+                    }
+                    return 200
+                }
+            }
+        }
+        val account = JSONObject().put("file", root + DAV_SHARED_FILE)
+            .put("username", "fixture").put("password", "fixture").toString()
+        dav.exchangeSyncData(account, device, SyncProtocol.empty())
+        assertEquals(listOf("GET $DAV_SHARED_FILE", "GET $peer", "PUT $name"), calls)
+        assertEquals(setOf(DAV_SHARED_FILE, peer), WebDavDirectory.parse(xml.replace("200 OK", "200").toByteArray()))
+        assertTrue(runCatching { WebDavDirectory.parse(xml.replace("200 OK", "507 Insufficient Storage").toByteArray()) }.isFailure)
+        assertTrue(runCatching { dav.uploadSyncData(account, "../bad", SyncProtocol.empty(), null) }.isFailure)
+        putStatus = 207
+        assertTrue(runCatching { dav.uploadSyncData(account, device, remote(), null) }.isFailure)
+    }
+
+    @Test fun webDavMigratesParentFilesOnlyWhenChildIsEmpty() {
+        val root = "https://cloud.test/share/alice/"
+        val target = root + "ASMRplayer/"
+        val directories = mutableListOf<String>()
+        val files = mutableListOf<String>()
+        val dav = WebDavProvider(context, { folder, _ ->
+            directories += folder.url.toString()
+            if (folder.createIfMissing) emptySet() else setOf(DAV_SHARED_FILE, name)
+        }) { url ->
+            object : javax.net.ssl.HttpsURLConnection(url) {
+                override fun usingProxy() = false
+                override fun connect() = Unit
+                override fun disconnect() = Unit
+                override fun getCipherSuite() = "fixture"
+                override fun getLocalCertificates(): Array<java.security.cert.Certificate>? = null
+                override fun getServerCertificates() = emptyArray<java.security.cert.Certificate>()
+                override fun getInputStream() = remote().toString().byteInputStream()
+                override fun getOutputStream() = java.io.ByteArrayOutputStream()
+                override fun getHeaderField(name: String): String? = null
+                override fun getResponseCode(): Int {
+                    files += "$requestMethod $url"
+                    return if (requestMethod == "PUT") 201 else 200
+                }
+            }
+        }
+        val account = JSONObject().put("file", root + DAV_SHARED_FILE)
+            .put("username", "fixture").put("password", "fixture").toString()
+        val doc = SyncProtocol.empty()
+        dav.exchangeSyncData(account, device, doc)
+        assertTrue(SyncProtocol.selected(doc).getBoolean(key))
+        assertEquals(listOf(target, root), directories)
+        assertEquals(listOf("GET $root$DAV_SHARED_FILE", "GET $root$name", "PUT $target$name"), files)
+    }
+
+    @Test fun webDavLoginChecksTheFolderWithoutReadingEverySnapshot() {
+        assumeTrue(context.packageName.endsWith(".drivetest"))
+        var listings = 0
+        val folder = "https://files.example.test/dav/fixtures/"
+        val dav = WebDavProvider(context, { resolved, _ ->
+            assertEquals(folder + "ASMRplayer/", resolved.url.toString())
+            assertTrue(resolved.createIfMissing)
+            listings++
+            setOf(DAV_SHARED_FILE, name)
+        }) { error("登录阶段不应重复下载快照") }
+        try {
+            dav.login(LoginInput.WebDav(folder, "fixture", "fixture"))
+            assertEquals(1, listings)
+            assertEquals(folder + DAV_SHARED_FILE, JSONObject(dav.accessToken()).getString("file"))
+        } finally { dav.logout() }
+    }
+
     @Test fun webDavMergesAgainAfterAConcurrentCreate() {
         assumeTrue(context.packageName.endsWith(".drivetest"))
         val replies = ArrayDeque(listOf(404, 404, 412, 200, 204))
         val writes = mutableListOf<String>()
-        val dav = WebDavProvider(context) { url ->
-            assertEquals("https://example.invalid/dav/asmr-player-sync-v1.json", url.toString())
+        val dav = WebDavProvider(context, listFiles = { _, _ -> null }) { url ->
+            assertEquals("https://example.invalid/dav/ASMRplayer/asmr-player-sync-v1.json", url.toString())
             val result = replies.removeFirst()
             val output = java.io.ByteArrayOutputStream()
             object : javax.net.ssl.HttpsURLConnection(url) {
@@ -51,7 +201,7 @@ class MultiStorageTest {
             }
         }
         try {
-            dav.login(LoginInput.WebDav("https://example.invalid/dav","user","fixture-password"))
+            dav.login(LoginInput.WebDav("https://example.invalid/dav/ASMRplayer","user","fixture-password"))
             val merged=SyncProtocol.empty()
             dav.exchangeSyncData(dav.accessToken(),device,merged)
             assertTrue(SyncProtocol.selected(merged).getBoolean(key))

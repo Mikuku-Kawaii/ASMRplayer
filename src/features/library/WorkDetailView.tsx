@@ -33,6 +33,7 @@ import {
   MediaAffinity,
   subscribeLibraryAffinity,
   callCommand,
+  type SubtitleFetchResult,
   formatDurationMs,
   normalizeAppError,
   AppError,
@@ -167,6 +168,7 @@ const WorkDetailContent: React.FC<WorkDetailViewProps & { initialDetail: WorkDet
   const sourceInput = detail?.onlineSources[0]?.sourceWorkId || detail?.rjCode || workCodeInput.trim();
   const [syncingMeta, setSyncingMeta] = useState(false);
   const [fetchingSubs, setFetchingSubs] = useState(false);
+  const [subtitleNotice, setSubtitleNotice] = useState("");
 
   const [favoritePending, setFavoritePending] = useState<string | null>(null);
   const favoriteGate = useRef(false);
@@ -355,15 +357,17 @@ const WorkDetailContent: React.FC<WorkDetailViewProps & { initialDetail: WorkDet
 
   const handleFetchOnlineSubtitles = async () => {
     setFetchingSubs(true);
+    setSubtitleNotice("");
     try {
-      const updated = await callCommand<WorkDetailDto>(
+      const result = await callCommand<SubtitleFetchResult>(
         "fetch_online_subtitles_for_work",
         {
           workId,
           rjOrId: sourceInput || null,
         }
       );
-      setDetail(updated);
+      setDetail(result.detail);
+      setSubtitleNotice(result.message);
     } catch (e) {
       onError(normalizeAppError(e));
     } finally {
@@ -626,7 +630,7 @@ const WorkDetailContent: React.FC<WorkDetailViewProps & { initialDetail: WorkDet
               className="btn btn-ghost btn-sm"
               disabled={syncingMeta || !sourceInput}
               onClick={() => { closeManagement(); void handleSyncFromAsmrOne(true); }}
-              title="从 asmr.one 同步标题、封面、社团、CV、标签与 R18 分级"
+              title="优先从 ASMR.one 获取资料，未收录时按作品编号查询 DLsite"
             >
               <RefreshCw size={15} />
               <span>同步元数据</span>
@@ -637,10 +641,10 @@ const WorkDetailContent: React.FC<WorkDetailViewProps & { initialDetail: WorkDet
               className="btn btn-ghost btn-sm"
               disabled={fetchingSubs}
               onClick={() => { closeManagement(); void handleFetchOnlineSubtitles(); }}
-              title="检索云端字幕或扫描本地字幕 (.lrc/.srt/.vtt)"
+              title="按作品编号匹配字幕，优先官中和人工汉化，缺少时再用 AI 字幕"
             >
               <RefreshCw size={15} />
-              <span>抓取字幕 ({detail.attachments.length})</span>
+              <span>{fetchingSubs ? "正在抓取字幕…" : "多来源抓取"}</span>
             </button>
 
             <button
@@ -668,6 +672,9 @@ const WorkDetailContent: React.FC<WorkDetailViewProps & { initialDetail: WorkDet
         </div>
       </div>
 
+      {(fetchingSubs || subtitleNotice) && <div role="status" className="settings-field-hint">
+        {fetchingSubs ? "正在匹配本地字幕并查询多个字幕来源…" : subtitleNotice}
+      </div>}
       <section className="detail-hero-card">
         <div className="detail-hero-layout">
           {detail.coverRef && coverFailed !== detail.coverRef && (
@@ -692,6 +699,8 @@ const WorkDetailContent: React.FC<WorkDetailViewProps & { initialDetail: WorkDet
             </div>
             <div className="work-card-meta" ref={voices.ref}>
               {detail.circleName && <span className="detail-circle" title={detail.circleName}>社团 {detail.circleName}</span>}
+              {detail.authors && <span className="detail-circle" title={detail.authors}>作者 {detail.authors}</span>}
+              {detail.metadataProvider === "dlsite" && <span className="detail-circle">资料来自 DLsite</span>}
               {detail.voiceActors.length > 0 && (
                 <span className="cv-list" data-open={voices.expanded}>
                   声优

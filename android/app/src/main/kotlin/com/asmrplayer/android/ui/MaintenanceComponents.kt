@@ -14,10 +14,14 @@ import androidx.compose.ui.unit.dp
 /** The same tonal surface as settings; glass remains on floating navigation and controls. */
 @Composable
 internal fun MaintenanceCard(title: String? = null, content: @Composable ColumnScope.() -> Unit) {
-    Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.surfaceContainerLow,
-        border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = .55f))) {
-        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            title?.let { Text(it, style = MaterialTheme.typography.titleMedium) }
+    val settings = LocalSettingsPage.current
+    Surface(Modifier.fillMaxWidth(), shape = if (settings) SettingsShape else RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        contentColor = if (settings) MaterialTheme.colorScheme.onSurface else contentColorFor(MaterialTheme.colorScheme.surfaceContainerLow),
+        border = if (settings) null else androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = .55f))) {
+        Column(Modifier.padding(if (settings) 16.dp else 14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            title?.let { Text(it, style = MaterialTheme.typography.titleMedium,
+                color = if (settings) MaterialTheme.colorScheme.primary else LocalContentColor.current) }
             content()
         }
     }

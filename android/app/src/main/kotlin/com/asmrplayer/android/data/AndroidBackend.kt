@@ -6,14 +6,23 @@ import com.asmrplayer.android.subtitles.SubtitleRepository
 import com.asmrplayer.android.playback.SessionPersistence
 import com.asmrplayer.android.online.*
 import com.asmrplayer.android.download.DownloadRepository
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
 /** Process-scoped data services. The MediaSessionService remains the sole playback owner. */
 class AndroidBackend private constructor(context: Context) {
-    internal val database = LibraryDatabase.open(context)
+    internal val database = LibraryDatabase.open(context).also { db ->
+        db.onLocalChange = { com.asmrplayer.android.sync.SyncScheduler.changed(context, it) }
+    }
     internal val sessions = SessionPersistence(database)
     private val transport = HttpTransport(context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0)
     val online = OnlineRepository(database, AsmrOneProvider(ProviderAccount(context, transport), transport))
-    val library = LibraryRepository(context, database, online::resolve)
+    private val importScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    val library = LibraryRepository(context, database, online::resolve) { candidates ->
+        importScope.launch { online.enrichImported(candidates) }
+    }
     val queueGroups = QueueGroupRepository(database)
     val subtitles = SubtitleRepository(context, database, online.provider)
     internal val playbackSubtitles = com.asmrplayer.android.subtitles.PlaybackSubtitles(this)

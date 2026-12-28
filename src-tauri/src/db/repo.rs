@@ -175,6 +175,15 @@ fn encode_base64(input: &[u8]) -> String {
     out
 }
 
+fn cover_with_fallback(cover: Option<String>, url: Option<String>) -> Option<String> {
+    let Some(url) = url.filter(|s| s.starts_with("https://") || s.starts_with("http://")) else {
+        return cover;
+    };
+    cover.filter(|s| s.starts_with("http://") || s.starts_with("https://") || s.starts_with("data:")
+        || fs::metadata(s).is_ok_and(|meta| meta.is_file() && meta.len() > 0))
+        .or(Some(url))
+}
+
 /// Converts a local cover file path into a `data:image/...;base64,...` URL so WebView2 renders it
 /// without cross-scheme blocking, while keeping `http(s)://` and `data:` URLs intact.
 /// Uses an in-memory bounded LRU cache (T904) to avoid repeated disk stats/reads during `list_works`.
@@ -197,21 +206,13 @@ pub fn resolve_cover_for_ui(raw_cover: Option<String>) -> Option<String> {
     let path = Path::new(&raw);
     let meta = match fs::metadata(path) {
         Ok(m) if m.is_file() && m.len() > 0 && m.len() <= 15 * 1024 * 1024 => m,
-        _ => {
-            let mut cache = COVER_DATA_URL_CACHE.lock();
-            cache.insert(raw.clone(), Some(raw.clone()));
-            return Some(raw);
-        }
+        _ => return Some(raw),
     };
     let _len = meta.len();
 
     let bytes = match fs::read(path) {
         Ok(b) => b,
-        Err(_) => {
-            let mut cache = COVER_DATA_URL_CACHE.lock();
-            cache.insert(raw.clone(), Some(raw.clone()));
-            return Some(raw);
-        }
+        Err(_) => return Some(raw),
     };
     let ext = path
         .extension()
@@ -482,7 +483,7 @@ impl Database {
 
         let online_meta: Option<Value> = conn
             .query_row(
-                "SELECT raw_metadata_json FROM work_sources WHERE work_id = ?1 ORDER BY refreshed_at DESC LIMIT 1",
+                "SELECT raw_metadata_json FROM display_work_sources WHERE work_id = ?1 ORDER BY refreshed_at DESC LIMIT 1",
                 params![work_id],
                 |r| r.get::<_, String>(0),
             )
@@ -564,7 +565,7 @@ impl Database {
 
     pub fn toggle_favorite(&self, work_id: &str) -> AppResult<bool> {
         let now = Utc::now().to_rfc3339();
-        self.with_conn(|conn| {
+        self.with_local_edit(|conn| {
             let exists: Option<String> = conn
                 .query_row(
                     "SELECT work_id FROM favorites WHERE work_id = ?1",
@@ -587,7 +588,7 @@ impl Database {
 
     pub fn toggle_collected(&self, work_id: &str) -> AppResult<bool> {
         let now = Utc::now().to_rfc3339();
-        self.with_conn(|conn| {
+        self.with_local_edit(|conn| {
             let exists: Option<String> = conn
                 .query_row(
                     "SELECT work_id FROM collected_works WHERE work_id = ?1",
@@ -779,7 +780,8 @@ impl Database {
                         lws.source_work_id,
                         lws.raw_metadata_json,
                         CASE WHEN c.work_id IS NOT NULL THEN 1 ELSE 0 END AS is_col,
-                        w.nsfw_detected, w.has_subtitle_metadata
+                        w.nsfw_detected, w.has_subtitle_metadata, w.metadata_cover_url,
+                        EXISTS(SELECT 1 FROM synced_imports i WHERE i.id=w.id)
                  FROM works w
                  LEFT JOIN favorites f ON f.work_id = w.id
                  LEFT JOIN collected_works c ON c.work_id = w.id
@@ -813,6 +815,8 @@ impl Database {
                     r.get::<_, i64>(16)? == 1,
                     r.get::<_, bool>(17)?,
                     r.get::<_, bool>(18)?,
+                    r.get::<_, Option<String>>(19)?,
+                    r.get::<_, bool>(20)?,
                 ))
             })?;
 
@@ -846,6 +850,8 @@ impl Database {
                     is_collected,
                     nsfw_detected,
                     has_subtitle_metadata,
+                    cover_url,
+                    synced_import,
                 ) = row?;
 
                 if filter == "favorites" && !is_favorite {
@@ -868,11 +874,11 @@ impl Database {
                 let (title, _desc, circle_name, cover_ref, voice_actors, tags) =
                     Self::resolve_effective_work_fields_from_data(
                         ov_map,
-                        online_meta.as_ref(),
+                        online_meta.as_ref().filter(|_| !synced_import),
                         &base_title,
                         &base_desc,
                         &base_circle,
-                        &base_cover,
+                        &cover_with_fallback(base_cover, cover_url),
                         &vas_json,
                         &tags_json,
                     );
@@ -902,6 +908,7 @@ impl Database {
                 }
 
                 results.push(WorkSummary {
+                    online_copy: None,
                     has_recognized_subtitle,
                     nsfw,
                     has_subtitle,
@@ -951,6 +958,11 @@ impl Database {
                 }
             }
             results.retain(|w| (filter != "local" || w.has_local) && (filter != "online" || w.has_online));
+            // Playlist entries retain their exact saved IDs. Smart collections
+            // apply their remaining conditions before folding matching copies.
+            if playlist_ids.is_none() && filter != "collection" {
+                super::work_copies::fold_copies(conn, &mut results)?;
+            }
             Ok(results)
         })
     }
@@ -973,7 +985,8 @@ impl Database {
         self.with_conn(|conn| {
             let row = conn
                 .query_row(
-                    "SELECT title, description, rj_code, circle_name, voice_actors_json, tags_json, cover_ref
+                    "SELECT title, description, rj_code, circle_name, voice_actors_json, tags_json, cover_ref,
+                            metadata_cover_url, EXISTS(SELECT 1 FROM synced_imports i WHERE i.id=works.id)
                      FROM works WHERE id = ?1",
                     params![work_id],
                     |r| {
@@ -985,6 +998,8 @@ impl Database {
                             r.get::<_, String>(4)?,
                             r.get::<_, String>(5)?,
                             r.get::<_, Option<String>>(6)?,
+                            r.get::<_, Option<String>>(7)?,
+                            r.get::<_, bool>(8)?,
                         ))
                     },
                 )
@@ -993,8 +1008,9 @@ impl Database {
                     AppError::new(ErrorCode::SourceNotFound, format!("未找到作品: {}", work_id))
                 })?;
 
-            let (base_title, base_desc, rj_code, base_circle, vas_json, tags_json, base_cover) =
+            let (base_title, base_desc, rj_code, base_circle, vas_json, tags_json, base_cover, cover_url, synced_import) =
                 row;
+            let base_cover = cover_with_fallback(base_cover, cover_url);
 
             let (title, _desc, circle_name, _ui_cover, voice_actors, _tags, overrides) =
                 Self::get_effective_work_fields(
@@ -1042,6 +1058,10 @@ impl Database {
                         ));
                     }
                 }
+            }
+
+            if synced_import && base_cover.as_ref().is_some_and(|cover| cover.starts_with("http://") || cover.starts_with("https://")) {
+                return Ok((title, rj_code, circle_name, voice_actors, base_cover, source_work_id));
             }
 
             // 2. Prefer an existing local file on disk:
@@ -1140,7 +1160,8 @@ impl Database {
                 .query_row(
                     "SELECT id, title, description, rj_code, circle_name, voice_actors_json, tags_json, cover_ref,
                             (SELECT 1 FROM favorites f WHERE f.work_id = works.id) AS is_fav,
-                            (SELECT 1 FROM collected_works c WHERE c.work_id = works.id) AS is_col
+                            (SELECT 1 FROM collected_works c WHERE c.work_id = works.id) AS is_col,
+                            metadata_cover_url
                      FROM works WHERE id = ?1",
                     params![work_id],
                     |r| {
@@ -1155,6 +1176,7 @@ impl Database {
                             r.get::<_, Option<String>>(7)?,
                             r.get::<_, Option<i64>>(8)?.unwrap_or(0) == 1,
                             r.get::<_, Option<i64>>(9)?.unwrap_or(0) == 1,
+                            r.get::<_, Option<String>>(10)?,
                         ))
                     },
                 )
@@ -1174,7 +1196,9 @@ impl Database {
                 base_cover,
                 is_favorite,
                 is_collected,
+                cover_url,
             ) = row;
+            let base_cover = cover_with_fallback(base_cover, cover_url);
             let rj_code = match rj_code {
                 Some(code) if !code.is_empty() => Some(code),
                 _ => imported_work_code(conn, work_id, &base_title)?,
@@ -1220,6 +1244,63 @@ impl Database {
                 }
             }
 
+            // Batch by work. Keep the same ordering within each track and version,
+            // including tracks with no versions and versions with no sources.
+            let mut by_version = HashMap::<String, Vec<MediaSourceDto>>::new();
+            {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT s.id,s.version_id,s.source_kind,s.provider,s.source_work_id,s.remote_file_id,
+                            s.remote_relative_path,s.root_id,s.relative_path,s.absolute_path,s.format,
+                            s.byte_size,s.content_sha256,s.availability
+                     FROM tracks t JOIN track_versions v ON v.track_id=t.id
+                     JOIN media_sources s ON s.version_id=v.id WHERE t.work_id=?1
+                     ORDER BY CASE s.source_kind WHEN 'local_imported' THEN 1 WHEN 'local_downloaded' THEN 2 ELSE 3 END, s.rowid")?;
+                let rows = stmt.query_map([work_id], |mr| {
+                    Ok(MediaSourceDto {
+                        id: mr.get(0)?,
+                        version_id: mr.get(1)?,
+                        source_kind: mr.get(2)?,
+                        provider: mr.get(3)?,
+                        source_work_id: mr.get(4)?,
+                        remote_file_id: mr.get(5)?,
+                        remote_relative_path: mr.get(6)?,
+                        root_id: mr.get(7)?,
+                        relative_path: mr.get(8)?,
+                        absolute_path: mr.get(9)?,
+                        format: mr.get(10)?,
+                        byte_size: mr.get(11)?,
+                        content_sha256: mr.get(12)?,
+                        availability: mr.get(13)?,
+                    })
+                })?;
+                for row in rows {
+                    let source = row?;
+                    by_version.entry(source.version_id.clone()).or_default().push(source);
+                }
+            }
+            let mut by_track = HashMap::<String, Vec<TrackVersionDto>>::new();
+            {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT v.id,v.track_id,v.version_label,v.duration_ms,v.content_fingerprint,v.association_state,
+                            COALESCE(p.position_ms,0),COALESCE(p.completed,0),f.version_id IS NOT NULL
+                     FROM tracks t JOIN track_versions v ON v.track_id=t.id
+                     LEFT JOIN playback_positions p ON p.version_id=v.id
+                     LEFT JOIN favorite_versions f ON f.version_id=v.id
+                     WHERE t.work_id=?1 ORDER BY v.created_at,v.id")?;
+                let rows = stmt.query_map([work_id], |r| {
+                    let id: String = r.get(0)?;
+                    Ok(TrackVersionDto {
+                        sources: by_version.remove(&id).unwrap_or_default(),
+                        id, track_id: r.get(1)?, version_label: r.get(2)?, duration_ms: r.get(3)?,
+                        content_fingerprint: r.get(4)?, association_state: r.get(5)?,
+                        position_ms: r.get(6)?, completed: r.get(7)?, is_favorite: r.get(8)?,
+                    })
+                })?;
+                for row in rows {
+                    let version = row?;
+                    by_track.entry(version.track_id.clone()).or_default().push(version);
+                }
+            }
             let mut tracks = Vec::new();
             let mut dir_groups_map: BTreeMap<String, (usize, std::collections::BTreeSet<String>)> =
                 BTreeMap::new();
@@ -1243,97 +1324,11 @@ impl Database {
                 for tr in t_rows {
                     let (t_id, w_id, t_title, logical_dir_path, group_label, sort_key) = tr?;
 
-                    let mut v_stmt = conn.prepare(
-                        "SELECT tv.id, tv.track_id, tv.version_label, tv.duration_ms, tv.content_fingerprint, tv.association_state,
-                                COALESCE(pp.position_ms, 0), COALESCE(pp.completed, 0)
-                         FROM track_versions tv
-                         LEFT JOIN playback_positions pp ON pp.version_id = tv.id
-                         WHERE tv.track_id = ?1
-                         ORDER BY tv.created_at ASC",
-                    )?;
-                    let v_rows = v_stmt.query_map(params![&t_id], |vr| {
-                        Ok((
-                            vr.get::<_, String>(0)?,
-                            vr.get::<_, String>(1)?,
-                            vr.get::<_, String>(2)?,
-                            vr.get::<_, Option<i64>>(3)?,
-                            vr.get::<_, Option<String>>(4)?,
-                            vr.get::<_, String>(5)?,
-                            vr.get::<_, i64>(6)?,
-                            vr.get::<_, i64>(7)? == 1,
-                        ))
-                    })?;
+                    let versions = by_track.remove(&t_id).unwrap_or_default();
 
-                    let mut versions = Vec::new();
-                    for vr in v_rows {
-                        let (
-                            v_id,
-                            tr_id,
-                            version_label,
-                            duration_ms,
-                            content_fingerprint,
-                            association_state,
-                            position_ms,
-                            completed,
-                        ) = vr?;
-
-                        let mut ms_stmt = conn.prepare(
-                            "SELECT id, version_id, source_kind, provider, source_work_id, remote_file_id,
-                                    remote_relative_path, root_id, relative_path, absolute_path, format,
-                                    byte_size, content_sha256, availability
-                             FROM media_sources WHERE version_id = ?1
-                             ORDER BY CASE source_kind
-                               WHEN 'local_imported' THEN 1
-                               WHEN 'local_downloaded' THEN 2
-                               ELSE 3 END ASC",
-                        )?;
-                        let ms_rows = ms_stmt.query_map(params![&v_id], |mr| {
-                            Ok(MediaSourceDto {
-                                id: mr.get(0)?,
-                                version_id: mr.get(1)?,
-                                source_kind: mr.get(2)?,
-                                provider: mr.get(3)?,
-                                source_work_id: mr.get(4)?,
-                                remote_file_id: mr.get(5)?,
-                                remote_relative_path: mr.get(6)?,
-                                root_id: mr.get(7)?,
-                                relative_path: mr.get(8)?,
-                                absolute_path: mr.get(9)?,
-                                format: mr.get(10)?,
-                                byte_size: mr.get(11)?,
-                                content_sha256: mr.get(12)?,
-                                availability: mr.get(13)?,
-                            })
-                        })?;
-
-                        let mut sources = Vec::new();
-                        for ms in ms_rows {
-                            let s = ms?;
-                            let entry = dir_groups_map
-                                .entry(logical_dir_path.clone())
-                                .or_insert_with(|| (0, std::collections::BTreeSet::new()));
-                            entry.1.insert(s.format.to_uppercase());
-                            sources.push(s);
-                        }
-
-                        versions.push(TrackVersionDto {
-                            is_favorite: conn.query_row("SELECT EXISTS(SELECT 1 FROM favorite_versions WHERE version_id=?1)", [&v_id], |r| r.get(0))?,
-                            id: v_id,
-                            track_id: tr_id,
-                            version_label,
-                            duration_ms,
-                            content_fingerprint,
-                            association_state,
-                            position_ms,
-                            completed,
-                            sources,
-                        });
-                    }
-
-                    let entry = dir_groups_map
-                        .entry(logical_dir_path.clone())
-                        .or_insert_with(|| (0, std::collections::BTreeSet::new()));
+                    let entry = dir_groups_map.entry(logical_dir_path.clone()).or_default();
                     entry.0 += 1;
+                    entry.1.extend(versions.iter().flat_map(|v| &v.sources).map(|s| s.format.to_uppercase()));
 
                     tracks.push(TrackItemDto {
                         id: t_id,
@@ -1405,10 +1400,14 @@ impl Database {
             let raw: Option<String> = conn.query_row("SELECT raw_metadata_json FROM work_sources WHERE work_id=?1 ORDER BY refreshed_at DESC LIMIT 1", [work_id], |r| r.get(0)).optional()?;
             let meta: Option<Value> = raw.as_deref().and_then(|s| serde_json::from_str(s).ok());
             let manual = overrides.iter().find(|o| o.field == "nsfw" && o.override_mode == "set").and_then(|o| o.value_text.as_deref());
-            let (detected, subtitle_metadata): (bool, bool) = conn.query_row("SELECT nsfw_detected,has_subtitle_metadata FROM works WHERE id=?1", [work_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let (detected, subtitle_metadata, authors, metadata_provider): (bool, bool, String, String) =
+                conn.query_row("SELECT nsfw_detected,has_subtitle_metadata,authors,metadata_provider FROM works WHERE id=?1",
+                    [work_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
             let nsfw = manual.and_then(|v| v.parse::<bool>().ok()).unwrap_or_else(|| detected || content_is_nsfw(None, meta.as_ref(), &tags, &title));
             let has_subtitle = has_recognized_subtitle || subtitle_metadata || metadata_has_subtitle(meta.as_ref()) || attachments.iter().any(|a| a.attachment_type == "subtitle" && a.availability == "available");
             Ok(WorkDetailDto {
+                authors,
+                metadata_provider,
                 has_recognized_subtitle,
                 nsfw,
                 has_subtitle,
@@ -1479,7 +1478,9 @@ impl Database {
                 }
             }
             Ok(())
-        })
+        })?;
+        self.local_change(super::LocalChange::Position);
+        Ok(())
     }
 
     pub fn get_playback_position(&self, version_id: &str) -> AppResult<(i64, bool)> {

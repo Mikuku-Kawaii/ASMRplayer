@@ -28,6 +28,7 @@ import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
@@ -35,10 +36,13 @@ import kotlin.math.abs
 
 @Composable
 internal fun <T : Any> PageTabs(selected: T?, options: List<Pair<T, String>>, modifier: Modifier = Modifier,
-    change: (T) -> Unit) {
+    counts: Map<T, Int> = emptyMap(), change: (T) -> Unit) {
     if (options.isEmpty()) return
     val colors = MaterialTheme.colorScheme
     val style = MaterialTheme.typography.labelLarge
+    val countStyle = MaterialTheme.typography.labelMedium
+    val labelInset = 10.dp
+    val countGap = 6.dp
     val density = LocalDensity.current
     val scroll = rememberLazyListState()
     val motion = LocalUiMotion.current
@@ -52,6 +56,16 @@ internal fun <T : Any> PageTabs(selected: T?, options: List<Pair<T, String>>, mo
             maxOf(equalShare, (80.dp * fontScale).roundToPx().coerceAtMost(viewport))
         }
         val stripWidth = minOf(viewport, segmentWidth * options.size)
+        // Pick one layout for the entire strip so a long count never shifts just one label.
+        val stackCounts = if (counts.isEmpty()) false else {
+            val measurer = rememberTextMeasurer()
+            val available = segmentWidth - with(density) { 2 * labelInset.roundToPx() + countGap.roundToPx() }
+            options.any { (key, label) ->
+                val count = counts[key] ?: return@any false
+                measurer.measure(label, style, softWrap = false).size.width +
+                    measurer.measure(count.toString(), countStyle, softWrap = false).size.width > available
+            }
+        }
         val active = options.indexOfFirst { it.first == selected }
         // Animate in slots, not pixels. Springs retain velocity when another tab interrupts the glide.
         val target = active.coerceAtLeast(0).toFloat()
@@ -84,12 +98,23 @@ internal fun <T : Any> PageTabs(selected: T?, options: List<Pair<T, String>>, mo
                     .onFocusChanged { focused = it.isFocused }
                     .then(if (focused && inputMode.inputMode == InputMode.Keyboard) Modifier.border(2.dp, colors.primary, CircleShape) else Modifier)
                     .selectable(isSelected, interactionSource = null, indication = null, role = Role.Tab, onClick = { if (!isSelected) change(key) })
-                    .padding(horizontal = 10.dp, vertical = 6.dp), horizontalArrangement = Arrangement.Center,
+                    .padding(horizontal = labelInset, vertical = 6.dp), horizontalArrangement = Arrangement.Center,
                     verticalAlignment = Alignment.CenterVertically) {
-                    BasicText(label, style = style, maxLines = 1, overflow = TextOverflow.Ellipsis, color = {
+                    val ink = {
                         val coverage = if (active < 0) 0f else (1f - abs(position.value - index)).coerceIn(0f, 1f)
                         lerp(colors.onSurfaceVariant, colors.onPrimaryContainer, coverage)
-                    })
+                    }
+                    val count = counts[key]
+                    if (count != null && stackCounts) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            BasicText(label, style = style, color = { ink() })
+                            BasicText(count.toString(), style = countStyle, color = { ink() })
+                        }
+                    } else {
+                        BasicText(label, style = style, maxLines = 1, overflow = TextOverflow.Ellipsis, color = { ink() })
+                        if (count != null) BasicText(count.toString(), Modifier.padding(start = countGap),
+                            style = countStyle, color = { ink() })
+                    }
                 }
             }
         }

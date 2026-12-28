@@ -126,6 +126,7 @@ impl SubtitleTaskService {
                 Ok(())
             })?;
             self.db.set_setting(&format!("subtitle_attachment:{version}"), &id)?;
+            self.db.set_setting(&format!("subtitle_pack:{version}"), "")?;
             let rendered = self.db.subtitle_overlay(version, cues);
             self.playback.publish_generated_subtitles(version, generation, &expected, rendered);
             Ok(())

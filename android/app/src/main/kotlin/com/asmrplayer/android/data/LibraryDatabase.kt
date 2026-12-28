@@ -4,6 +4,8 @@ import android.content.Context
 import androidx.room.*
 import kotlinx.coroutines.flow.Flow
 
+internal enum class LocalChange { EDIT, POSITION }
+
 /** AN004/005: Android owns its schema; desktop database files are never opened here. */
 @Entity(tableName = "library_roots", indices = [Index(value = ["treeUri"], unique = true)])
 data class LibraryRoot(@PrimaryKey val id: String, val treeUri: String, val title: String,
@@ -61,6 +63,8 @@ data class LibraryPreference(@PrimaryKey val id: Int = 1, val includeNsfw: Boole
 data class VersionDetail(val id: String, val trackId: String, val workId: String, val title: String,
     val groupPath: String, val format: String, val available: Boolean, val durationMs: Long? = null)
 
+data class QueueVersion(val id: String, val title: String, val available: Boolean)
+
 private const val VERSION_ROWS = "SELECT v.id, v.trackId, t.workId, t.title, t.groupPath, v.format, COALESCE(v.durationMs,(SELECT NULLIF(p.durationMs,0) FROM playback_positions p WHERE p.versionId=v.id)) AS durationMs, EXISTS(SELECT 1 FROM media_sources s WHERE s.versionId = v.id AND s.available = 1) AS available FROM track_versions v JOIN tracks t ON t.id = v.trackId"
 internal const val WORK_WITH_COVER = "SELECT w.id,w.rootId,w.relativePath,w.title,w.code,COALESCE((SELECT a.uri FROM work_assets a JOIN remote_assets r ON a.id = r.id WHERE r.workId = w.id AND r.kind = 'cover' AND a.available = 1 LIMIT 1),w.coverUri) AS coverUri,w.favorite,w.rating,w.inLibrary FROM works w"
 
@@ -73,6 +77,13 @@ interface LibraryDao {
     @Query("UPDATE remote_assets SET available = 0 WHERE workId = :id") suspend fun invalidateRemoteAssets(id: String)
     @Upsert suspend fun putRemote(value: RemoteMedia)
     @Query("SELECT * FROM remote_media WHERE versionId = :id") suspend fun remote(id: String): RemoteMedia?
+    @Query("""SELECT r.* FROM tracks t JOIN track_versions v ON v.trackId=t.id
+        JOIN remote_media r ON r.versionId=v.id WHERE t.workId=:workId LIMIT 1""")
+    suspend fun remoteForWork(workId: String): RemoteMedia?
+    @Query("""SELECT v.id,t.title,MAX(s.available) AS available FROM track_versions v
+        JOIN tracks t ON t.id=v.trackId JOIN media_sources s ON s.versionId=v.id
+        WHERE v.id IN (:ids) GROUP BY v.id""")
+    suspend fun queueVersions(ids: List<String>): List<QueueVersion>
     @Query("UPDATE media_sources SET available = 0 WHERE kind = 'online_provider' AND versionId IN (SELECT v.id FROM track_versions v JOIN tracks t ON v.trackId = t.id WHERE t.workId = :workId)") suspend fun invalidateOnlineWork(workId: String)
     @Upsert suspend fun putDownload(value: DownloadTask)
     @Query("SELECT * FROM download_tasks WHERE id = :id") suspend fun download(id: String): DownloadTask?
@@ -136,6 +147,9 @@ interface LibraryDao {
     @Upsert suspend fun putSubtitlePreference(value: SubtitlePreference)
     @Query("SELECT * FROM playback_positions WHERE versionId = :id") suspend fun position(id: String): PlaybackPosition?
     @Query("SELECT * FROM playback_positions ORDER BY updatedMs DESC") fun observePositions(): Flow<List<PlaybackPosition>>
+    @Query("""SELECT p.* FROM tracks t JOIN track_versions v ON v.trackId=t.id
+        JOIN playback_positions p ON p.versionId=v.id WHERE t.workId=:workId ORDER BY p.updatedMs DESC""")
+    fun observeWorkPositions(workId: String): Flow<List<PlaybackPosition>>
     @Upsert suspend fun putPosition(value: PlaybackPosition)
     @Query("SELECT * FROM bookmarks WHERE versionId = :id ORDER BY positionMs, createdMs") fun observeBookmarks(id: String): Flow<List<Bookmark>>
     @Upsert suspend fun putBookmark(value: Bookmark)
@@ -148,15 +162,22 @@ interface LibraryDao {
 
 @Database(entities = [LibraryRoot::class, LibraryWork::class, LibraryTrack::class, TrackVersion::class,
     MediaSource::class, SubtitleSource::class, WorkAsset::class, SubtitlePreference::class, PlaybackPosition::class,
-    Bookmark::class, SessionRecord::class, LibraryPreference::class, RemoteMedia::class, RemoteAsset::class, DownloadTask::class, VersionPreference::class, CatalogMetadata::class, com.asmrplayer.android.sync.SyncState::class, QueueGroup::class], version = 9, exportSchema = true)
+    Bookmark::class, SessionRecord::class, LibraryPreference::class, RemoteMedia::class, RemoteAsset::class, DownloadTask::class, VersionPreference::class, CatalogMetadata::class, com.asmrplayer.android.sync.SyncState::class, QueueGroup::class], version = 10, exportSchema = true)
 abstract class LibraryDatabase : RoomDatabase() {
+    // Only local writes notify the scheduler. Remote merges use their own
+    // transaction and must not start another sync.
+    internal var onLocalChange: (LocalChange) -> Unit = {}
+
+    internal suspend fun <T> withLocalEdit(edit: suspend () -> T): T =
+        withTransaction(edit).also { onLocalChange(LocalChange.EDIT) }
+
     abstract fun library(): LibraryDao
     abstract fun metadata(): CatalogMetadataDao
     abstract fun collections(): LibraryCollectionsDao
     abstract fun queueGroups(): QueueGroupDao
     companion object {
         fun open(context: Context): LibraryDatabase = Room.databaseBuilder(context.applicationContext,
-            LibraryDatabase::class.java, "asmr-library.db").addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, com.asmrplayer.android.sync.MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9).build()
+            LibraryDatabase::class.java, "asmr-library.db").addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, com.asmrplayer.android.sync.MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10).build()
     }
 }
 

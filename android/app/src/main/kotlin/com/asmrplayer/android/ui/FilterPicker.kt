@@ -24,7 +24,7 @@ internal val LocalFilterVisibility = staticCompositionLocalOf<(Boolean) -> Unit>
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun FilterPanel(title: String, section: String, leave: () -> Unit, close: () -> Unit,
-    reset: () -> Unit, apply: () -> Unit, applyLabel: String, content: @Composable ColumnScope.() -> Unit) {
+    reset: () -> Unit, apply: () -> Unit, applyLabel: String, content: @Composable ColumnScope.(String) -> Unit) {
     val visibility by rememberUpdatedState(LocalFilterVisibility.current)
     DisposableEffect(Unit) {
         visibility(true)
@@ -39,13 +39,20 @@ internal fun FilterPanel(title: String, section: String, leave: () -> Unit, clos
     ModalBottomSheet(onDismissRequest = close, sheetState = sheet) {
         NoticeOverlay(modal = true)
         androidx.activity.compose.BackHandler(section.isNotEmpty()) { leave() }
-        Column(Modifier.fillMaxWidth().imePadding().contentSheetHeight().sizeMotion().padding(horizontal = 20.dp)) {
+        Column(Modifier.fillMaxWidth().imePadding().contentSheetHeight().padding(horizontal = 20.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                if (section.isNotEmpty()) GlyphButton(Glyph.Back, "返回筛选", leave)
-                Text(section.ifEmpty { title }, Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleLarge)
+                SectionMotion(section, Modifier.weight(1f), order = { if (it.isEmpty()) 0 else 1 }) { page ->
+                    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+                        if (page.isNotEmpty()) GlyphButton(Glyph.Back, "返回筛选", leave)
+                        Text(page.ifEmpty { title }, Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleLarge)
+                    }
+                }
                 GlyphButton(Glyph.Close, "关闭筛选", ::dismiss)
             }
-            key(section) { content() }
+            SectionMotion(section, Modifier.fillMaxWidth().weight(1f, fill = false),
+                order = { if (it.isEmpty()) 0 else 1 }) { page ->
+                Column(Modifier.fillMaxWidth()) { content(page) }
+            }
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (section.isEmpty()) MotionTextButton(reset) { Text("清空条件") }
@@ -193,8 +200,8 @@ internal fun RecordFilterSheet(available: Boolean, work: String, ascending: Bool
     var ascendingDraft by rememberSaveable { mutableStateOf(ascending) }
     var selecting by rememberSaveable { mutableStateOf(false) }
     FilterPanel("筛选与排序", if (selecting) "所属作品" else "", { selecting = false }, close,
-        { availableDraft = false; workDraft = "" }, { apply(availableDraft, workDraft, ascendingDraft); close() }, "查看结果") {
-        if (selecting) FilterPicker("作品", options, listOf(workDraft).filter { it.isNotEmpty() }, {
+        { availableDraft = false; workDraft = "" }, { apply(availableDraft, workDraft, ascendingDraft); close() }, "查看结果") { page ->
+        if (page.isNotEmpty()) FilterPicker("作品", options, listOf(workDraft).filter { it.isNotEmpty() }, {
             workDraft = if (workDraft == it) "" else it
             selecting = false
         }, manual = false)

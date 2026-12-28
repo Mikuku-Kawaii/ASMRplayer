@@ -107,37 +107,65 @@ internal class SyncCatalog(val versions: MutableMap<String, String>, val works: 
         val size=if(ref.isNull("bytes")) null else ref.getLong("bytes")
         db.execSQL("INSERT OR IGNORE INTO tracks(id,workId,title,groupPath) VALUES(?,?,?,?)",arrayOf(track,work,name,path.substringBeforeLast('/',"")))
         db.execSQL("INSERT OR IGNORE INTO track_versions(id,trackId,format) VALUES(?,?,?)",arrayOf(version,track,format))
-        db.execSQL("INSERT OR IGNORE INTO remote_media(versionId,origin,sourceWorkId,remoteFileId,relativePath,byteSize,format) VALUES(?,?,?,?,?,?,?)",arrayOf(version,base,source,file,path,size,format))
+        db.execSQL("INSERT OR IGNORE INTO remote_media(versionId,origin,sourceWorkId,remoteFileId,relativePath,byteSize,format) VALUES(?,?,?,?,?,?,?)",arrayOf<Any?>(version,base,source,file,path,size,format))
         db.execSQL("INSERT OR IGNORE INTO media_sources(id,versionId,rootId,relativePath,uri,size,modifiedMs,available,kind) VALUES(?,?,NULL,?,?,?,0,1,'online_provider')",arrayOf(com.asmrplayer.android.library.LibraryIndex.id(version,"online"),version,path,"asmr-online://$version",size ?: 0L))
         versions[version]=key
         names[key]="$title · $name"
     }
     fun snapshot(db: SupportSQLiteDatabase): JSONObject {
         val result = JSONObject()
-        works.forEach { (id, key) -> db.query("SELECT favorite,inLibrary FROM works WHERE id=?", arrayOf<Any>(id)).use { if (it.moveToFirst()) {
-            result.put("work|$key|", it.getInt(0) != 0)
-            result.put("library|$key|", it.getInt(1) != 0)
-        } } }
-        versions.forEach { (id, key) ->
-            db.query("SELECT favorite FROM version_preferences WHERE versionId=?", arrayOf<Any>(id)).use { result.put("track|$key|", it.moveToFirst() && it.getInt(0) != 0) }
-            db.query("SELECT positionMs,durationMs,completed,updatedMs FROM playback_positions WHERE versionId=?", arrayOf<Any>(id)).use {
-                if (it.moveToFirst()) result.put("position|$key|", JSONObject().put("positionMs", it.getLong(0)).put("durationMs", it.getLong(1)).put("completed", it.getInt(2) != 0).put("updatedMs", it.getLong(3)))
+        db.query("SELECT id,favorite,inLibrary FROM works").use { rows ->
+            while (rows.moveToNext()) {
+                val key = works[rows.getString(0)] ?: continue
+                result.put("work|$key|", rows.getInt(1) != 0 || result.optBoolean("work|$key|"))
+                result.put("library|$key|", rows.getInt(2) != 0 || result.optBoolean("library|$key|"))
             }
-            db.query("SELECT id,positionMs,note,createdMs FROM bookmarks WHERE versionId=?", arrayOf<Any>(id)).use {
-                while (it.moveToNext()) result.put("bookmark|$key|${it.getString(0)}", JSONObject().put("positionMs", it.getLong(1)).put("note", it.getString(2)).put("createdMs", it.getLong(3)))
+        }
+        db.query("""SELECT v.id,f.favorite,p.positionMs,p.durationMs,p.completed,p.updatedMs
+            FROM track_versions v LEFT JOIN version_preferences f ON f.versionId=v.id
+            LEFT JOIN playback_positions p ON p.versionId=v.id""").use { rows ->
+            while (rows.moveToNext()) {
+                val key = versions[rows.getString(0)] ?: continue
+                result.put("track|$key|", rows.getInt(1) != 0 || result.optBoolean("track|$key|"))
+                if (rows.isNull(2)) continue
+                val time = rows.getLong(5)
+                if (time > (result.optJSONObject("position|$key|")?.getLong("updatedMs") ?: -1L)) {
+                    result.put("position|$key|", JSONObject().put("positionMs", rows.getLong(2))
+                        .put("durationMs", rows.getLong(3)).put("completed", rows.getInt(4) != 0).put("updatedMs", time))
+                }
             }
-        }; SyncPlaylists.snapshot(db,versions,result,works); return result
+        }
+        db.query("SELECT versionId,id,positionMs,note,createdMs FROM bookmarks").use { rows ->
+            while (rows.moveToNext()) {
+                val key = versions[rows.getString(0)] ?: continue
+                result.put("bookmark|$key|${rows.getString(1)}", JSONObject().put("positionMs", rows.getLong(2))
+                    .put("note", rows.getString(3)).put("createdMs", rows.getLong(4)))
+            }
+        }
+        SyncPlaylists.snapshot(db, versions, result, works)
+        return result
     }
-    fun apply(db: SupportSQLiteDatabase, values: JSONObject) {
+    fun apply(db: SupportSQLiteDatabase, values: JSONObject, before: JSONObject = JSONObject()) {
         SyncPlaylists.apply(db,values,versions,works)
+        val workIds = works.entries.groupBy({ it.value }, { it.key })
+        val versionIds = versions.entries.groupBy({ it.value }, { it.key })
         values.keys().forEach { key -> val p = key.split('|'); val v = values.get(key)
-            val ids = if (p[0] in setOf("work","library")) works else versions
-            ids.filterValues { it == p[1] }.keys.forEach { id ->
+            val index = if (p[0] == "work" || p[0] == "library") workIds else versionIds
+            val ids = index[p[1]] ?: return@forEach
+            val old = before.opt(key)
+            if (ids.size == 1 && (v == old || (p[0] == "position" && old is JSONObject && v is JSONObject &&
+                    SyncProtocol.samePosition(old, v) && old.getLong("updatedMs") == v.getLong("updatedMs")))) return@forEach
+            ids.forEach { id ->
                 when (p[0]) {
                     "work" -> db.execSQL("UPDATE works SET favorite=? WHERE id=?", arrayOf<Any>(if (v == true) 1 else 0, id))
                     "library" -> db.execSQL("UPDATE works SET inLibrary=? WHERE id=?", arrayOf<Any>(if (v == true) 1 else 0, id))
                     "track" -> db.execSQL("INSERT OR REPLACE INTO version_preferences(versionId,favorite,updatedMs) VALUES(?,?,?)", arrayOf<Any>(id, if (v == true) 1 else 0, System.currentTimeMillis()))
-                    "position" -> { v as JSONObject; db.execSQL("INSERT OR REPLACE INTO playback_positions(versionId,positionMs,durationMs,completed,updatedMs) VALUES(?,?,?,?,?)", arrayOf<Any>(id, v.getLong("positionMs"), v.getLong("durationMs"), if (v.getBoolean("completed")) 1 else 0, v.getLong("updatedMs"))) }
+                    "position" -> {
+                        v as JSONObject
+                        val duration = v.getLong("durationMs").takeIf { it > 0 } ?: before.optJSONObject(key)?.optLong("durationMs") ?: 0L
+                        db.execSQL("INSERT OR REPLACE INTO playback_positions(versionId,positionMs,durationMs,completed,updatedMs) VALUES(?,?,?,?,?)",
+                            arrayOf<Any>(id, v.getLong("positionMs"), duration, if (v.getBoolean("completed")) 1 else 0, v.getLong("updatedMs")))
+                    }
                     "bookmark" -> if (v == JSONObject.NULL) db.execSQL("DELETE FROM bookmarks WHERE id=? AND versionId=?", arrayOf<Any>(p[2], id)) else {
                         v as JSONObject
                         db.execSQL("INSERT OR IGNORE INTO bookmarks(id,versionId,positionMs,note,createdMs) VALUES(?,?,?,?,?)", arrayOf<Any>(p[2], id, v.getLong("positionMs"), v.getString("note"), v.getLong("createdMs")))
@@ -167,7 +195,7 @@ internal class SyncCatalog(val versions: MutableMap<String, String>, val works: 
         }
         private fun validLocalKey(item:JSONObject)=!item.has("localKey") || item.optString("localKey").matches(Regex("[0-9a-f]{64}"))
         private fun hash(text: String) = SyncProtocol.hex(MessageDigest.getInstance("SHA-256").digest(text.toByteArray()))
-        fun load(context: Context, database: LibraryDatabase, cache: JSONObject): SyncCatalog {
+        fun load(context: Context, database: LibraryDatabase, cache: JSONObject, aliases: JSONObject?): SyncCatalog {
             val db = database.openHelper.readableDatabase
             val versions = mutableMapOf<String, String>(); val workOnline = mutableMapOf<String, String>(); val groups = mutableMapOf<String, MutableSet<String>>()
             db.query("SELECT r.versionId,t.workId,r.sourceWorkId,r.remoteFileId FROM remote_media r JOIN track_versions v ON v.id=r.versionId JOIN tracks t ON t.id=v.trackId").use {
@@ -196,7 +224,6 @@ internal class SyncCatalog(val versions: MutableMap<String, String>, val works: 
                 while (it.moveToNext()) workOnline[it.getString(0)] = hash("asmr_one|${it.getString(1).trimStart('0')}")
             }
             val works = (groups.mapValues { (id, group) -> workOnline[id] ?: hash("files|${group.sorted().joinToString("|")}") } + workOnline).toMutableMap()
-            val aliases = db.query("SELECT json FROM device_sync_state WHERE id=1").use { if(it.moveToFirst()) JSONObject(it.getString(0)).optJSONObject("aliases") else null }
             for ((table, mapping, key) in listOf(Triple("works",works,"works"),Triple("track_versions",versions,"versions"))) {
                 val saved = aliases?.optJSONObject(key) ?: continue
                 db.query("SELECT id FROM $table").use { c -> while(c.moveToNext()) saved.optString(c.getString(0)).takeIf { it.matches(Regex("[0-9a-f]{64}")) }?.let { mapping[c.getString(0)] = it } }

@@ -34,7 +34,9 @@ class OnlineDownloadTest {
         db = Room.inMemoryDatabaseBuilder(context, LibraryDatabase::class.java).build()
         server = OnlineFixtureServer()
         val http = HttpTransport(debugLoopback = true)
-        online = OnlineRepository(db, AsmrOneProvider(ProviderAccount(context, http), http))
+        online = OnlineRepository(db, AsmrOneProvider(ProviderAccount(context, http), http)) {
+            throw OnlineException(OnlineError.NOT_FOUND, "fixture")
+        }
         online.account.setApiBase(server.base)
         library = LibraryRepository(context, db, online::resolve)
         downloads = DownloadRepository(context, db, online.provider, schedule = {})
@@ -108,6 +110,47 @@ class OnlineDownloadTest {
         server.browseResponse = { 200 to """{"works":[${exact.replace("VJ01002150","BJ01002150")}]}""" }
         assertEquals(OnlineError.SOURCE_CHANGED, (runCatching { online.refreshMetadata(id, "bj01002150") }.exceptionOrNull() as OnlineException).code)
         assertEquals("VJ01002150", library.work(id)!!.code)
+    }
+    @Test fun missingLocalMetadataUsesDlsiteWithoutChangingPlaybackIdentity() = runBlocking {
+        val requests = mutableListOf<String>()
+        val repo = OnlineRepository(db, online.provider) { code ->
+            requests.add(code)
+            Dlsite.parse("""[{"workno":"VJ01000002","work_name":"雨","maker_name":"社团","genres":[{"name":"自然"}],
+                "creaters":{"created_by":[{"name":"作者"}],"voice_by":[{"name":"声优"}]}}]""", code)
+        }
+        var pending = emptyMap<String, String>()
+        val local = LibraryRepository(context, db, repo::resolve) { pending = it }
+        val root = LibraryRoot("store-root", "content://fixture/root", "本地目录", "WORK")
+        db.library().putRoot(root)
+        val preview = LibraryIndex.build(root.title, listOf(ScannedDocument("01 [vj01000002].wav", "content://fixture/01")), RootMode.WORK)
+        local.commit(root, preview)
+        val id = LibraryIndex.id(root.id, "work", "")
+        val version = local.versions(id).first().single().id
+        local.setFavorite(id, true)
+        db.library().putPosition(PlaybackPosition(version, 1200, 3000))
+        assertEquals(mapOf(id to "VJ01000002"), pending)
+        server.browseResponse = { 401 to "{}" }
+        repo.enrichImported(pending)
+        assertTrue(requests.isEmpty())
+        server.browseResponse = { 200 to """{"works":[]}""" }
+        repo.enrichImported(pending)
+        assertEquals(listOf("VJ01000002"), requests)
+        pending = emptyMap()
+        local.commit(root, preview)
+        assertTrue(pending.isEmpty())
+        val metadata = db.metadata().forWork(id)!!
+        assertEquals("dlsite", metadata.metadataProvider)
+        assertEquals("", metadata.sourceId)
+        assertEquals("", metadata.origin)
+        assertEquals("社团", metadata.circle)
+        assertEquals("作者", metadata.authors)
+        assertEquals(listOf("声优"), metadata.voices())
+        assertEquals(listOf("自然"), metadata.tags())
+        assertEquals("雨", local.work(id)!!.title)
+        assertTrue(local.work(id)!!.favorite)
+        assertTrue(local.work(id)!!.inLibrary)
+        assertEquals(version, local.versions(id).first().single().id)
+        assertEquals(1200L, local.position(version)!!.positionMs)
     }
     @Test fun resume206KeepsIdentityAndProgressWhileSwitchingOffline() = runBlocking {
         val first = online.importWork("123456")
@@ -210,7 +253,7 @@ class OnlineDownloadTest {
                 old.execSQL("INSERT INTO works(id,rootId,relativePath,title,code,coverUri,favorite,rating) VALUES('preserved',NULL,'','Fixture',NULL,NULL,1,'UNRATED')")
                 old.version = 1
             }
-            val migrated = Room.databaseBuilder(context, LibraryDatabase::class.java, name).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, com.asmrplayer.android.sync.MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8).build()
+            val migrated = Room.databaseBuilder(context, LibraryDatabase::class.java, name).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, com.asmrplayer.android.sync.MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10).build()
             try { assertTrue(migrated.library().work("preserved")!!.favorite); assertTrue(migrated.library().downloadTasks().isEmpty()) }
             finally { migrated.close() }
         } finally { context.deleteDatabase(name) }

@@ -24,13 +24,19 @@ internal class SessionPersistence(private val database: LibraryDatabase) {
     fun enqueue(session: SessionRecord, position: PlaybackPosition?, ack: CompletableDeferred<Unit>? = null) {
         check(operations.trySend {
             try {
-                database.withTransaction {
+                val savedPosition = database.withTransaction {
                     database.library().putSession(session)
                     if (position != null) {
                         val old = database.library().position(position.versionId)
-                        database.library().putPosition(if (position.durationMs == 0L && old != null) position.copy(durationMs = old.durationMs) else position)
+                        // An IO backlog must not replace a newer incoming checkpoint.
+                        if (old == null || old.updatedMs <= position.updatedMs) {
+                            database.library().putPosition(if (position.durationMs == 0L && old != null) position.copy(durationMs = old.durationMs) else position)
+                            return@withTransaction true
+                        }
                     }
+                    false
                 }
+                if (savedPosition) database.onLocalChange(LocalChange.POSITION)
                 mutableWarning.value = null
                 ack?.complete(Unit)
             } catch (e: Exception) {

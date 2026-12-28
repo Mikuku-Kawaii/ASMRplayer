@@ -15,6 +15,7 @@ import { usePanelMotion } from "../../components/useSurfaceMotion";
 import { InterfaceScaleSettings } from "./InterfaceScaleSettings";
 import { ThemeSettings } from "./ThemeSettings";
 import { FilePreferencesSettings } from "./FilePreferencesSettings";
+import { SubtitleFetchSettings } from "./SubtitleFetchSettings";
 import { TypographySettings } from "./TypographySettings";
 import { EngineMaintenanceSettings } from "./EngineMaintenanceSettings";
 import { Select } from "../../components/Select";
@@ -70,6 +71,7 @@ const related: Record<string, { label: string; hint: string; page: string; field
 };
 
 interface SettingsViewProps {
+  currentVersionId?: string | null;
   onError: (err: AppError) => void;
   initialSection?: string;
   initialField?: string;
@@ -78,7 +80,7 @@ interface SettingsViewProps {
   onSearchQueryChange?: (value: string) => void;
 }
 
-export const SettingsView: React.FC<SettingsViewProps> = ({ onError, initialSection = "privacy-window", initialField, onSectionChange, searchQuery, onSearchQueryChange }) => {
+export const SettingsView: React.FC<SettingsViewProps> = ({ onError, currentVersionId, initialSection = "privacy-window", initialField, onSectionChange, searchQuery, onSearchQueryChange }) => {
   const [localSection, setLocalSection] = useState(initialSection);
   const section = resolveSettingsSection(onSectionChange ? initialSection : localSection);
   const setSection = onSectionChange ?? setLocalSection;
@@ -473,7 +475,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onError, initialSect
       {/* Load on first visit, then retain drafts and disclosure state across categories. */}
       <div hidden={!recognitionVisible}>{(recognitionVisible || recognitionVisited) && <RecognitionSettings page={section === "translation" ? "translation" : "recognition"} onOpenGlossary={() => navigate("recognition", "subtitle-glossary")} />}</div>
 
-      <div data-settings-group="file-preferences" hidden={!visible("file-preferences")}><FilePreferencesSettings /></div>
+      <div className="settings-stack" data-settings-group="file-preferences" hidden={!visible("file-preferences")}>
+        <FilePreferencesSettings />
+        <SubtitleFetchSettings active={visible("file-preferences")} versionId={currentVersionId ?? null} />
+      </div>
 
       {settings && <section className="settings-card settings-group-card" data-settings-group="asmr-one-account"
         hidden={!visible("asmr-one-account")} aria-label="asmr.one 账号">
@@ -730,7 +735,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onError, initialSect
           <div className="settings-group-body">
             <div className="settings-row">
               <span className="setting-label-help"><label htmlFor="setting-api-base">asmr.one API 基址</label><HelpHint label={"asmr.one API 基址"} text={<>
-                  用于在线浏览、元数据同步与云端字幕抓取的站点 API 域名，支持一键切换官方镜像
+                  用于在线浏览、元数据同步和查询 ASMR.one 字幕，支持一键切换官方镜像
                 </>} /></span>
               <div className="input-with-btn">
                 <input

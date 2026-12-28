@@ -33,6 +33,7 @@ import {
   WorkDetailDto,
   defaultSnapshot,
   callCommand,
+  type SubtitleFetchResult,
   formatDurationMs,
   subscribePlaybackSnapshot,
   subscribePlaybackTick,
@@ -90,14 +91,26 @@ const AppShell: React.FC = () => {
   const [syncBusy, setSyncBusy] = useState(false);
   const syncAction = useRef(false);
   const [resumeNotice, setResumeNotice] = useState(false);
-  const announcedResume = useRef("");
+  const resumeId = deviceSync.status?.resume?.noticeId ?? deviceSync.status?.resume?.id;
+  const resumeProvider = deviceSync.status?.provider;
   useEffect(() => {
-    const id=deviceSync.status?.resume?.id;
-    if(!id || announcedResume.current===id) return;
-    announcedResume.current=id;setResumeNotice(true);
-    const timer=window.setTimeout(()=>setResumeNotice(false),3000);
-    return ()=>window.clearTimeout(timer);
-  },[deviceSync.status?.resume?.id]);
+    if (!resumeId || !resumeProvider) {
+      setResumeNotice(false);
+      return;
+    }
+    // Acknowledging the toast leaves the actual handoff in Task Center.
+    const key = `asmr.sync.announced.${resumeProvider}`;
+    try {
+      if (localStorage.getItem(key) === resumeId) {
+        setResumeNotice(false);
+        return;
+      }
+      localStorage.setItem(key, resumeId);
+    } catch { /* The effect still runs once per offer when storage is disabled. */ }
+    setResumeNotice(true);
+    const timer = window.setTimeout(() => setResumeNotice(false), 3000);
+    return () => window.clearTimeout(timer);
+  }, [resumeProvider, resumeId]);
   async function syncOperation(action: "resume" | "dismissResume" | "sync") {
     if(syncAction.current || !deviceSync.status) return;
     syncAction.current=true;setSyncBusy(true);
@@ -149,8 +162,9 @@ const AppShell: React.FC = () => {
   const [immersiveCoverUrl, setImmersiveCoverUrl] = useState<string | null>(
     null
   );
-  const [isFetchingStageSubtitles, setIsFetchingStageSubtitles] =
-    useState<boolean>(false);
+  const [stageFetch, setStageFetch] = useState<{ versionId: string; message?: string }>();
+  const currentFetch = stageFetch?.versionId === snapshot.currentVersionId ? stageFetch : undefined;
+  const isFetchingStageSubtitles = !!snapshot.fetchingSubtitles || (!!currentFetch && !currentFetch.message);
   const [subtitleRefreshTick, setSubtitleRefreshTick] = useState<number>(0);
   const immersiveCues = useActiveSubtitles(snapshot.currentVersionId, subtitleRefreshTick);
   const { onlinePage, setOnlinePage, settingsSection, setSettingsSection, visibleCounts, setVisibleCounts,
@@ -597,17 +611,18 @@ const AppShell: React.FC = () => {
   };
 
   const handleFetchOnlineSubtitlesInStage = async () => {
-    if (!snapshot.currentWorkId) return;
-    setIsFetchingStageSubtitles(true);
+    if (!snapshot.currentWorkId || !snapshot.currentVersionId) return;
+    const request = { versionId: snapshot.currentVersionId };
+    setStageFetch(request);
     try {
-      await callCommand<number>("fetch_online_subtitles_for_work", {
+      const result = await callCommand<SubtitleFetchResult>("fetch_online_subtitles_for_work", {
         workId: snapshot.currentWorkId,
       });
+      setStageFetch(prev => prev === request ? { ...request, message: result.message } : prev);
       setSubtitleRefreshTick((t) => t + 1);
     } catch (e) {
+      setStageFetch(prev => prev === request ? undefined : prev);
       setGlobalError(normalizeAppError(e));
-    } finally {
-      setIsFetchingStageSubtitles(false);
     }
   };
 
@@ -849,12 +864,15 @@ const AppShell: React.FC = () => {
               <div className="immersive-lyrics-stage" {...subtitleFollow} tabIndex={0} aria-label="同步字幕">
                 {immersiveCues.length === 0 ? (
                   <div className="immersive-empty-lyrics">
-                    <p>当前音轨暂无已匹配的同步字幕 (.lrc / .srt / .vtt)</p>
+                    <p role="status">{isFetchingStageSubtitles
+                      ? "正在查找当前音轨的同步字幕…"
+                      : "当前音轨暂无已匹配的同步字幕 (.lrc / .srt / .vtt)"}</p>
                     <SubtitleActions tiles versionIds={snapshot.currentVersionId ? [snapshot.currentVersionId] : []}>
                         <button
                           type="button"
                           className="btn btn-primary"
-                          disabled={!snapshot.currentWorkId || isFetchingStageSubtitles}
+                          title="按作品编号匹配字幕，优先官中和人工汉化，缺少时再用 AI 字幕"
+                          disabled={!snapshot.currentWorkId || !snapshot.currentVersionId || isFetchingStageSubtitles}
                           onClick={() =>
                             void handleFetchOnlineSubtitlesInStage()
                           }
@@ -863,7 +881,7 @@ const AppShell: React.FC = () => {
                           <span className="ui-icon-label">
                             {isFetchingStageSubtitles
                               ? "正在抓取字幕…"
-                              : "抓取云端字幕"}
+                              : "多来源抓取"}
                           </span>
                         </button>
                       <button
@@ -877,6 +895,7 @@ const AppShell: React.FC = () => {
                         <span className="ui-icon-label">打开字幕台本</span>
                       </button>
                     </SubtitleActions>
+                    {!isFetchingStageSubtitles && currentFetch?.message && <p role="status">{currentFetch.message}</p>}
                   </div>
                 ) : (
                   <ul className="immersive-lyrics-list">
@@ -1075,7 +1094,7 @@ const AppShell: React.FC = () => {
                 }}
               />}/>
             ) : (
-              <SettingsView onError={setGlobalError} initialSection={settingsSection} initialField={settingsField} onSectionChange={setSettingsSection}
+              <SettingsView currentVersionId={snapshot.currentVersionId} onError={setGlobalError} initialSection={settingsSection} initialField={settingsField} onSectionChange={setSettingsSection}
                 searchQuery={pageSearches.settings} onSearchQueryChange={value => updatePageSearch("settings", value)} />
             )}
           </div>

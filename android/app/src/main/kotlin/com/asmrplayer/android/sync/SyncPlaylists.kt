@@ -54,6 +54,7 @@ internal object SyncPlaylists {
         }
     }
     fun apply(db:SupportSQLiteDatabase,values:JSONObject,versions:Map<String,String>,works:Map<String,String> = emptyMap()) {
+        if (values.keys().asSequence().none { it.startsWith("playlist|") || it.startsWith("worklist|") }) return
         val lookup=mutableMapOf<String,String>()
         db.query("SELECT v.id FROM track_versions v ORDER BY EXISTS(SELECT 1 FROM media_sources s WHERE s.versionId=v.id AND s.available=1) DESC,v.id").use { rows->while(rows.moveToNext()) {
             val id=rows.getString(0);lookup.putIfAbsent(key(id,versions),id);lookup[fallback(id)]=id

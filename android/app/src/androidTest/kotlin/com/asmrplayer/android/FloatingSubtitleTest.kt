@@ -118,6 +118,8 @@ class FloatingSubtitleTest {
         val oldBase = backend.online.account.state.value.apiBase
         val script = File.createTempFile("caption", ".lrc", app.cacheDir)
         val settings = backend.floatingSubtitles
+        val initial = settings.options.value
+        val defaults = com.asmrplayer.android.subtitles.FloatingPreferences()
         fun caption(): TextView? = WindowInspector.getGlobalWindowViews().filterIsInstance<TextView>().singleOrNull {
             (it.layoutParams as? WindowManager.LayoutParams)?.type == WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
         }
@@ -128,6 +130,7 @@ class FloatingSubtitleTest {
             server.secondTrack = true
             try {
                 settings.setEnabled(false)
+                settings.update(defaults)
                 val imported = runBlocking {
                     backend.online.account.setApiBase(server.base)
                     backend.online.importWork("123456").also {
@@ -151,8 +154,18 @@ class FloatingSubtitleTest {
                 ui.waitUntil(5_000) { settings.enabled.value }
                 assertTrue(app.getSharedPreferences("listening-ui", Context.MODE_PRIVATE).getBoolean("floating-subtitles", false))
                 expectLine(null)
+                ui.runOnUiThread { settings.update(defaults.copy(always = true)) }
+                expectLine("第一句")
+                val small = ui.runOnUiThread { requireNotNull(caption()).textSize }
+                ui.runOnUiThread { settings.update(defaults.copy(always = true, sizeSp = 30, background = false)) }
+                ui.waitUntil(5_000) { ui.runOnUiThread {
+                    caption()?.let { it.background == null && it.textSize > small && it.shadowRadius > 0 } == true
+                } }
+                ui.runOnUiThread { settings.update(defaults) }
+                expectLine(null)
                 ui.activityRule.scenario.moveToState(Lifecycle.State.CREATED)
                 expectLine("第一句")
+                ui.runOnUiThread { assertTrue(requireNotNull(caption()).background != null) }
                 ui.runOnUiThread {
                     val view = requireNotNull(caption())
                     val down = android.os.SystemClock.uptimeMillis()
@@ -169,6 +182,10 @@ class FloatingSubtitleTest {
                 ui.runOnUiThread { model.seek(65_000) }
                 expectLine("第二句")
                 ui.runOnUiThread { model.togglePlayback() }
+                expectLine(null)
+                ui.runOnUiThread { settings.update(defaults.copy(keepPaused = true)) }
+                expectLine("第二句")
+                ui.runOnUiThread { settings.update(defaults) }
                 expectLine(null)
                 ui.runOnUiThread { model.togglePlayback() }
                 expectLine("第二句")
@@ -195,7 +212,7 @@ class FloatingSubtitleTest {
                 assertNull(ui.runOnUiThread { caption() })
                 ui.activityRule.scenario.moveToState(Lifecycle.State.RESUMED)
             } finally {
-                ui.runOnUiThread { settings.setEnabled(false); model.stop() }
+                ui.runOnUiThread { settings.setEnabled(false); settings.update(initial); model.stop() }
                 runBlocking { backend.online.account.setApiBase(oldBase) }
                 script.delete()
             }

@@ -54,7 +54,8 @@ class DownloadPlanRepository(private val db: LibraryDatabase, private val online
         if (eligible.isEmpty()) return 0
         val ids = downloads.enqueueSelection(eligible.filterNot { it.attachment }.map { it.id },
             eligible.filter { it.attachment }.map { it.id }, skipExisting = true)
-        if (ids.isNotEmpty()) db.library().membership(plan.workId, true)
+        if (ids.isNotEmpty() && db.library().membership(plan.workId, true) > 0)
+            db.onLocalChange(LocalChange.EDIT)
         return ids.size
     }
 }

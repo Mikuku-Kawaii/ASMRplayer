@@ -29,7 +29,7 @@ pub struct Catalog {
 impl Catalog {
     // An explicitly verified online descriptor can retain an existing file identity.
     // Include playlist members because their identities live inside the playlist value.
-    pub fn use_verified_keys(&mut self, doc: &super::protocol::Document) {
+    pub fn use_verified_keys(&mut self, doc: &super::protocol::Document) -> BTreeMap<String, String> {
         let mut recorded=doc.records.keys().filter_map(|k|k.split('|').nth(1).map(str::to_owned)).collect::<BTreeSet<_>>();
         recorded.extend(super::playlist_sync::referenced(&doc.selected()));
         let mut replacements=BTreeMap::new();
@@ -40,6 +40,10 @@ impl Catalog {
         let mut counts=BTreeMap::new();for local in replacements.values(){*counts.entry(local.clone()).or_insert(0)+=1;}
         replacements.retain(|_,local|counts[local]==1);
         for map in [&mut self.works,&mut self.versions] {for value in map.values_mut(){if let Some(local)=replacements.get(value){*value=local.clone();}}}
+        for (source, local) in &replacements {
+            if let Some(name) = self.names.get(source).cloned() { self.names.insert(local.clone(), name); }
+        }
+        replacements
     }
     pub fn describe_likes(
         &self,
@@ -137,25 +141,42 @@ impl Catalog {
         doc: &super::protocol::Document,
         values: &Values,
     ) -> AppResult<()> {
-        let needed=super::playlist_sync::referenced(values);
+        let replacements = self.use_verified_keys(doc);
+        let effective = |key: &String| replacements.get(key).unwrap_or(key).clone();
+        let mut needed = super::playlist_sync::referenced(values);
+        for (key, value) in values {
+            let mut parts = key.split('|');
+            let kind = parts.next().unwrap_or("");
+            if kind == "position" || (kind == "bookmark" && !value.is_null())
+                || (kind == "track" && *value == true)
+            {
+                if let Some(target) = parts.next() { needed.insert(target.to_owned()); }
+            }
+        }
+        let owners: BTreeMap<_,_> = self.works.iter().map(|(id,key)| (key.clone(),id.clone())).collect();
+        let mut known: BTreeSet<_> = self.versions.values().cloned().collect();
         let now = chrono::Utc::now().to_rfc3339();
-        for (key, w) in &doc.online_works {
+        for (canonical, w) in &doc.online_works {
+            let key = effective(canonical);
             let wanted = ["work", "library"]
                 .iter()
                 .any(|kind| values.get(&format!("{kind}|{key}|")) == Some(&Value::Bool(true)));
-            if !wanted && !needed.contains(key) && !w.local_key.as_ref().is_some_and(|k|needed.contains(k)) && !w.tracks.iter().any(|(key,track)|needed.contains(key)||track.local_key.as_ref().is_some_and(|local|needed.contains(local))) {
+            let missing = w.tracks.iter().filter_map(|(canonical, track)| {
+                let target = effective(canonical);
+                (needed.contains(&target) && !known.contains(&target)).then_some((target,track))
+            }).collect::<Vec<_>>();
+            if missing.is_empty() && (owners.contains_key(&key) || (!wanted && !needed.contains(&key))) {
                 continue;
             }
-            let id = if let Some((id,_))=self.works.iter().find(|(_,known)|*known==key||Some(*known)==w.local_key.as_ref()) {id.clone()}else{
+            let id = if let Some(id) = owners.get(&key) { id.clone() } else {
             let id=uuid::Uuid::new_v4().to_string();
             c.execute("INSERT INTO works(id,title,rj_code,nsfw_detected,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?5)",params![id,w.title,w.code.clone().unwrap_or_else(||format!("RJ{:0>8}",w.source_id)),w.rating=="NSFW",now])?;
             c.execute("INSERT INTO work_sources(id,work_id,provider,source_work_id,refreshed_at) VALUES(?1,?2,'asmr_one',?3,?4)",params![uuid::Uuid::new_v4().to_string(),id,w.source_id,now])?;
             self.works.insert(id.clone(), key.clone());
             self.names.insert(key.clone(), w.title.clone());
             id};
-            for (canonical,track) in w.tracks.iter().filter(|(key,track)|needed.contains(*key)||track.local_key.as_ref().is_some_and(|local|needed.contains(local))) {
-                let track_key=if needed.contains(canonical){canonical}else{track.local_key.as_ref().unwrap_or(canonical)};
-                if self.versions.values().any(|known|known==track_key){continue;}
+            for (track_key, track) in missing {
+                known.insert(track_key.clone());
                 let tid=uuid::Uuid::new_v4().to_string();let vid=uuid::Uuid::new_v4().to_string();
                 let title=track.path.rsplit('/').next().unwrap_or(&track.path);
                 let format=title.rsplit('.').next().unwrap_or("audio").to_lowercase();
@@ -309,54 +330,59 @@ impl Catalog {
     }
     pub fn snapshot(&self, c: &Connection) -> AppResult<Values> {
         let mut values = Values::new();
-        for (id, k) in &self.works {
-            let f: bool = c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM favorites WHERE work_id=?1)",
-                [id],
-                |r| r.get(0),
-            )?;
-            values.insert(format!("work|{k}|"), json!(f));
-            let collected: bool = c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM collected_works WHERE work_id=?1)",
-                [id],
-                |r| r.get(0),
-            )?;
-            values.insert(format!("library|{k}|"), json!(collected));
+        // One pass per table, independent of the number of tracks. Aliased
+        // versions share the newest position instead of the last ID visited.
+        let mut works = c.prepare("SELECT w.id,f.work_id IS NOT NULL,l.work_id IS NOT NULL
+            FROM works w LEFT JOIN favorites f ON f.work_id=w.id
+            LEFT JOIN collected_works l ON l.work_id=w.id")?;
+        let mut rows = works.query([])?;
+        while let Some(r) = rows.next()? {
+            let Some(k) = self.works.get(&r.get::<_,String>(0)?) else { continue };
+            for (kind, column) in [("work", 1), ("library", 2)] {
+                let entry = values.entry(format!("{kind}|{k}|")).or_insert(Value::Bool(false));
+                if r.get::<_,bool>(column)? { *entry = Value::Bool(true); }
+            }
         }
-        for (id, k) in &self.versions {
-            let f: bool = c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM favorite_versions WHERE version_id=?1)",
-                [id],
-                |r| r.get(0),
-            )?;
-            values.insert(format!("track|{k}|"), json!(f));
-            let position=c.query_row("SELECT p.position_ms,COALESCE(v.duration_ms,0),p.completed,p.updated_at FROM playback_positions p JOIN track_versions v ON v.id=p.version_id WHERE p.version_id=?1",[id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,bool>(2)?,r.get::<_,String>(3)?))).optional()?;
-            if let Some((pos, dur, done, time)) = position {
-                values.insert(format!("position|{k}|"),json!({"positionMs":pos,"durationMs":dur,"completed":done,"updatedMs":millis(&time)}));
+        let mut versions = c.prepare("SELECT v.id,f.version_id IS NOT NULL,p.position_ms,
+            COALESCE(v.duration_ms,0),p.completed,p.updated_at FROM track_versions v
+            LEFT JOIN favorite_versions f ON f.version_id=v.id
+            LEFT JOIN playback_positions p ON p.version_id=v.id")?;
+        let mut rows = versions.query([])?;
+        while let Some(r) = rows.next()? {
+            let Some(k) = self.versions.get(&r.get::<_,String>(0)?) else { continue };
+            let favorite = values.entry(format!("track|{k}|")).or_insert(Value::Bool(false));
+            if r.get::<_,bool>(1)? { *favorite = Value::Bool(true); }
+            if let Some(pos) = r.get::<_,Option<i64>>(2)? {
+                let time = millis(&r.get::<_,String>(5)?);
+                let entry = values.entry(format!("position|{k}|")).or_default();
+                if entry["updatedMs"].as_i64().is_none_or(|old| time > old) {
+                    *entry = json!({"positionMs":pos,"durationMs":r.get::<_,i64>(3)?,
+                        "completed":r.get::<_,bool>(4)?,"updatedMs":time});
+                }
             }
-            let mut s = c.prepare(
-                "SELECT id,position_ms,note,created_at FROM bookmarks WHERE version_id=?1",
-            )?;
-            for row in s.query_map([id], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
-            })? {
-                let (id, pos, note, time) = row?;
-                values.insert(
-                    format!("bookmark|{k}|{id}"),
-                    json!({"positionMs":pos,"note":note,"createdMs":millis(&time)}),
-                );
-            }
+        }
+        let mut marks = c.prepare("SELECT version_id,id,position_ms,note,created_at FROM bookmarks")?;
+        let mut rows = marks.query([])?;
+        while let Some(r) = rows.next()? {
+            let Some(k) = self.versions.get(&r.get::<_,String>(0)?) else { continue };
+            let id: String = r.get(1)?;
+            values.insert(format!("bookmark|{k}|{id}"), json!({
+                "positionMs":r.get::<_,i64>(2)?, "note":r.get::<_,String>(3)?,
+                "createdMs":millis(&r.get::<_,String>(4)?)
+            }));
         }
         values.extend(super::playlist_sync::snapshot(c,&self.versions,&self.works)?);
         Ok(values)
     }
-    pub fn apply(&self, c: &Connection, values: &Values) -> AppResult<usize> {
+    pub fn apply(&self, c: &Connection, values: &Values, before: &Values) -> AppResult<usize> {
         super::playlist_sync::apply(c,values,&self.versions,&self.works)?;
+        fn reverse(map: &BTreeMap<String, String>) -> BTreeMap<&str,Vec<&str>> {
+            let mut index = BTreeMap::<&str, Vec<&str>>::new();
+            for (id, key) in map { index.entry(key).or_default().push(id); }
+            index
+        }
+        let works = reverse(&self.works);
+        let versions = reverse(&self.versions);
         let now = chrono::Utc::now().to_rfc3339();
         let mut count = 0;
         for (key, value) in values {
@@ -364,12 +390,14 @@ impl Catalog {
             if p.len() != 3 {
                 continue;
             }
-            let ids = if matches!(p[0], "work" | "library") {
-                &self.works
-            } else {
-                &self.versions
-            };
-            for (id, _) in ids.iter().filter(|(_, k)| k.as_str() == p[1]) {
+            let index = if matches!(p[0], "work" | "library") { &works } else { &versions };
+            let Some(ids) = index.get(p[1]) else { continue };
+            if ids.len() == 1 && before.get(key).is_some_and(|old| {
+                if p[0] == "position" {
+                    super::protocol::same_position(old, value) && old["updatedMs"] == value["updatedMs"]
+                } else { old == value }
+            }) { continue; }
+            for id in ids {
                 match p[0] {
                     "work" | "library" | "track" => {
                         let (table, column) = match p[0] {
@@ -385,6 +413,10 @@ impl Catalog {
                     }
                     "position" => {
                         let time = iso(value["updatedMs"].as_i64().unwrap_or(0));
+                        if let Some(duration) = value["durationMs"].as_i64().filter(|ms| *ms > 0) {
+                            c.execute("UPDATE track_versions SET duration_ms=?2 WHERE id=?1 AND COALESCE(duration_ms,0)=0",
+                                params![id, duration])?;
+                        }
                         c.execute("INSERT INTO playback_positions(version_id,position_ms,completed,updated_at) VALUES (?1,?2,?3,?4) ON CONFLICT(version_id) DO UPDATE SET position_ms=excluded.position_ms,completed=excluded.completed,updated_at=excluded.updated_at",params![id,value["positionMs"].as_i64(),value["completed"].as_bool(),time])?;
                         c.execute("INSERT INTO work_playback_state(work_id,last_version_id,last_played_at,updated_at) SELECT t.work_id,?1,?2,?2 FROM track_versions v JOIN tracks t ON t.id=v.track_id WHERE v.id=?1 ON CONFLICT(work_id) DO UPDATE SET last_version_id=excluded.last_version_id,last_played_at=excluded.last_played_at,updated_at=excluded.updated_at WHERE julianday(excluded.last_played_at)>=julianday(work_playback_state.last_played_at)",params![id,time])?;
                     }

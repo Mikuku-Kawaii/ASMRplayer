@@ -20,9 +20,11 @@ class DetailTools(context:Context,private val scope:CoroutineScope) {
         reader?.cancel();action?.cancel();mutable.value=DetailState(workId=id)
         if(id!=null)reader=scope.launch {
             try {
-                val remote=backend.library.versions(id).first().firstNotNullOfOrNull{backend.database.library().remote(it.id)}
+                val remote = backend.database.library().remoteForWork(id)
                 mutable.update{it.copy(remoteOrigin=remote?.origin,remoteId=remote?.sourceWorkId)}
-                combine(backend.library.assets(id),backend.library.positions,backend.online.assets(id)){a,p,r->Triple(a,p,r)}.collect{(a,p,r)->mutable.update{it.copy(assets=a,positions=p,remoteAssets=r,ready=true)}}
+                combine(backend.library.assets(id), backend.database.library().observeWorkPositions(id),
+                    backend.online.assets(id)) { a, p, r -> Triple(a, p, r) }
+                    .collect { (a, p, r) -> mutable.update { it.copy(assets=a, positions=p, remoteAssets=r, ready=true) } }
             }
             catch(e:CancellationException){throw e}catch(_:Exception){mutable.update{it.copy(error="详情资料无法读取，请返回重试。")}}
         }

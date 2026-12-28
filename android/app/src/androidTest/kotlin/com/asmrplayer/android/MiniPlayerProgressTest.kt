@@ -1,8 +1,11 @@
 package com.asmrplayer.android
 
 import android.graphics.Bitmap
+import android.os.Build
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -11,6 +14,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.platform.testTag
@@ -23,6 +27,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.test.platform.app.InstrumentationRegistry
 import com.asmrplayer.android.ui.*
 import org.junit.Assert.*
+import org.junit.Assume.assumeTrue
 import org.junit.Rule
 import org.junit.Test
 import java.io.File
@@ -89,6 +94,48 @@ class MiniPlayerProgressTest {
         bar.assertDoesNotExist()
         assertHeaderAndTabs()
         capture("空队列窄屏浅色")
+    }
+
+    @Test fun detailDockSamplesListButLeavesTheFinalTrackAccessible() {
+        assumeTrue(Build.VERSION.SDK_INT >= 31)
+        var background by mutableStateOf(Color.Red)
+        val state = fixture().copy(lowEffects = false)
+        var seeks = 0
+        var switches = 0
+        ui.runOnUiThread { ui.activity.setContent {
+            MaterialTheme(colorScheme = playerColors(true), typography = PlayerTypography) {
+                val backdrop = rememberGlassBackdrop()
+                val list = rememberLazyListState()
+                val scroll = rememberWorkTabScroll(list, "tracks")
+                Box(Modifier.fillMaxSize()) {
+                    Box(Modifier.fillMaxSize().recordBackdrop(backdrop, true, MaterialTheme.colorScheme.background)) {
+                        WorkDetailLayout("播放栏测试", null, "dock", emptyList(), "", list, 88.dp, {}, {}, {},
+                            actions = {}, tabs = { WorkTabs("tracks", "音轨 30") {} },
+                            modifier = Modifier.workPageSwipe("tracks", scroll) { switches++ }) {
+                            items(30) {
+                                Box(Modifier.fillMaxWidth().height(90.dp).background(background).testTag("row-$it"))
+                            }
+                        }
+                    }
+                    MiniPlayerDock(backdrop, state, 0L, {}, {}, {}, { seeks++ },
+                        Modifier.align(Alignment.BottomCenter).glassDockBounds(backdrop)
+                            .padding(horizontal = 14.dp, vertical = 8.dp), detail = true)
+                }
+            }
+        } }
+        val body = ui.onNode(hasScrollToIndexAction())
+        val bar = ui.onNodeWithTag("mini-player")
+        body.performScrollToIndex(10)
+        fun tint() = bar.captureToImage().toPixelMap().let { it[it.width / 2, it.height / 8] }
+        val red = tint()
+        ui.runOnIdle { background = Color.Blue }
+        val blue = tint()
+        assertTrue("播放栏没有采样背后的列表 $red / $blue", red.red > blue.red + .1f && blue.blue > red.blue + .1f)
+        bar.performTouchInput { swipeLeft() }
+        ui.runOnIdle { assertEquals(1, seeks); assertEquals(0, switches) }
+        body.performScrollToIndex(32)
+        val bottom = ui.onNodeWithTag("row-29").fetchSemanticsNode().boundsInRoot.bottom
+        assertTrue(bottom <= bar.fetchSemanticsNode().boundsInRoot.top)
     }
 
     @Test fun horizontalDragPreviewsAndSeeksOnceWithoutClickingPlaybackControls() {

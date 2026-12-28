@@ -8,6 +8,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -44,8 +46,30 @@ internal fun detailAttachments(workId: String, local: List<WorkAsset>, remote: L
 }
 
 @Composable
+internal fun AttachmentHeading(title: String, count: String, trailing: @Composable () -> Unit = {}) {
+    Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(top = 8.dp).heightIn(min = 48.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+        if (count.isNotEmpty()) Text(count, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        trailing()
+    }
+}
+
+@Composable
+internal fun AttachmentCover(uri: String, workId: String, preview: () -> Unit) {
+    Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 8.dp)
+        .clip(RoundedCornerShape(16.dp)).background(MaterialTheme.colorScheme.surfaceContainerLow)
+        .clickable(onClickLabel = "预览作品封面", onClick = preview).padding(8.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        AudioArtwork(Modifier.size(72.dp), uri, workId = workId, shape = RoundedCornerShape(12.dp))
+        Text("作品封面", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+        AppGlyph(Glyph.Expand, Modifier.padding(end = 10.dp).size(18.dp), MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+@Composable
 internal fun AttachmentImageCard(
-    entry: DetailAttachment, task: DownloadTask?, busy: Boolean, modifier: Modifier = Modifier, titleLines: Int = 1,
+    entry: DetailAttachment, task: DownloadTask?, busy: Boolean, modifier: Modifier = Modifier,
     resolve: suspend (RemoteAsset) -> String, preview: (String) -> Unit, download: () -> Unit, info: () -> Unit,
 ) {
     val active = LocalRouteActive.current
@@ -68,32 +92,26 @@ internal fun AttachmentImageCard(
         CardAction("文件信息", close) { info() }
         CardAction("查看图片", close, resolved != null) { resolved?.let(preview) }
     }) {
-        Surface(modifier = Modifier.fillMaxSize(), shape = RoundedCornerShape(14.dp), color = colors.surfaceContainerLow,
-            border = BorderStroke(1.dp, colors.outlineVariant.copy(alpha = .55f))) {
-            Column {
-                Box(Modifier.fillMaxWidth().aspectRatio(4f / 3f).background(colors.surfaceContainerHigh)
-                    .clickable(enabled = resolved != null || entry.reference != null,
-                        onClickLabel = "预览图片 ${entry.title}") { resolved?.let(preview) ?: run { attempt++ } },
-                    contentAlignment = Alignment.Center) {
-                    artwork.image?.let { Image(it, entry.title, Modifier.fillMaxSize(), contentScale = ContentScale.Fit) }
-                        ?: Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            if (resolving || artwork.loading) CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
-                            else {
-                                AppGlyph(Glyph.FileImage, tint = colors.onSurfaceVariant)
-                                Text(if (resolved != null) "点击查看原图" else if (entry.reference != null) "点击重试" else "图片不可用",
-                                    style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
-                            }
-                        }
-                }
-                Column(Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
-                    Text(entry.title, style = MaterialTheme.typography.titleSmall, minLines = titleLines, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(attachmentMetadata(entry), Modifier.weight(1f), style = MaterialTheme.typography.bodySmall,
-                            color = colors.onSurfaceVariant)
-                        AttachmentDownloadButton(entry, task, busy, download)
-                    }
+        Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(colors.surfaceContainerLow)
+            .clickable(enabled = resolved != null || entry.reference != null, onClickLabel = "预览图片 ${entry.title}") {
+                resolved?.let(preview) ?: run { attempt++ }
+            }.padding(8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Box(Modifier.size(72.dp).clip(RoundedCornerShape(12.dp)).background(colors.surfaceContainerHigh),
+                contentAlignment = Alignment.Center) {
+                artwork.image?.let { Image(it, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop) }
+                    ?: if (resolving || artwork.loading) CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
+                    else AppGlyph(Glyph.FileImage, tint = colors.onSurfaceVariant)
+            }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(entry.title, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(attachmentMetadata(entry), style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+                if (artwork.image == null && !resolving && !artwork.loading) {
+                    Text(if (resolved != null) "点击查看原图" else if (entry.reference != null) "点击重试" else "图片不可用",
+                        style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                 }
             }
+            if (entry.downloadable && !entry.available) AttachmentDownloadButton(entry, task, busy, download)
+            else if (resolved != null) AppGlyph(Glyph.Expand, Modifier.padding(end = 10.dp).size(18.dp), colors.onSurfaceVariant)
         }
     }
 }
@@ -105,23 +123,43 @@ internal fun attachmentMetadata(entry: DetailAttachment): String = buildString {
 
 @Composable
 internal fun AttachmentDownloadButton(entry: DetailAttachment, task: DownloadTask?, busy: Boolean, download: () -> Unit) {
-    val running = task?.state in setOf("QUEUED", "DOWNLOADING", "VERIFYING")
-    val label = when {
-        entry.available -> "已保存"
-        running -> when (task?.state) { "QUEUED" -> "等待中"; "VERIFYING" -> "校验中"; else -> "下载中" }
-        task?.state == "FAILED" -> "重试"
-        task?.state == "PAUSED" -> "继续"
-        else -> "下载"
-    }
     if (entry.available || !entry.downloadable) {
-        Text(if (entry.available) "已保存" else "不可用", style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.heightIn(min = 48.dp).wrapContentHeight())
+        val label = if (entry.available) "已保存" else "不可用"
+        Box(Modifier.size(48.dp).semantics { contentDescription = "$label ${entry.title}" },
+            contentAlignment = Alignment.Center) {
+            AppGlyph(if (entry.available) Glyph.CircleCheck else Glyph.Warning, Modifier.size(20.dp),
+                MaterialTheme.colorScheme.onSurfaceVariant)
+        }
     } else {
-        val source = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
-        FilledTonalButton(onClick = download, enabled = !busy && !running,
-            modifier = Modifier.heightIn(min = 48.dp).pressMotion(source).semantics { contentDescription = "$label ${entry.title}" },
-            interactionSource = source, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)) {
-            Text(label, maxLines = 1)
+        AttachmentDownloadIcon(entry.title, task, busy, download)
+    }
+}
+
+@Composable
+internal fun AttachmentDownloadIcon(title: String, task: DownloadTask?, busy: Boolean, download: () -> Unit,
+    defaultLabel: String = "下载 $title") {
+    val state = task?.state
+    val running = state == "QUEUED" || state == "DOWNLOADING" || state == "VERIFYING"
+    val (label, icon) = when (state) {
+        "QUEUED" -> "等待中 $title" to Glyph.Clock
+        "VERIFYING" -> "校验中 $title" to Glyph.ShieldCheck
+        "DOWNLOADING" -> "下载中 $title" to Glyph.Download
+        "FAILED" -> "重试 $title" to Glyph.Refresh
+        "PAUSED" -> "继续 $title" to Glyph.Play
+        else -> defaultLabel to Glyph.Download
+    }
+    MotionIconButton(download, Modifier.size(48.dp).semantics { contentDescription = label },
+        enabled = !busy && !running) {
+        if (state == "DOWNLOADING") {
+            val total = task.totalBytes ?: 0L
+            if (total > 0) CircularProgressIndicator(
+                progress = { (task.downloadedBytes.toFloat() / total).coerceIn(0f, 1f) },
+                modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+            else CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+        } else {
+            val colors = MaterialTheme.colorScheme
+            AppGlyph(icon, Modifier.size(21.dp), if (running) colors.onSurfaceVariant
+                else if (busy) LocalContentColor.current else colors.primary)
         }
     }
 }
@@ -130,11 +168,12 @@ internal fun AttachmentDownloadButton(entry: DetailAttachment, task: DownloadTas
 internal fun AttachmentFileRow(entry: DetailAttachment, task: DownloadTask?, busy: Boolean, download: () -> Unit,
     previewSubtitle: () -> Unit, menu: CardMenu) {
     CardActions(entry.title, menu = menu) {
-        Surface(shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.surfaceContainerLow,
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = .55f))) {
+        Column {
             Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                AppGlyph(Glyph.Details, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                AppGlyph(if (entry.format.lowercase() in LibraryIndex.subtitleExtensions) Glyph.Captions
+                    else if (entry.format.equals("pdf", true)) Glyph.Book else Glyph.Details,
+                    Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     Text(entry.title, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     MaintenanceHint(attachmentMetadata(entry))
@@ -142,7 +181,7 @@ internal fun AttachmentFileRow(entry: DetailAttachment, task: DownloadTask?, bus
                     else if (!entry.available && !entry.downloadable) MaintenanceHint("文件不可用")
                 }
                 if (entry.available && entry.format.lowercase() in LibraryIndex.subtitleExtensions) {
-                    MotionOutlinedButton(previewSubtitle, enabled = !busy) { Text("预览") }
+                    MotionTextButton(previewSubtitle, enabled = !busy) { Text("预览") }
                 } else AttachmentDownloadButton(entry, task, busy, download)
                 var more by remember { mutableStateOf(false) }
                 GlyphButton(Glyph.More, "附件操作 ${entry.title}", { more = true })

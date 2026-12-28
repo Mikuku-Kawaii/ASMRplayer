@@ -8,6 +8,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import androidx.core.net.toUri
 import com.asmrplayer.android.LibraryTools
 import com.asmrplayer.android.LibraryToolsState
 import com.asmrplayer.android.library.RootMode
@@ -19,18 +20,24 @@ private fun RootMode.label() = when (this) {
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun DirectoryPage(state: LibraryToolsState, tools: LibraryTools, choose: (String?) -> Unit) {
+    var opened by rememberSaveable { mutableStateOf<String?>(null) }
+    val canEdit = !state.importBusy && state.draftUri == null
     var removing by rememberSaveable { mutableStateOf<String?>(null) }
     state.roots.firstOrNull { it.id == removing }?.let { root ->
-        PlayerAlertDialog(onDismissRequest = { removing = null }, title = { Text("移除作品目录？") },
-            text = { Text("「${root.title}」将停止扫描，仅来自此目录的作品会移出音频库。手机里的原文件、喜欢和收听记录会保留。") },
-            confirmButton = { TextButton(onClick = { removing = null; tools.removeRoot(root.id) }) {
-                Text("移除目录", color = MaterialTheme.colorScheme.error)
-            } }, dismissButton = { TextButton(onClick = { removing = null }) { Text("取消") } })
+        SettingsConfirm(Glyph.Trash, "移除作品目录？",
+            "「${root.title}」将停止扫描，仅来自此目录的作品会移出音频库。手机里的原文件、喜欢和收听记录会保留。",
+            "移除目录", { removing = null }, canEdit) {
+            removing = null
+            tools.removeRoot(root.id)
+        }
     }
-    LazyColumn(Modifier.navigationBarsPadding(), contentPadding = PageSpace.padding, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    LazyColumn(Modifier.navigationBarsPadding(), contentPadding = PageSpace.padding, verticalArrangement = Arrangement.spacedBy(16.dp)) {
         item {
-            MaintenanceRow("已授权目录", if (state.rootsReady) "${state.roots.size} 个目录" else "正在读取…") {
-                MotionButton({ choose(null) }, enabled = !state.importBusy && state.draftUri == null) { Text("添加目录") }
+            val missing = state.roots.count { !it.available }
+            SettingsHero(Glyph.Folder, "已授权目录", if (state.rootsReady) "${state.roots.size} 个目录" else "正在读取…",
+                if (state.roots.isEmpty()) "选择作品目录，预览音轨、字幕与分组。"
+                else "${state.roots.size - missing} 个可用，$missing 个需要重新授权。") {
+                SettingsAction("添加目录", icon = Glyph.FolderPlus, enabled = canEdit) { choose(null) }
             }
         }
 
@@ -84,59 +91,85 @@ internal fun DirectoryPage(state: LibraryToolsState, tools: LibraryTools, choose
         }
         if (!state.rootsReady) item {
             LoadingRing(); MaintenanceHint("正在读取目录…")
-        } else if (state.roots.isEmpty()) item {
-            EmptyContent("还没有添加目录", "选择作品目录后可预览音轨、字幕与分组。", Glyph.Folder)
         }
-        items(state.roots, key = { it.id }) { root ->
-            val scan = state.scans[root.id]
-            val running = scan?.running == true
-            CardActions(root.title, menu = { close ->
-                if (running) CardAction("取消扫描", close) { tools.cancelScan(root.id) }
-                else {
-                    CardAction("重新扫描", close) { tools.scan(root.id) }
-                    CardAction("重新授权", close, !state.importBusy && state.draftUri == null) { choose(root.id) }
-                }
-                CardAction("移除目录", close, !state.importBusy && state.draftUri == null) { removing = root.id }
-            }) {
-                MaintenanceCard {
-                    val status = when {
-                        running -> "正在扫描"
-                        !root.available -> "需要重新授权"
-                        scan?.error != null -> "扫描未完成"
-                        root.lastScanMs > 0 -> "可用"
-                        else -> "等待扫描"
-                    }
-                    val path = readableDirectory(root.treeUri)
-                    MaintenanceRow(root.title, path.split(" / ").takeLast(2).joinToString(" / ")) {
-                        WorkBadge(status, accent = running)
-                    }
-                    if (root.lastScanMs > 0) MaintenanceHint("上次扫描 · " + java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT, java.text.DateFormat.SHORT).format(java.util.Date(root.lastScanMs)))
-                    if (running) {
-                        LoadingRing()
-                        MaintenanceHint("已读取 ${scan?.documents ?: 0} 个文件")
-                    } else if (scan?.error != null) MaintenanceHint(scan.error, error = true)
-                    else if (!root.available) MaintenanceHint("目录暂不可读。恢复原位置后重新扫描，或重新选择目录授权。", error = true)
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (running) MotionOutlinedButton({ tools.cancelScan(root.id) }) { Text("取消扫描") }
-                        else {
-                            MotionOutlinedButton({ tools.scan(root.id) }) { Text(if (scan?.error != null) "重试扫描" else "重新扫描") }
-                            if (!root.available) MotionButton({ choose(root.id) }, enabled = !state.importBusy && state.draftUri == null) { Text("重新授权") }
-
+        for (available in listOf(false, true)) {
+            val roots = state.roots.filter { it.available == available }
+            if (roots.isEmpty()) continue
+            item(key = "roots:$available") {
+                PreferenceSection(if (available) "可用目录" else "需要重新授权", "${roots.size} 个") {
+                    roots.forEachIndexed { index, root ->
+                        if (index > 0) PreferenceLine(inset = true)
+                        val scan = state.scans[root.id]
+                        val running = scan?.running == true
+                        val path = readableDirectory(root.treeUri)
+                        val expanded = opened == root.id
+                        val mode = runCatching { RootMode.valueOf(root.mode).label() }.getOrDefault(root.mode)
+                        key(root.id) {
+                            CardActions(root.title, menu = { close ->
+                                if (running) CardAction("取消扫描", close) { tools.cancelScan(root.id) }
+                                else {
+                                    CardAction("重新扫描", close) { tools.scan(root.id) }
+                                    CardAction("重新授权", close, canEdit) { choose(root.id) }
+                                }
+                                CardAction("移除目录", close, canEdit) { removing = root.id }
+                            }) {
+                                SettingsRow(Glyph.Folder, root.title, when {
+                                    running -> "正在扫描"
+                                    scan?.error != null -> "扫描未完成"
+                                    expanded -> "收起"
+                                    available -> mode
+                                    else -> ""
+                                }, path, warning = !available || scan?.error != null, arrow = available && !expanded) {
+                                    opened = if (expanded) null else root.id
+                                }
+                            }
+                            if (running) {
+                                LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 16.dp))
+                                SettingsNote("已读取 ${scan?.documents ?: 0} 个文件", null)
+                                MotionTextButton({ tools.cancelScan(root.id) }) { Text("取消扫描") }
+                            } else if (!available) {
+                                Box(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 16.dp)) {
+                                    SettingsActions { mod ->
+                                        SettingsAction("重新授权", mod, Glyph.FolderSync, ActionTone.Accent, canEdit) { choose(root.id) }
+                                        SettingsAction("移除目录", mod, Glyph.Trash, ActionTone.Neutral, canEdit) { removing = root.id }
+                                    }
+                                }
+                            }
+                            MotionReveal(expanded || scan?.error != null) {
+                                Column(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    if (scan?.error != null) MaintenanceHint(scan.error, error = true)
+                                    if (root.lastScanMs > 0) MaintenanceHint("上次扫描 · " +
+                                        java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT, java.text.DateFormat.SHORT)
+                                            .format(java.util.Date(root.lastScanMs)))
+                                    if (expanded) {
+                                        MaintenanceHint("系统授权地址 · $mode")
+                                        androidx.compose.foundation.text.selection.SelectionContainer {
+                                            Text(root.treeUri, style = MaterialTheme.typography.bodySmall)
+                                        }
+                                    }
+                                    if (!running) SettingsActions { mod ->
+                                        SettingsAction(if (scan?.error != null) "重试扫描" else "重新扫描", mod, Glyph.Refresh, ActionTone.Accent) {
+                                            tools.scan(root.id)
+                                        }
+                                        if (available) SettingsAction("重新授权", mod, Glyph.FolderSync, ActionTone.Neutral, canEdit) { choose(root.id) }
+                                    }
+                                }
+                            }
                         }
                     }
-                    DetailDisclosure("目录信息", runCatching { RootMode.valueOf(root.mode).label() }.getOrDefault(root.mode)) {
-                        Text(path, style = MaterialTheme.typography.bodyMedium)
-                        if (root.available && !running) MotionTextButton({ choose(root.id) }, enabled = !state.importBusy && state.draftUri == null) { Text("重新授权") }
-                        MaintenanceHint("系统授权地址")
-                        androidx.compose.foundation.text.selection.SelectionContainer { Text(root.treeUri, style = MaterialTheme.typography.bodySmall) }
-                    }
+                }
+                if (available) {
+                    Spacer(Modifier.height(10.dp))
+                    SettingsNote("点开目录可重新扫描或更改授权，长按可移除目录。", null)
                 }
             }
         }
+        item { SettingsNote("新增目录时可预览分组、音轨和字幕，确认后再导入音频库。", Glyph.FolderSync) }
     }
 }
 
 private fun readableDirectory(uri: String): String = runCatching {
-    android.provider.DocumentsContract.getTreeDocumentId(android.net.Uri.parse(uri))
+    android.provider.DocumentsContract.getTreeDocumentId(uri.toUri())
         .replace("primary:", "内部存储/").replace(':', '/').split('/').filter { it.isNotBlank() }.joinToString(" / ")
 }.getOrDefault("通过系统文件选择器授权")

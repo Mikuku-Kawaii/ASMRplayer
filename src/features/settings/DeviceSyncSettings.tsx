@@ -10,6 +10,12 @@ const stores = { github: "GitHub Gist", onedrive: "OneDrive", webdav: "WebDAV", 
 type Provider = keyof typeof stores;
 type Status = import("../../lib/deviceSync").DeviceSyncStatus;
 const request = (action: string, input: unknown = null, provider?: Provider) => callCommand<Status>("device_sync_command", {action, input, provider});
+const webDavFields = [
+  { field: "url", type: "url", label: "HTTPS 文件夹地址", hint: "自动在此地址下创建或复用 ASMRplayer 文件夹。若地址已指向该文件夹，则直接使用。" },
+  { field: "username", type: "text", label: "用户名", hint: "填写服务商提供的 WebDAV 用户名，可能是账号或邮箱。请勿填写应用名称。" },
+  { field: "password", type: "password", label: "密码或应用密码", hint: "填写 WebDAV 密码。若服务商要求应用密码，请在账号安全设置中生成。" },
+] as const;
+
 function choiceText(value: unknown) {
   if (value === null) return "已删除";
   if (typeof value === "boolean") return value ? "已收藏" : "未收藏";
@@ -92,10 +98,14 @@ export function DeviceSyncSettings({active, onSynced}: {active: boolean; onSynce
         <div className="settings-row"><label htmlFor="sync-password">密码</label>
           <input className="input-text" id="sync-password" type="password" autoComplete="current-password" disabled={!!busy || !!status?.phase} value={password} onChange={e=>setPassword(e.target.value)}/></div>
       </>}
-      {selected === "webdav" && !status?.connected && (["url","username","password"] as const).map(field =>
+      {selected === "webdav" && !status?.connected && webDavFields.map(({field, label, type, hint}) =>
         <div className="settings-row" key={field}>
-          <label htmlFor={`dav-${field}`}>{{url:"HTTPS 文件夹地址",username:"用户名",password:"密码或应用密码"}[field]}</label>
-          <input id={`dav-${field}`} className="input-text" type={field==="password"?"password":field==="url"?"url":"text"} autoComplete="off"
+          <div className="settings-label-block">
+            <label htmlFor={`dav-${field}`}>{label}</label>
+            <span className="settings-field-hint" id={`dav-${field}-hint`}>{hint}</span>
+          </div>
+          <input id={`dav-${field}`} className="input-text" type={type} autoComplete="off"
+            aria-describedby={`dav-${field}-hint`}
             disabled={!!busy || !!status?.phase} value={dav[field]} onChange={e=>setDav({...dav,[field]:e.target.value})}/>
         </div>)}
       {selected === "github" && useToken && !status?.connected && <div className="settings-row">
@@ -156,12 +166,14 @@ export function DeviceSyncSettings({active, onSynced}: {active: boolean; onSynce
       {(error || status?.autoError) && <ErrorNotice message={error || status?.autoError || ""}/>}
       {status?.connected && <SettingsDisclosure title="自动同步">
         {(["foreground", "periodic"] as const).map(key => <label className="settings-row" key={key}>
-          <span>{key === "foreground" ? "回到应用时同步" : "后台定期同步"}</span>
+          <span>{key === "foreground" ? "回到应用时同步" : "后台自动同步"}</span>
           <input type="checkbox" className="toggle-switch" checked={status.autoPolicy[key]} disabled={!!busy || !!status?.phase}
+            aria-describedby={key === "periodic" ? "sync-background-hint" : undefined}
             onChange={e => void run("autoPolicy", {...status.autoPolicy, [key]: e.target.checked})}/>
         </label>)}
+        <p className="settings-save-note" id="sync-background-hint">收藏、喜欢、歌单和时间标记有变动时立即同步。播放进度有变化时，每 2 分钟同步一次。</p>
         {status.autoPolicy.periodic && <div className="settings-row">
-          <label htmlFor="drive-sync-interval">同步间隔</label>
+          <label htmlFor="drive-sync-interval">空闲同步间隔</label>
           <Select id="drive-sync-interval" value={String(status.autoPolicy.intervalMinutes)} disabled={!!busy || !!status?.phase}
             options={[15, 30, 60, 180, 360].map(n => ({value: String(n), label: `${n} 分钟`}))}
             onValueChange={v => void run("autoPolicy", {...status.autoPolicy, intervalMinutes: Number(v)})}/>

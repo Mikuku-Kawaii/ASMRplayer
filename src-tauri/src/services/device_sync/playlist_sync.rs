@@ -128,6 +128,9 @@ pub fn apply(
     versions: &BTreeMap<String, String>,
     works: &BTreeMap<String, String>,
 ) -> AppResult<()> {
+    if !values.keys().any(|key| key.starts_with("playlist|") || key.starts_with("worklist|")) {
+        return Ok(());
+    }
     let mut lookup = BTreeMap::new();
     let mut stmt=c.prepare("SELECT v.id FROM track_versions v ORDER BY EXISTS(SELECT 1 FROM media_sources s WHERE s.version_id=v.id AND s.availability='available') DESC,v.id")?;
     for row in stmt.query_map([], |r| r.get::<_, String>(0))? {

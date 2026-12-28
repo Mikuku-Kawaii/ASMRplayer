@@ -31,6 +31,7 @@ data class LibraryToolsState(
     val subtitleBusy: Boolean = false,
     val subtitleSaving: Boolean = false,
     val subtitleError: String? = null,
+    val packMessage: String? = null,
     val error: String? = null,
     val notice: String? = null,
 )
@@ -132,7 +133,7 @@ class LibraryTools(context: Context, private val scope: CoroutineScope) {
         if (mutable.value.versionId == versionId) return
         versionJob?.cancel()
         mutable.update { it.copy(versionId = versionId, bookmarks = emptyList(), sources = emptyList(), assets = emptyList(),
-            preference = null, subtitles = null, subtitleBusy = versionId != null, subtitleError = null) }
+            preference = null, subtitles = null, subtitleBusy = versionId != null, subtitleError = null, packMessage = null) }
         if (versionId == null) return
         versionJob = scope.launch {
             launch {
@@ -147,13 +148,33 @@ class LibraryTools(context: Context, private val scope: CoroutineScope) {
             backend.playbackSubtitles.observe(versionId, workId).collect { text ->
                 mutable.update {
                     if (it.versionId != versionId) it else it.copy(sources = text.sources, preference = text.preference,
-                        subtitles = text.subtitles, subtitleBusy = text.loading, subtitleError = text.error)
+                        subtitles = text.subtitles, subtitleBusy = text.loading, subtitleError = text.error, packMessage = text.packMessage)
                 }
             }
         }
     }
 
     fun retrySubtitles() { state.value.versionId?.let { backend.playbackSubtitles.retry(it) } }
+    val onlinePacks = backend.subtitles.packs.enabled.asStateFlow()
+    fun enableOnlinePacks(enabled: Boolean) = backend.subtitles.packs.enable(enabled)
+    fun refreshPacks(version: String) = backend.playbackSubtitles.refreshPacks(version)
+    fun importPack(version: String, uri: Uri) {
+        if (mutable.value.versionId != version) return fail("音轨已切换，请重新选择字幕包。")
+        scope.launch {
+            try {
+                val code = backend.subtitles.code(version) ?: return@launch fail("当前作品缺少 RJ、BJ 或 VJ 编号。")
+                val title = withContext(Dispatchers.IO) {
+                    app.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                        ?.use { if (it.moveToFirst()) it.getString(0) else null }
+                }
+                val owner = com.asmrplayer.android.subtitles.packCode(title)
+                if (owner != null && owner != code) return@launch fail("字幕包编号与当前作品不一致。")
+                backend.subtitles.packs.importZip(code, uri)
+                message("已导入 $code 字幕包，可从原文或译文中选择。")
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { fail("无法导入，请检查 ZIP 字幕包、作品编号和时间轴。") }
+        }
+    }
     fun retrySubtitle(translation: Boolean) {
         state.value.versionId?.let { backend.playbackSubtitles.retry(it, translation) }
     }

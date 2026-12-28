@@ -66,7 +66,8 @@ class HomeFeedLayoutTest {
                 ui.onNodeWithText("密码").performTextReplacement("fixture-password")
                 ui.onNodeWithText("密码").performImeAction()
                 ui.waitUntil(6_000) { account.state.value.hasToken }
-                ui.waitUntil(6_000) { ui.onAllNodesWithText("已连接账号 · listener").fetchSemanticsNodes().isNotEmpty() }
+                ui.waitUntil(6_000) { ui.onAllNodesWithText("已连接").fetchSemanticsNodes().isNotEmpty() &&
+                    ui.onAllNodesWithText("listener").fetchSemanticsNodes().isNotEmpty() }
                 ui.onNodeWithContentDescription("返回").performClick()
                 ui.waitUntil(8_000) { ui.onAllNodesWithText("Feed work 123459").fetchSemanticsNodes().isNotEmpty() }
                 ui.onNodeWithText("账号推荐 · listener").assertIsDisplayed()

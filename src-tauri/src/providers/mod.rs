@@ -19,6 +19,7 @@ pub use account_library::{AccountLibraryPreview, AccountLibrarySelection};
 use account::{SiteAccount, SiteCredential};
 mod recommendations;
 mod work_lookup;
+mod dlsite;
 use work_lookup::WorkLookup;
 pub use filters::{OnlineFilter, ProviderTag};
 use filters::build_filter_query;
@@ -33,6 +34,13 @@ const KEYRING_ACCOUNT: &str = "asmr_one_auth_token";
 pub enum MediaPurpose {
     Play,
     Download,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MetadataRefresh {
+    Manual,
+    Import,
+    DeviceSync,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,6 +99,16 @@ pub struct ProviderLeafNode {
     pub byte_size: Option<i64>,
     pub stream_url: Option<String>,
     pub download_url: Option<String>,
+}
+
+// Same-named subtitles in different folders must not share a cache file.
+fn subtitle_cache_name(work_id: &str, remote_id: &str, title: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let key = Sha256::digest(format!("{work_id}\0{remote_id}\0{title}").as_bytes());
+    let suffix = title.rsplit_once('.').map(|(_, ext)| ext)
+        .filter(|ext| ext.len() <= 8 && ext.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .unwrap_or("txt");
+    format!("{key:x}.{suffix}")
 }
 
 fn upsert_download_attachment(
@@ -504,6 +522,7 @@ pub struct AsmrOneProvider {
     nsfw_enabled: Arc<RwLock<bool>>,
     media_cache: Arc<RwLock<MediaCache>>,
     http_client: Arc<Mutex<Option<(Option<String>, reqwest::Client)>>>,
+    import_metadata: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl AsmrOneProvider {
@@ -541,6 +560,7 @@ impl AsmrOneProvider {
             nsfw_enabled: Arc::new(RwLock::new(nsfw_enabled)),
             media_cache: Arc::new(RwLock::new(MediaCache::default())),
             http_client: Arc::new(Mutex::new(None)),
+            import_metadata: Default::default(),
         }
     }
 
@@ -974,7 +994,7 @@ impl AsmrOneProvider {
                              ELSE COALESCE(cover_ref, ?5)
                          END,
                          updated_at = ?6
-                     WHERE id = ?7",
+                     WHERE id = ?7 AND NOT EXISTS(SELECT 1 FROM synced_imports WHERE id=?7)",
                     params![
                         pwork.rj_code,
                         pwork.circle_name,
@@ -1205,21 +1225,10 @@ impl AsmrOneProvider {
             let Ok(text_content) = self.get_text_with_retry(&url).await else {
                 continue;
             };
-            // A bilingual transcript exported as TXT is usable only with a real timeline.
-            // Never invent timing for readme files or untimed scripts.
-            if node.node_type == "text" && crate::services::library::parse_subtitle_bytes(text_content.as_bytes(), 0).map(|c| c.is_empty()).unwrap_or(true) { continue; }
-            let safe_name: String = node
-                .title
-                .chars()
-                .map(|c| {
-                    if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
-                        '_'
-                    } else {
-                        c
-                    }
-                })
-                .collect();
-            let local_file = sub_dir.join(format!("{}_{}", work_id, safe_name));
+            // Ignore untimed scripts and invalid responses before touching a good cache.
+            let Ok(cues) = crate::services::library::parse_subtitle_bytes(text_content.as_bytes(), 0) else { continue };
+            if cues.is_empty() { continue; }
+            let local_file = sub_dir.join(subtitle_cache_name(work_id, &node.remote_file_id, &node.title));
             if std::fs::write(&local_file, text_content.as_bytes()).is_err() {
                 continue;
             }
@@ -1228,59 +1237,24 @@ impl AsmrOneProvider {
                 .trim_start_matches(r"\\?\")
                 .to_string();
 
-            if let Ok(cues) =
-                crate::services::library::parse_subtitle_bytes(text_content.as_bytes(), 0)
-            {
-                if !cues.is_empty() {
-                    let corpus = cues
-                        .iter()
-                        .map(|c| c.text.as_str())
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    let _ = self.db.index_subtitle_text_for_work(work_id, None, &corpus);
-                }
-            }
-
-            let _ = self.db.with_conn(|conn| {
-                let existing: Option<String> = conn
-                    .query_row(
-                        "SELECT id FROM attachments WHERE work_id = ?1 AND (remote_file_id = ?2 OR LOWER(title) = LOWER(?3)) LIMIT 1",
-                        params![work_id, node.remote_file_id, node.title],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                if let Some(aid) = existing {
-                    conn.execute(
-                        "UPDATE attachments SET absolute_path = ?1, availability = 'available', attachment_type = 'subtitle' WHERE id = ?2",
-                        params![abs_str, aid],
-                    )?;
-                } else {
-                    conn.execute(
-                        "INSERT INTO attachments (id, work_id, version_id, attachment_type, title, relative_path, absolute_path, provider, source_work_id, remote_file_id, subtitle_offset_ms, encoding, availability, created_at)
-                         VALUES (?1, ?2, NULL, 'subtitle', ?3, ?4, ?5, ?6, ?7, ?8, 0, 'UTF-8', 'available', ?9)",
-                        params![
-                            Uuid::new_v4().to_string(),
-                            work_id,
-                            node.title,
-                            node.relative_path,
-                            abs_str,
-                            PROVIDER_ASMR_ONE,
-                            source_work_id,
-                            node.remote_file_id,
-                            now_str
-                        ],
-                    )?;
-                }
+            self.db.with_conn(|conn| {
+                let tx = conn.transaction()?;
+                upsert_download_attachment(&tx, work_id, &source_work_id, &node, &now_str)?;
+                tx.execute(
+                    "UPDATE attachments SET absolute_path=?1, availability='available', attachment_type='subtitle', source_work_id=?2
+                     WHERE work_id=?3 AND provider=?4 AND remote_file_id=?5",
+                    params![abs_str, source_work_id, work_id, PROVIDER_ASMR_ONE, node.remote_file_id],
+                )?;
+                tx.commit()?;
                 Ok(())
-            });
+            })?;
+            let corpus = cues.iter().map(|c| c.text.as_str()).collect::<Vec<_>>().join(" ");
+            let _ = self.db.index_subtitle_text_for_work(work_id, None, &corpus);
             downloaded_count += 1;
         }
 
-        let paired = self
-            .db
-            .with_conn(|conn| crate::services::library::auto_pair_subtitles_in_conn(conn, work_id))?;
-
-        Ok(downloaded_count.max(paired))
+        self.db.with_conn(|conn| crate::services::library::auto_pair_subtitles_in_conn(conn, work_id))?;
+        Ok(downloaded_count)
     }
 
     /// Automatically downloads and caches an online subtitle attachment into `cache_dir/subtitles`
@@ -1345,17 +1319,7 @@ impl AsmrOneProvider {
 
         let sub_dir = self.db.cache_dir.join("subtitles");
         let _ = std::fs::create_dir_all(&sub_dir);
-        let safe_name: String = title
-            .chars()
-            .map(|c| {
-                if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
-                    '_'
-                } else {
-                    c
-                }
-            })
-            .collect();
-        let local_file = sub_dir.join(format!("{}_{}", work_id, safe_name));
+        let local_file = sub_dir.join(subtitle_cache_name(&work_id, &media_ref.remote_file_id, &title));
         std::fs::write(&local_file, text_content.as_bytes())?;
         let abs_str = local_file
             .to_string_lossy()
@@ -1873,9 +1837,7 @@ impl AsmrOneProvider {
         })
     }
 
-    /// Fetches `workInfo` and cover from `asmr.one` for an existing work in SQLite (by `rj_or_id`
-    /// or its detected `rj_code`) and populates its title, cover, circle, voice actors (CV), and tags
-    /// without altering local track versions or overriding user `work_overrides` (R03, R09).
+    /// Keep the existing command name. Store metadata never creates playable media.
     pub async fn sync_work_from_asmr_one(
         &self,
         work_id: &str,
@@ -1883,9 +1845,50 @@ impl AsmrOneProvider {
         prefer_online_cover: bool,
     ) -> AppResult<WorkDetailDto> {
         let input = self.library_work_input(work_id, rj_or_id)?;
-        let lookup = self.resolve_work_input(&input).await?;
-        let mut pwork = self.fetch_work_info(&lookup).await?;
+        self.refresh_metadata(work_id, &input, prefer_online_cover, MetadataRefresh::Manual).await?;
+        self.db.get_work_detail(work_id)
+    }
 
+    pub(crate) async fn refresh_metadata(
+        &self, work_id: &str, input: &str, prefer_online_cover: bool, refresh: MetadataRefresh,
+    ) -> AppResult<()> {
+        let automatic = refresh == MetadataRefresh::Import;
+        let source = self.api_base();
+        let lookup = async {
+            let lookup = self.resolve_work_input(input).await?;
+            self.fetch_work_info(&lookup).await
+        }.await;
+        let mut pwork = match lookup {
+            Ok(work) => work,
+            Err(e) if e.code == ErrorCode::SourceNotFound => {
+                let Some(code) = dlsite::code(input) else { return Err(e) };
+                let product = self.dlsite_product(&code).await?;
+                if self.api_base() != source {
+                    return Err(AppError::new(ErrorCode::InvalidInput, "来源已切换，请重试"));
+                }
+                return self.db.with_conn(|conn| {
+                    conn.execute(
+                        "UPDATE works SET rj_code=?2,title=?3,metadata_provider='dlsite',authors=?4,
+                         circle_name=COALESCE(NULLIF(?5,''),circle_name),
+                         voice_actors_json=COALESCE(NULLIF(?6,'[]'),voice_actors_json),
+                         tags_json=COALESCE(NULLIF(?7,'[]'),tags_json),
+                         metadata_cover_url=CASE WHEN ?9 IS NOT NULL AND (?8 OR COALESCE(cover_ref,'')='') THEN ?9 ELSE metadata_cover_url END,
+                         cover_ref=CASE WHEN ?8 THEN COALESCE(?9,cover_ref) ELSE COALESCE(NULLIF(cover_ref,''),?9) END,
+                         nsfw_detected=MAX(nsfw_detected,?10),description=COALESCE(NULLIF(?11,''),description),
+                         updated_at=?12 WHERE id=?1 AND (?13=0 OR (rj_code=?2 AND metadata_provider=''))",
+                        params![work_id,code,product.title,product.authors,product.circle,
+                            Value::from(product.voices).to_string(),Value::from(product.tags).to_string(),
+                            prefer_online_cover,product.cover,product.nsfw,product.description,
+                            Utc::now().to_rfc3339(),automatic],
+                    )?;
+                    Ok(())
+                });
+            }
+            Err(e) => return Err(e),
+        };
+
+        let cover_url = pwork.cover_url.clone().unwrap_or_else(||
+            format!("{source}/api/cover/{}.jpg?type=main", pwork.source_work_id));
         if let Some(cached_cover) = self
             .download_and_cache_cover(&pwork.source_work_id, pwork.cover_url.as_deref())
             .await
@@ -1904,19 +1907,25 @@ impl AsmrOneProvider {
         let now_str = Utc::now().to_rfc3339();
         let prefer_flag: i64 = if prefer_online_cover { 1 } else { 0 };
 
+        if self.api_base() != source {
+            return Err(AppError::new(ErrorCode::InvalidInput, "来源已切换，请重试"));
+        }
         self.db.with_conn(|conn| {
             let tx = conn.transaction()?;
-            tx.execute(
+            let changed = tx.execute(
                 "UPDATE works
                  SET rj_code = COALESCE(?1, rj_code),
                      circle_name = CASE WHEN ?2 != '' THEN ?2 ELSE circle_name END,
                      voice_actors_json = CASE WHEN ?3 != '[]' THEN ?3 ELSE voice_actors_json END,
                      tags_json = CASE WHEN ?4 != '[]' THEN ?4 ELSE tags_json END,
+                     metadata_cover_url = CASE WHEN ?5 IS NOT NULL AND (?6=1 OR COALESCE(cover_ref,'')='') THEN ?15 ELSE metadata_cover_url END,
                      cover_ref = CASE WHEN ?6 = 1 THEN COALESCE(?5, cover_ref) ELSE COALESCE(NULLIF(cover_ref, ''), ?5) END,
                      updated_at = ?7, nsfw_detected = ?9, has_subtitle_metadata = ?10,
                      title = CASE WHEN TRIM(?11) != '' THEN ?11 ELSE title END,
-                     description = CASE WHEN ?12 != '' THEN ?12 ELSE description END
-                 WHERE id = ?8",
+                     description = CASE WHEN ?12 != '' THEN ?12 ELSE description END,
+                     metadata_provider='asmr_one',authors=CASE WHEN rj_code=?1 THEN authors ELSE '' END
+                 WHERE id = ?8 AND (?13=0 OR (rj_code=?14 AND (metadata_provider='' OR UPPER(TRIM(title))=UPPER(rj_code))))
+                       AND (?16=0 OR NOT EXISTS(SELECT 1 FROM synced_imports WHERE id=?8))",
                 params![
                     pwork.rj_code,
                     pwork.circle_name,
@@ -1929,9 +1938,13 @@ impl AsmrOneProvider {
                     pwork.nsfw,
                     pwork.has_subtitle,
                     pwork.title,
-                    serde_json::from_str::<Value>(&pwork.raw_json).ok().and_then(|v|v["description"].as_str().map(String::from)).unwrap_or_default()
+                    serde_json::from_str::<Value>(&pwork.raw_json).ok().and_then(|v|v["description"].as_str().map(String::from)).unwrap_or_default(),
+                    automatic, input, cover_url, refresh == MetadataRefresh::DeviceSync
                 ],
             )?;
+            if changed == 0 {
+                return Ok(());
+            }
 
             // If work_sources already belongs to this work, refresh its raw_metadata_json
             let existing_ws: Option<(String, String)> = tx
@@ -1953,23 +1966,25 @@ impl AsmrOneProvider {
 
             tx.commit()?;
             Ok(())
-        })?;
-
-        self.db.get_work_detail(work_id)
+        })
     }
 
     /// Best-effort automatic metadata & cover enrichment for local works that have a store code
     /// but are missing a title, cover, voice actors (CV), or tags.
-    pub async fn auto_enrich_local_works(&self) -> usize {
+    pub async fn auto_enrich_local_works(&self, root: Option<&str>, notify: impl Fn()) -> usize {
+        use futures_util::{stream, StreamExt};
+        let _scan = self.import_metadata.lock().await;
         let candidates: Vec<(String, String)> = match self.db.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT id, rj_code FROM works
                  WHERE rj_code IS NOT NULL AND rj_code != ''
+                   AND (?1 IS NULL OR id IN (SELECT work_id FROM library_entries WHERE root_id=?1))
+                   AND (metadata_provider='' OR UPPER(TRIM(title))=UPPER(rj_code))
                    AND (voice_actors_json = '[]' OR tags_json = '[]' OR cover_ref IS NULL OR circle_name = ''
                         OR TRIM(title) = '' OR UPPER(TRIM(title)) = UPPER(rj_code))
-                 ORDER BY updated_at DESC LIMIT 15",
+                 ORDER BY updated_at DESC",
             )?;
-            let rows = stmt.query_map([], |r| {
+            let rows = stmt.query_map([root], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
             })?;
             let mut out = Vec::new();
@@ -1982,16 +1997,24 @@ impl AsmrOneProvider {
             Err(_) => return 0,
         };
 
-        let mut enriched_count = 0usize;
-        for (wid, rj) in candidates {
-            if self
-                .sync_work_from_asmr_one(&wid, Some(&rj), true)
-                .await
-                .is_ok()
-            {
+        let mut jobs = stream::iter(candidates).map(|(wid, code)| async move {
+            self.refresh_metadata(&wid, &code, true, MetadataRefresh::Import).await
+        }).buffer_unordered(4);
+        let mut enriched_count = 0;
+        let mut pending = false;
+        let mut last = std::time::Instant::now();
+        while let Some(result) = jobs.next().await {
+            if result.is_ok() {
                 enriched_count += 1;
+                pending = true;
+                if enriched_count == 1 || last.elapsed() >= Duration::from_secs(2) {
+                    notify();
+                    pending = false;
+                    last = std::time::Instant::now();
+                }
             }
         }
+        if pending { notify(); }
         enriched_count
     }
 }
@@ -2002,6 +2025,49 @@ mod provider_tests {
     use tempfile::tempdir;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn subtitle_fetch_keeps_local_and_same_named_remote_files_separate() {
+        let server = MockServer::start().await;
+        let dir = tempdir().unwrap();
+        let db = Database::open_and_migrate(&dir.path().join("d"), &dir.path().join("c")).unwrap();
+        let provider = AsmrOneProvider::new(db.clone());
+        provider.set_api_base(&server.uri()).unwrap();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO works(id,title,rj_code,created_at,updated_at) VALUES('w','Test','RJ012345','now','now');
+                 INSERT INTO attachments(id,work_id,attachment_type,title,absolute_path,created_at)
+                 VALUES('local','w','subtitle','01.lrc','original.lrc','now');"
+            )?;
+            Ok(())
+        }).unwrap();
+        let mut tree = Vec::new();
+        for name in ["one", "two", "invalid"] {
+            let content = if name == "invalid" { "no timeline".into() } else { format!("[00:01.00]{name}") };
+            Mock::given(method("GET")).and(path(format!("/{name}")))
+                .respond_with(ResponseTemplate::new(200).set_body_string(content))
+                .mount(&server).await;
+            tree.push(serde_json::json!({"type":"folder", "title":name, "children":[
+                {"title":"01.lrc", "hash":name, "mediaDownloadUrl":format!("{}/{name}",server.uri())}
+            ]}));
+        }
+        Mock::given(method("GET")).and(path("/api/tracks/12345"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(tree)).mount(&server).await;
+        for _ in 0..2 {
+            assert_eq!(provider.fetch_online_subtitles_for_work("w", None).await.unwrap(), 2);
+            let files = db.get_work_detail("w").unwrap().attachments;
+            assert_eq!(files.len(), 3);
+            for file in files {
+                let path = file.absolute_path.unwrap();
+                if file.id == "local" {
+                    assert_eq!(path, "original.lrc");
+                } else {
+                    let name = file.remote_file_id.unwrap();
+                    assert_eq!(std::fs::read_to_string(path).unwrap(), format!("[00:01.00]{name}"));
+                }
+            }
+        }
+    }
 
     #[tokio::test]
     async fn detail_navigation_skips_slow_cover_and_reuses_only_complete_fresh_trees() {
@@ -2174,6 +2240,73 @@ mod provider_tests {
     }
 
     #[tokio::test]
+    async fn imported_metadata_survives_rescan_stale_source_restart_and_missing_artwork() {
+        use crate::services::library::LibraryService;
+        let server = MockServer::start().await;
+        let temp = tempdir().unwrap();
+        let data = temp.path().join("d");
+        let cache = temp.path().join("c");
+        let root = temp.path().join("RJ01705068");
+        std::fs::create_dir(&root).unwrap();
+        let audio = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/fixtures/audio/中文 日本語 スペース テスト_01.mp3");
+        std::fs::copy(audio, root.join("01.mp3")).unwrap();
+        std::fs::write(root.join("cover.jpg"), [1u8; 128]).unwrap();
+        let db = Database::open_and_migrate(&data, &cache).unwrap();
+        let library = LibraryService::new(db.clone());
+        library.scan_and_import(&root.to_string_lossy(), "single_work", None).unwrap();
+        let id = db.list_works("all", None).unwrap()[0].id.clone();
+        let provider = AsmrOneProvider::new(db.clone());
+        provider.set_api_base(&server.uri()).unwrap();
+        let raw = include_str!("../../../tests/fixtures/provider/work_info_sample.json")
+            .replace("https://api.example.invalid", &server.uri());
+        let info: Value = serde_json::from_str(&raw).unwrap();
+        let expected_title = info["title"].as_str().unwrap();
+        let expected_url = info["mainCoverUrl"].as_str().unwrap();
+        Mock::given(method("GET")).and(path("/api/workInfo/01705068"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(raw))
+            .mount(&server).await;
+        Mock::given(method("GET")).and(path("/api/cover/1705068.jpg"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![2u8; 128]))
+            .mount(&server).await;
+        let synced = provider.sync_work_from_asmr_one(&id, None, true).await.unwrap();
+        assert_eq!(synced.title, expected_title);
+        assert!(synced.cover_ref.as_deref().unwrap().starts_with("data:image/"));
+        assert!(synced.online_sources.is_empty());
+        let version = &synced.tracks[0].versions[0].id;
+        db.save_playback_position(version, 1500, false, true).unwrap();
+        db.add_bookmark(version, 1000, "test").unwrap();
+        db.with_conn(|conn| {
+            conn.execute("INSERT INTO work_sources(id,work_id,provider,source_work_id,raw_metadata_json,refreshed_at)
+                VALUES('legacy',?1,'asmr_one','1705068',?2,'now')",
+                params![id, r#"{"title":"旧在线作品","mainCoverUrl":"https://example.invalid/stale.jpg"}"#])?;
+            Ok(())
+        }).unwrap();
+        library.scan_and_import(&root.to_string_lossy(), "single_work", None).unwrap();
+        assert_eq!(provider.auto_enrich_local_works(None, || {}).await, 0);
+        let card = &db.list_works("all", None).unwrap()[0];
+        assert_eq!(card.title, expected_title);
+        assert_eq!(card.cover_ref, synced.cover_ref);
+        assert_eq!(card.source_work_id.as_deref(), Some("1705068"));
+        assert_eq!(db.get_work_smtc_metadata(&id).unwrap().0, expected_title);
+        assert_eq!(db.list_bookmarks(Some(&id), None).unwrap()[0].work_title, expected_title);
+        drop(library);
+        drop(provider);
+        drop(db);
+        std::fs::remove_file(cache.join("covers/asmr_1705068.jpg")).unwrap();
+        let reopened = Database::open_and_migrate(&data, &cache).unwrap();
+        let detail = reopened.get_work_detail(&id).unwrap();
+        assert_eq!(detail.title, expected_title);
+        assert_eq!(detail.cover_ref.as_deref(), Some(expected_url));
+        assert_eq!(detail.tracks[0].versions[0].id, *version);
+        assert_eq!(detail.last_position_ms, Some(1500));
+        assert_eq!(reopened.list_works("all", None).unwrap()[0].cover_ref, detail.cover_ref);
+        assert_eq!(reopened.get_work_smtc_metadata(&id).unwrap().4, detail.cover_ref);
+        reopened.set_work_override(&id, "title", "set", Some("我的作品")).unwrap();
+        assert_eq!(reopened.get_work_detail(&id).unwrap().title, "我的作品");
+    }
+
+    #[tokio::test]
     async fn test_sync_work_from_asmr_one_and_auto_enrich_local_works() {
         let server = MockServer::start().await;
         let dir = tempdir().unwrap();
@@ -2210,7 +2343,7 @@ mod provider_tests {
         })
         .unwrap();
 
-        let enriched = provider.auto_enrich_local_works().await;
+        let enriched = provider.auto_enrich_local_works(None, || {}).await;
         assert_eq!(enriched, 1);
 
         let detail = db.get_work_detail("w_local").unwrap();
@@ -2219,7 +2352,7 @@ mod provider_tests {
         assert_eq!(detail.title, expected_title);
         // Repair earlier imports whose other metadata was already enriched.
         db.with_conn(|conn| { conn.execute("UPDATE works SET title=rj_code, cover_ref='old-local-cover.jpg' WHERE id='w_local'", [])?; Ok(()) }).unwrap();
-        assert_eq!(provider.auto_enrich_local_works().await, 1);
+        assert_eq!(provider.auto_enrich_local_works(None, || {}).await, 1);
         assert_eq!(db.get_work_detail("w_local").unwrap().title, expected_title);
         assert_eq!(db.get_work_detail("w_local").unwrap().cover_ref, detail.cover_ref);
         db.set_work_override("w_local", "title", "set", Some("用户自定义标题")).unwrap();

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { callCommand, normalizeAppError } from "./api";
 export type SyncProvider = "github" | "onedrive" | "webdav" | "supabase";
-export interface SyncResume { id: string; versionId: string; title: string; positionMs: number; updatedMs: number; deviceName: string }
+export interface SyncResume { id: string; noticeId?: string; versionId: string; title: string; positionMs: number; updatedMs: number; deviceName: string }
 export interface SyncDetails { summary: { kind: string; label: string; total: number; received: number; pending: number }[];
   pendingItems: { key: string; label: string; kind: string; reason: string }[] }
 export interface DeviceSyncStatus { provider: SyncProvider; configured: boolean; connected: boolean; records: number; pending: number;

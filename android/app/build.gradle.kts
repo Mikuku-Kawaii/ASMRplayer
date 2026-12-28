@@ -50,6 +50,10 @@ android {
     }
     buildTypes.getByName("debug") {
         val instrumented = providers.gradleProperty("androidUiTestBuild").orNull == "true"
+        // Use the same isolated app and test signature when checking motion on a phone.
+        if (!instrumented && providers.gradleProperty("androidPerformancePreview").orNull == "true") {
+            isDebuggable = false
+        }
         applicationIdSuffix = if (instrumented) providers.gradleProperty("androidUiTestSuffix").orElse(".uitest").get() else ".debug"
         manifestPlaceholders["appDisplayName"] = if (instrumented) "ASMR Player 测试版" else "ASMR Player 调试版"
         manifestPlaceholders["appIcon"] = "@drawable/ic_launcher_debug"
@@ -99,6 +103,7 @@ tasks.named("preBuild") { dependsOn(interfaceFont) }
 dependencies {
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")
     implementation("net.openid:appauth:0.11.1")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("org.bouncycastle:bcprov-jdk15to18:1.86")
     implementation("androidx.work:work-runtime-ktx:2.10.1")
     implementation("androidx.room:room-runtime:2.8.4")

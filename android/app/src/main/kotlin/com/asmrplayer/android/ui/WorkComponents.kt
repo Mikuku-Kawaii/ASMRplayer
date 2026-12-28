@@ -3,11 +3,6 @@ package com.asmrplayer.android.ui
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.foundation.selection.selectable
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -16,10 +11,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.*
@@ -217,32 +210,6 @@ internal fun CardCodeScore(code:String?,score:Double?) {
 }
 
 @Composable
-internal fun WorkHero(title: String, cover: String?, workId: String? = null) {
-    var fullTitle by rememberSaveable(title) { mutableStateOf(false) }
-    var showCover by remember { mutableStateOf(false) }
-    Box(Modifier.fillMaxWidth().sharedWorkArtwork(workId, hero = true).aspectRatio(4f / 3f).clip(RoundedCornerShape(20.dp))) {
-        AudioArtwork(Modifier.matchParentSize()
-            .clickable { showCover = true }.semantics { contentDescription = "查看作品封面" },
-            cover, ContentScale.Fit, highResolution = true, workId = workId, shape = RoundedCornerShape(20.dp))
-        // The scrim follows the actual title height, leaving short-title covers mostly visible.
-        Text(title, Modifier.align(Alignment.BottomStart).fillMaxWidth().heroTitleMotion()
-            .background(Brush.verticalGradient(0f to Color.Transparent,
-                .30f to Color.Black.copy(alpha = .65f), 1f to Color.Black.copy(alpha = .86f)))
-            .clickable(onClickLabel = "查看完整标题") { fullTitle = true }
-            .padding(start = 14.dp, end = 14.dp, top = 36.dp, bottom = 14.dp),
-            maxLines = 3, overflow = TextOverflow.Ellipsis,
-            style = MaterialTheme.typography.titleMedium, color = Color.White)
-    }
-    if (fullTitle) PlayerAlertDialog(onDismissRequest = { fullTitle = false }, text = {
-        SelectionContainer {
-            Text(title, Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState()),
-                style = MaterialTheme.typography.titleMedium)
-        }
-    }, confirmButton = { TextButton(onClick = { fullTitle = false }) { Text("关闭") } })
-    if (showCover) FullscreenArtwork(cover, workId = workId) { showCover = false }
-}
-
-@Composable
 internal fun DetailDisclosure(title: String, summary: String? = null, content: @Composable ColumnScope.() -> Unit) {
     var expanded by rememberSaveable { mutableStateOf(false) }
     Column {
@@ -263,6 +230,10 @@ internal fun DetailDisclosure(title: String, summary: String? = null, content: @
 
 @Composable
 internal fun SettingsGroup(title: String, content: @Composable ColumnScope.() -> Unit) {
+    if (LocalSettingsPage.current) {
+        PreferenceSection(title, content = content)
+        return
+    }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(title, Modifier.padding(start = 2.dp, top = 6.dp, bottom = 2.dp), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Surface(shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -290,64 +261,5 @@ internal fun MoreActions(label: String, glyph: Glyph = Glyph.More, content: @Com
     Box {
         GlyphButton(glyph, label, { expanded = true })
         DropdownMenu(expanded, { expanded = false }) { content { expanded = false } }
-    }
-}
-
-@Composable
-internal fun GroupPicker(groups: List<Pair<String, String>>, selected: Pair<String, String>?, choose: (Pair<String, String>) -> Unit) {
-    if (groups.isEmpty()) return
-    var expanded by rememberSaveable { mutableStateOf(false) }
-    val current = selected?.takeIf { it in groups } ?: groups.first()
-    fun name(group: Pair<String, String>) = group.first.ifBlank { "根目录" }
-    if (groups.size == 1) {
-        val format = current.second.uppercase()
-        val directory = name(current)
-        val summary = if (format.isBlank() || directory.equals(format, ignoreCase = true)) directory else "$directory · $format"
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            AppGlyph(Glyph.Folder, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-            Text("目录 · $summary", maxLines = 1, overflow = TextOverflow.Ellipsis,
-                style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-        return
-    }
-    fun label(group: Pair<String, String>) = if (groups.count { it.first == group.first } > 1)
-        "${name(group)} · ${group.second.uppercase()}" else name(group)
-    MotionOutlinedButton({ expanded = true }, Modifier.fillMaxWidth().heightIn(min = 48.dp)
-        .semantics { contentDescription = "目录 · ${label(current)}" }) {
-        AppGlyph(Glyph.Folder, Modifier.size(18.dp))
-        Spacer(Modifier.width(8.dp))
-        Text("目录 · ${label(current)}", Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-        Spacer(Modifier.width(8.dp))
-        AppGlyph(Glyph.ChevronDown, Modifier.size(18.dp))
-    }
-    if (expanded) {
-        val scroll = androidx.compose.foundation.lazy.rememberLazyListState(initialFirstVisibleItemIndex = groups.indexOf(current))
-        PlayerAlertDialog(onDismissRequest = { expanded = false }, title = { Text("选择音轨目录") },
-            confirmButton = { MotionTextButton({ expanded = false }) { Text("关闭") } }, text = {
-                LazyColumn(Modifier.fillMaxWidth().heightIn(max = (LocalConfiguration.current.screenHeightDp * .5f).dp),
-                    state = scroll, verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    items(groups) { entry ->
-                        val active = entry == current
-                        Row(Modifier.fillMaxWidth()
-                            .background(if (active) MaterialTheme.colorScheme.primaryContainer else Color.Transparent, RoundedCornerShape(12.dp))
-                            .selectable(selected = active, role = Role.RadioButton, onClick = { expanded = false; choose(entry) })
-                            .padding(horizontal = 12.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Column(Modifier.weight(1f)) {
-                                Text(name(entry), style = MaterialTheme.typography.bodyLarge,
-                                    color = if (active) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface)
-                                Text(entry.second.uppercase(), style = MaterialTheme.typography.labelMedium,
-                                    color = if (active) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                            Spacer(Modifier.width(12.dp))
-                            if (active) AppGlyph(Glyph.Check, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onPrimaryContainer)
-                            else Spacer(Modifier.size(20.dp))
-                        }
-                    }
-                }
-            })
     }
 }
