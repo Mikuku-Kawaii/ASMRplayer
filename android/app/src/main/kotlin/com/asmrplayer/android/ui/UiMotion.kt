@@ -6,11 +6,14 @@ import android.os.Looper
 import android.provider.Settings
 import androidx.compose.animation.*
 import androidx.compose.animation.core.*
+import androidx.compose.foundation.background
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -25,7 +28,11 @@ internal val LocalUiMotion = compositionLocalOf { true }
 @Composable
 internal fun RouteLoadingIndicator() {
     val visible by produceState(false) { kotlinx.coroutines.delay(250); value = true }
-    if (visible) LinearProgressIndicator(Modifier.statusBarsPadding().fillMaxWidth().height(3.dp))
+    if (visible) {
+        Box(Modifier.fillMaxWidth().statusBarsPadding().padding(top = 56.dp), contentAlignment = Alignment.TopCenter) {
+            LoadingRing(modifier = Modifier.size(40.dp).background(MaterialTheme.colorScheme.surfaceContainerHigh, CircleShape))
+        }
+    }
 }
 
 /** Also reacts when the system animation setting changes while this screen is open. */

@@ -29,6 +29,33 @@ import org.junit.runner.RunWith
 class NavigationMotionTest {
     @get:Rule val ui = createAndroidComposeRule<MainActivity>()
 
+    @Test fun slowRouteShowsACenteredRingWithoutMovingContent() {
+        var busy by mutableStateOf(false)
+        ui.runOnUiThread { ui.activity.setContent {
+            Box(Modifier.fillMaxSize().testTag("route")) {
+                Text("作品详情")
+                if (busy) RouteLoadingIndicator()
+            }
+        } }
+        val header = ui.onNodeWithText("作品详情")
+        val initial = header.fetchSemanticsNode().boundsInRoot
+        val ring = ui.onNodeWithContentDescription("加载中")
+        ui.mainClock.autoAdvance = false
+        try {
+            ui.runOnUiThread { busy = true }
+            ui.mainClock.advanceTimeBy(160)
+            ring.assertDoesNotExist()
+            ui.mainClock.advanceTimeBy(160)
+            ring.assertIsDisplayed().assertWidthIsEqualTo(24.dp).assertHeightIsEqualTo(24.dp)
+            val center = ui.onNodeWithTag("route").fetchSemanticsNode().boundsInRoot.center.x
+            assertEquals(center, ring.fetchSemanticsNode().boundsInRoot.center.x, 1f)
+            assertEquals(initial, header.fetchSemanticsNode().boundsInRoot)
+            ui.runOnUiThread { busy = false }
+            ui.mainClock.advanceTimeBy(32)
+            ring.assertDoesNotExist()
+        } finally { ui.mainClock.autoAdvance = true }
+    }
+
     @Test fun dockMovesContinuouslyAndReversesWithoutRecreatingThePlayer() {
         var home by mutableStateOf(true)
         var mounted = 0

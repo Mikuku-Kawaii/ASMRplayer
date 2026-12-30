@@ -1,7 +1,6 @@
-import { useEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { Search, X } from "lucide-react";
 import { Select } from "../../components/Select";
-import { useSelectionMotion } from "../../components/useSurfaceMotion";
 import { settingsGroups, settingsSections } from "./settingsCategories";
 import { SettingsSearchResults } from "./SettingsSearchResults";
 import type { SettingsSearchEntry } from "./settingsSearch";
@@ -19,11 +18,10 @@ export function SettingsNavigation({ section, search, setSearch, navigate, onRes
   const field = useRef<HTMLInputElement>(null);
   const box = useRef<HTMLDivElement>(null);
   const nav = useRef<HTMLElement>(null);
-  const marker = useSelectionMotion(section);
   const [expanded, setExpanded] = useState(true);
   const open = expanded && !!search.trim();
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const current = nav.current?.querySelector<HTMLElement>("[aria-current]");
     current?.scrollIntoView?.({ block: "nearest" });
   }, [section]);
@@ -91,7 +89,7 @@ export function SettingsNavigation({ section, search, setSearch, navigate, onRes
         <p className="settings-nav-group-label">{group}</p>
         {settingsSections.filter(item => item.group === group).map(({id, title, icon: Icon}) =>
           <button key={id} type="button" aria-current={section === id ? "page" : undefined} onClick={() => navigate(id)}>
-            {section === id && <i ref={marker} className="settings-nav-mark" aria-hidden="true" />}
+            {section === id && <i className="settings-nav-mark" aria-hidden="true" />}
             <Icon size={17} aria-hidden="true" />{title}
           </button>)}
       </div>)}

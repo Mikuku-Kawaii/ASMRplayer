@@ -209,6 +209,7 @@ internal fun BackupPage(tools: MaintenanceTools, chooseDirectory: (String?) -> U
 
 @Composable
 internal fun StoragePage(tools: MaintenanceTools, downloads: () -> Unit) {
+    val context = LocalContext.current
     val state by tools.state.collectAsStateWithLifecycle()
     var confirm by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { tools.refreshStorage() }
@@ -265,6 +266,14 @@ internal fun StoragePage(tools: MaintenanceTools, downloads: () -> Unit) {
             }
             Spacer(Modifier.height(10.dp))
             SettingsNote("仅清理封面，保留下载文件和收听记录。", null)
+        }
+        item {
+            PreferenceSection("应用数据") {
+                SettingsRow(Glyph.Trash, "清除应用数据", warning = true, enabled = !state.busy,
+                    detail = "重置本机播放器，可选择是否删除本机的云端同步文件。") {
+                    context.startActivity(android.content.Intent(context, ManageSpaceActivity::class.java))
+                }
+            }
         }
     }
     if (confirm && covers != null) SettingsConfirm(Glyph.Trash, "清理 ${storageBytes(covers)} 封面缓存？",

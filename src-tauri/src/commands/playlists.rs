@@ -370,6 +370,95 @@ fn list_with_members(db: &Database, nsfw: bool) -> AppResult<Vec<Value>> {
 }
 
 #[tauri::command]
+pub async fn daily_command(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    action: String,
+    input: Option<Value>,
+) -> AppResult<Value> {
+    use crate::services::daily;
+    let input = input.unwrap_or(json!({}));
+    let db = &state.db;
+    let provider = &state.provider;
+    let offline = input["offline"].as_bool().unwrap_or_default();
+    match action.as_str() {
+        "options" => return Ok(json!(daily::options(db)?)),
+        "settings" => return daily::settings(db, provider),
+        "configure" | "reset" => {
+            let opts = if action == "reset" {
+                daily::options(db)?
+            } else {
+                serde_json::from_value(input).map_err(|_| invalid("推荐设置无效"))?
+            };
+            state.playback.configure_daily(opts.clone(), action == "reset")?;
+            let _ = app.emit("daily:changed", &opts);
+            return Ok(json!(opts));
+        }
+        "feed" => return daily::generate(db, provider, offline).await,
+        "reject" | "reason" | "undo" | "restore" => {
+            return daily::act(db, provider, &action, &input)
+        }
+        "play" | "append" | "save" | "favorite" => {}
+        _ => return Err(invalid("未知的每日推荐操作")),
+    }
+    let mut picks = daily::selected(db, provider, &input)?;
+    let ensure_current = || -> AppResult<()> {
+        if provider.daily_scope().0 != input["scope"].as_str().unwrap_or_default()
+            || !daily::options(db)?.enabled
+        {
+            return Err(invalid("每日推荐设置已更改，请重新打开"));
+        }
+        Ok(())
+    };
+    let item = |id| WorkItem {id, from_site: false, directory: None, format: None};
+    if action == "save" || action == "favorite" {
+        let mut works = Vec::new();
+        for p in picks {
+            ensure_current()?;
+            let id = match p.work_id {
+                Some(id) => id,
+                None => provider.cache_daily_card(p)?,
+            };
+            ensure_current()?;
+            if action == "favorite" {
+                let result = db.toggle_favorite(&id)?;
+                state.playback.notify_affinity(&id);
+                return Ok(json!(result));
+            }
+            works.push(item(id));
+        }
+        let saved = db.create_typed_playlist(string(&input,"name")?,vec![],Some(works))?;
+        let _ = app.emit("playlists:updated", ());
+        return Ok(json!(saved));
+    }
+    if input["shuffle"].as_bool().unwrap_or_default() {
+        picks.sort_by_cached_key(|_| uuid::Uuid::new_v4());
+    }
+    let prefs = crate::services::file_preferences::read(db)?;
+    let mut playable = Vec::new();
+    for p in picks {
+        ensure_current()?;
+        let detail = match (p.work_id, p.source_id) {
+            (Some(id), _) => db.get_work_detail(&id),
+            (_, Some(id)) if !offline => provider.open_online_work_for_detail(&id).await,
+            _ => continue,
+        };
+        let Ok(mut detail) = detail else { continue };
+        if detail.nsfw && !provider.nsfw_enabled() { continue }
+        if offline {
+            for v in detail.tracks.iter_mut().flat_map(|t| &mut t.versions) {
+                v.sources.retain(|s| s.source_kind != "online_provider");
+            }
+        }
+        let work = item(detail.id.clone());
+        playable.extend(collection_versions(detail, &work, &prefs));
+    }
+    ensure_current()?;
+    if playable.is_empty() { return Err(invalid("没有可播放的作品，当前队列已保留。")); }
+    Ok(json!(state.playback.play_playlist(playable, action == "append", None).await?))
+}
+
+#[tauri::command]
 pub async fn playlist_command(
     app: tauri::AppHandle,
     state: State<'_, AppState>,

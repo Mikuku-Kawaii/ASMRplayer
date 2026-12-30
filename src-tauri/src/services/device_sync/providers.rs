@@ -102,8 +102,10 @@ pub trait SyncProvider: Sync {
         access: &str,
         device: &str,
         doc: &mut Document,
+        prepare: &dyn Fn(&mut Document) -> AppResult<()>,
     ) -> AppResult<()> {
         let own = self.download_sync_data(c, access, device, doc)?;
+        prepare(doc)?;
         self.upload_sync_data(c, access, device, doc, own.as_deref())
     }
     fn download_sync_data(

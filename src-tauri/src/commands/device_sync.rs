@@ -46,6 +46,7 @@ pub async fn device_sync_command(
             "autoPolicy" => {
                 codec::to_value(service.set_auto_policy(codec::from_value(input)?, provider)?)
             }
+            "conflictDecision" => codec::to_value(service.decide_conflicts(provider, codec::from_value(input)?)?),
             "resolve" => Ok(crate::services::device_sync::codec::to_value(
                 service.resolve(
                     input["key"].as_str().unwrap_or(""),

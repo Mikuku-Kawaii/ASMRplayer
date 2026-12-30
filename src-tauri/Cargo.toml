@@ -1,6 +1,6 @@
 [package]
 name = "asmr-player"
-version = "26.12.28"
+version = "26.12.30"
 description = "Windows ASMR Desktop Player for local audio libraries and asmr.one works"
 authors = ["ASMR Player Contributors"]
 license = "MIT"

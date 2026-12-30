@@ -172,11 +172,36 @@ internal class WebDavProvider(
         check(put(token, device, merged, own)) { "远端资料已更新，请重试" }
     }
 
-    override fun exchangeSyncData(token: String, device: String, merged: JSONObject) {
+    override fun deleteDeviceFile(token: String, device: String) {
+        val name = deviceFileForDeletion(device)
+        val account = JSONObject(token)
+        val folder = WebDavDirectory.folder(URL(account.getString("file")))
+        // Never create folders, follow a listing href, or delete the shared fallback.
+        val names = listFiles(WebDavDirectory.Folder(folder.url, createIfMissing = false), authorization(account))
+            ?: throw SharedWebDavFile()
+        if (name !in names) return
+        val file = URL(folder.url, name)
+        // Confirm this is a sync document before issuing DELETE (which can be
+        // recursive for WebDAV collections). Pin the revision when possible.
+        val tag = fetch(account, file, SyncProtocol.empty(), listed = false) ?: return
+        val conn = connection(account, file, "DELETE")
+        try {
+            if (tag.length >= 2 && tag.startsWith('"') && tag.endsWith('"')) conn.setRequestProperty("If-Match", tag)
+            val code = conn.responseCode
+            check(code == 200 || code == 204 || code == 404) { WebDavDirectory.failure(code, "删除本机同步文件") }
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    override fun exchangeSyncData(token: String, device: String, merged: JSONObject, prepare: (JSONObject) -> Unit) {
         repeat(3) {
             val rev = downloadSyncData(token, device, merged)
+            prepare(merged)
             if (put(token, device, merged, rev)) return
         }
         error("其他设备正在更新 WebDAV 文件，请稍后同步")
     }
 }
+
+internal class SharedWebDavFile : IllegalStateException()

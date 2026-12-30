@@ -85,22 +85,24 @@ export function TaskCenter({ sync, syncError, syncBusy, resume, dismissResume, r
     {sync?.resume && <ResumeCard value={sync.resume} busy={syncBusy} resume={resume} dismiss={dismissResume}/>}
     <div className="task-filters" role="group" aria-label="任务状态">{([["all","全部"],["active","进行中"],["attention","待处理"],["done","已完成"]] as const).map(([id,label])=>
       <button className={`btn-chip ${filter===id?"active":""}`} aria-pressed={filter===id} key={id} onClick={()=>setFilter(id)}>{label}</button>)}</div>
-    {[...errors,syncError,actionError].filter(Boolean).map((e,i)=><ErrorNotice key={i} message={e}/>)}
-    {errors.length>0 && <button className="btn btn-ghost btn-sm" onClick={()=>setRevision(n=>n+1)}>重新读取</button>}
-    <div className="task-list">{visible.slice(0,100).map(row=><article className="task-row" data-state={row.state} key={row.id}>
-      <div className="task-row-content"><small>{row.kind}</small><strong>{row.title}</strong><p>{stateNames[row.state] || row.state} · {row.detail}</p>
-        {row.id === "subtitle" && subtitle && hasSubtitleLanes(subtitle)
-          ? <SubtitleLanes task={subtitle} /> : activeStates.has(row.state) && (row.progress===undefined
-          ? <span className="task-loading" role="status" aria-label={`${row.title}处理中`}><LoaderCircle size={16}/></span>
-          : <progress aria-label={`${row.title}进度`} max={1} value={row.progress}/>)}
-        {row.error && <p className="task-error">{row.error}</p>}</div>
-      <div className="task-actions">{row.actions.map(a=><button className="btn btn-secondary btn-sm" disabled={busy.includes(row.id)} key={a.label} onClick={a.run}>{a.label}</button>)}</div>
-    </article>)}</div>
-    {!ready && <p className="task-loading" role="status"><LoaderCircle size={18}/>正在读取任务…</p>}
-    {ready && visible.length===0 && errors.length===0 && <p className="empty-box">{filter === "all" ? "暂无任务" : "此分类暂无任务"}</p>}
-    {visible.length>100 && <button className="btn btn-ghost btn-sm" onClick={openDownloads}>查看其余下载任务</button>}
-    {review && subtitle?.versionId && <SubtitleTaskPanel versionId={subtitle.versionId} trackTitle={subtitle.trackTitle || "任务对应音轨"} onOpenSettings={()=>openSettings("recognition-translation")}/>}
-    {sync?.lastSync && <details className="task-sync-details"><summary>最近同步明细</summary><SyncResultDetails status={sync}/></details>}
+    <div data-page-content>
+      {[...errors,syncError,actionError].filter(Boolean).map((e,i)=><ErrorNotice key={i} message={e}/>)}
+      {errors.length>0 && <button className="btn btn-ghost btn-sm" onClick={()=>setRevision(n=>n+1)}>重新读取</button>}
+      <div className="task-list">{visible.slice(0,100).map(row=><article className="task-row" data-state={row.state} key={row.id}>
+        <div className="task-row-content"><small>{row.kind}</small><strong>{row.title}</strong><p>{stateNames[row.state] || row.state} · {row.detail}</p>
+          {row.id === "subtitle" && subtitle && hasSubtitleLanes(subtitle)
+            ? <SubtitleLanes task={subtitle} /> : activeStates.has(row.state) && (row.progress===undefined
+            ? <span className="task-loading" role="status" aria-label={`${row.title}处理中`}><LoaderCircle size={16}/></span>
+            : <progress aria-label={`${row.title}进度`} max={1} value={row.progress}/>)}
+          {row.error && <p className="task-error">{row.error}</p>}</div>
+        <div className="task-actions">{row.actions.map(a=><button className="btn btn-secondary btn-sm" disabled={busy.includes(row.id)} key={a.label} onClick={a.run}>{a.label}</button>)}</div>
+      </article>)}</div>
+      {!ready && <p className="task-loading" role="status"><LoaderCircle size={18}/>正在读取任务…</p>}
+      {ready && visible.length===0 && errors.length===0 && <p className="empty-box">{filter === "all" ? "暂无任务" : "此分类暂无任务"}</p>}
+      {visible.length>100 && <button className="btn btn-ghost btn-sm" onClick={openDownloads}>查看其余下载任务</button>}
+      {review && subtitle?.versionId && <SubtitleTaskPanel versionId={subtitle.versionId} trackTitle={subtitle.trackTitle || "任务对应音轨"} onOpenSettings={()=>openSettings("recognition-translation")}/>}
+      {sync?.lastSync && <details className="task-sync-details"><summary>最近同步明细</summary><SyncResultDetails status={sync}/></details>}
+    </div>
     </>}
   </section>;
 }

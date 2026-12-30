@@ -24,6 +24,7 @@ export function SubtitleFetchSettings(props: Props) {
 
 function FetchControls({ versionId, active = true }: Props) {
   const [status, setStatus] = useState<PackStatus>();
+  const [switchReady, setSwitchReady] = useState(false);
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState("");
   const [showSources, setShowSources] = useState(false);
@@ -51,13 +52,16 @@ function FetchControls({ versionId, active = true }: Props) {
     } finally {
       if (token === activeRequest.current) {
         activeRequest.current = null;
+        setSwitchReady(true);
         setBusy(false);
       }
     }
   }, [versionId]);
 
   useEffect(() => {
-    if (!active) return;
+    // Preserve the track rows, but don't show the previous visit's switch
+    // value while the next read is pending.
+    if (!active) { setSwitchReady(false); return; }
     void run({ action: "status" });
     let disposed = false;
     let stop: (() => void) | undefined;
@@ -77,11 +81,11 @@ function FetchControls({ versionId, active = true }: Props) {
   }, [active, run, versionId]);
 
   return <PreferenceGroup title="字幕" hint={busy ? (status ? "正在处理…" : "正在读取…") : undefined}>
-    <div className="settings-row" aria-busy={busy}>
+    <div className="settings-row" aria-busy={busy} data-loading-track={!!versionId && !status && busy}>
       <SettingLabel htmlFor="auto-fetch-subtitles" title="自动抓取字幕" keywords="多来源抓取 官中 来春屋 ASMR.one YAAS GitHub LRCLIB 熊猫字幕 人工 AI 字幕包 ZIP"
         hint="先按作品编号查询 ASMR.one、YAAS、来春屋、LRCLIB 和 GitHub，优先官中和人工汉化。找不到中文时才自动翻译，连原文也没有时才自动识别。翻译和识别需分别开启。" />
       <input id="auto-fetch-subtitles" className="toggle-switch" type="checkbox" role="switch"
-        checked={status?.enabled ?? false} disabled={!status || busy}
+        data-ready={switchReady && !!status} checked={status?.enabled ?? false} disabled={!switchReady || !status || busy}
         onChange={e => void run({ action: "enable", enabled: e.target.checked })} />
     </div>
     {status?.code && <>

@@ -28,7 +28,11 @@ class MainActivity : ComponentActivity() {
         }
     }
     override fun onStart() { super.onStart(); model.setForeground(true); com.asmrplayer.android.sync.SyncScheduler.foreground(this) }
-    override fun onStop() { model.setForeground(false); super.onStop() }
+    override fun onStop() {
+        com.asmrplayer.android.sync.SyncScheduler.background()
+        model.setForeground(false)
+        super.onStop()
+    }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (savedInstanceState == null) receive(intent)

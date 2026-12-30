@@ -37,7 +37,8 @@ import {
   CollectionFilters,
 } from "../../lib/api";
 import { DownloadTaskModal } from "../../components/DownloadTaskModal";
-import { addLibraryTag, LibraryFilters, LibraryFilterSummary, matchesLibraryTags } from "./LibraryFilters";
+import { addLibraryTag, LibraryFilters, LibraryFilterSummary } from "./LibraryFilters";
+import { listLibraryWorks, type LibraryEntry, type LibraryQuery } from "./libraryQuery";
 import { RemoveWorkDialog, skipsLibraryRemovalConfirmation } from "./RemoveWorkDialog";
 import { BulkOrganizer } from "./BulkOrganizer";
 import { ImportButton } from "./ImportButton";
@@ -45,7 +46,8 @@ import { ImportDialog } from "./ImportDialog";
 import { LibraryCollectionState, libraryCollectionDefaults } from "./SmartCollections";
 
 interface LibraryViewProps {
-  filterMode: "all" | "local" | "favorites" | "recent";
+  filterMode: LibraryQuery["filterMode"];
+  initialEntry?: LibraryEntry;
   refreshTick?: number;
   savedVisibleCount?: number;
   onVisibleCountChange?: React.Dispatch<React.SetStateAction<number>>;
@@ -73,6 +75,7 @@ interface ContextMenuState {
 
 export const LibraryView: React.FC<LibraryViewProps> = ({
   filterMode,
+  initialEntry,
   refreshTick,
   savedVisibleCount,
   onVisibleCountChange,
@@ -89,9 +92,12 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   onOpenDownloads,
   onError,
 }) => {
-  const [results, setResults] = useState<WorkSummary[]>([]);
+  const [results, setResults] = useState<WorkSummary[] | undefined>(initialEntry?.results);
+  // Keep the same animation on the wrapper after its first result, even during a refresh.
+  const [hasShownResults, setHasShownResults] = useState(initialEntry?.results !== undefined);
   const [sort, setSort] = useState("default");
   const works = React.useMemo(() => {
+    if (!results) return [];
     if (sort === "default") return results;
     if (sort === "title") {
       const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
@@ -100,7 +106,8 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     const timestamp = (item: WorkSummary) => Date.parse((sort === "played" ? item.lastPlayedAt : item.updatedAt) ?? "") || 0;
     return [...results].sort((a, b) => timestamp(b) - timestamp(a));
   }, [results, sort]);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(initialEntry?.results === undefined);
+  const awaitingResults = loading && results === undefined;
   const { density, control } = useGridDensity();
   const [queryError, setQueryError] = useState("");
   const [localSearchQuery, setLocalSearchQuery] = useState("");
@@ -191,28 +198,26 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   const removingWork = useRef(false);
 
   const requestSeq = useRef(0);
-  const loadWorks = useCallback(async () => {
+  const loadWorks = useCallback(async (pending?: Promise<WorkSummary[]>) => {
     const seq = ++requestSeq.current;
     setLoading(true);
     try {
-      const list = collectionFilters ? await callCommand<WorkSummary[]>("query_smart_collection", {
-        filters: { ...collectionFilters, keyword: searchQuery.trim(), tags: selectedTags,
-          ...(filterMode === "favorites" ? { collected: null, favorite: true } : {}) },
-      }) : await callCommand<WorkSummary[]>("list_works", {
-        filter: filterMode,
-        search: searchQuery.trim() || null,
-      });
-      if (seq === requestSeq.current) { setResults(tagsActive ? list.filter(work => matchesLibraryTags(work, selectedTags)) : list); setQueryError(""); }
+      const list = await (pending ?? listLibraryWorks({ filterMode, searchQuery, selectedTags, collectionFilters }));
+      if (seq === requestSeq.current) {
+        setResults(list);
+        setHasShownResults(true);
+        setQueryError("");
+      }
     } catch (e) {
       if (seq === requestSeq.current) {
         const error = normalizeAppError(e);
-        setResults([]); setQueryError(error.message);
+        setResults(undefined); setQueryError(error.message);
         onError(error);
       }
     } finally {
       if (seq === requestSeq.current) setLoading(false);
     }
-  }, [filterMode, searchQuery, onError, tagsActive, selectedTags, collectionFilters]);
+  }, [filterMode, searchQuery, onError, selectedTags, collectionFilters]);
 
   useEffect(() => {
     const query = JSON.stringify([filterMode, searchQuery, selectedTags, collectionFilters]);
@@ -220,13 +225,19 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     setVisibleCount(PAGE_SIZE);
     previousListQuery.current = query;
     resetListScroll();
-    setResults([]);
+    setResults(undefined);
     setSelectedIds(new Set());
     setContextMenu(null);
   }, [filterMode, searchQuery, selectedTags, collectionFilters, setVisibleCount]);
 
+  // Replaying mount effects in StrictMode must reuse the navigation read.
+  // Clearing the handoff in App should never trigger a refresh on its own.
+  const firstEntry = useRef<LibraryEntry>();
+  useEffect(() => { firstEntry.current = initialEntry; }, [initialEntry]);
   useEffect(() => {
-    void loadWorks();
+    const entry = firstEntry.current;
+    firstEntry.current = undefined;
+    if (entry?.results === undefined) void loadWorks(entry?.request);
     return () => { requestSeq.current += 1; };
   }, [loadWorks, refreshTick]);
   useEffect(() => {
@@ -237,7 +248,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       if (disposed || previous === (settings.nsfwEnabled ?? false)) return;
       if (previous !== undefined) setVisibleCount(PAGE_SIZE);
       previous = settings.nsfwEnabled ?? false;
-      setResults([]); setSelectedIds(new Set()); setContextMenu(null);
+      setResults(undefined); setSelectedIds(new Set()); setContextMenu(null);
       void loadWorks();
     }).then(fn => { if (disposed) fn(); else stop = fn; }).catch(() => {});
     return () => { disposed = true; stop?.(); };
@@ -584,7 +595,9 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         <div className="top-bar-primary-row">
           <div className="top-bar-title-group">
             <h2 className="top-bar-title">{viewTitle}</h2>
-            <span className="top-bar-count"><span className="ui-tag-label">{hasQuery ? "匹配" : "共"} {works.length} 部作品</span></span>
+            <span className="top-bar-count" aria-busy={awaitingResults}>
+              {results && <span className="ui-tag-label">{hasQuery ? "匹配" : "共"} {works.length} 部作品</span>}
+            </span>
           </div>
 
           <div className="toolbar-actions">
@@ -602,6 +615,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               <button
                 type="button"
                 className="btn btn-primary btn-sm"
+                aria-busy={awaitingResults || playingAllFavorites}
                 disabled={works.length === 0 || playingAllFavorites}
                 onClick={() => void handlePlayAllFavorites()}
                 aria-label="一键播放全部喜欢作品"
@@ -615,6 +629,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
             )}
             {filterMode === "all" && <ImportButton disabled={scanning || previewing} onChoose={mode => void handleChooseFolder(mode)} />}
             {filterMode === "recent" && <button type="button" className="btn btn-ghost btn-sm"
+              aria-busy={loading || clearingRecent}
               disabled={clearingRecent || loading} onClick={() => void clearRecent()}
               title="清空最近收听记录，保留音频文件、收藏与音轨播放进度">
               <Trash2 size={15} aria-hidden="true" /><span className="ui-icon-label">{clearingRecent ? "正在清空…" : "清空收听记录"}</span>
@@ -665,8 +680,6 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       <LibraryFilterSummary value={selectedTags} onChange={setSelectedTags} filters={collectionFilters}
         onFiltersChange={filters => setCollectionState({ ...collectionState, filters })}
         onReset={canFilterCardDetails ? () => setCollectionState({ filters: null, selectedId: "" }) : undefined} />
-      {loading && !works.length && <CardSkeletons />}
-      {queryError && <ErrorNotice message={queryError}><button className="btn btn-secondary btn-sm" type="button" disabled={loading} onClick={() => void loadWorks()}>重试查询</button></ErrorNotice>}
 
       {/* 本地目录导入预览二级弹窗 */}
       {importMode && (
@@ -860,104 +873,110 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       {deleteTargetWork && <RemoveWorkDialog work={deleteTargetWork}
         onConfirm={deleteFiles => removeWork(deleteTargetWork, deleteFiles)} onClose={() => setDeleteTargetWork(null)} />}
 
-      {works.length === 0 && !loading && !queryError ? (
-        <div className="empty-state-box">
-          <h3>
-            {hasQuery ? "没有符合当前条件的作品" : filterMode === "favorites"
-              ? "暂无喜欢的作品"
-              : filterMode === "recent"
-              ? "暂无收听记录"
-              : "还没有移入或导入的作品"}
-          </h3>
-          {hasQuery ? <button type="button" className="btn btn-secondary" onClick={resetSearch}>清除搜索和筛选</button>
-            : filterMode === "favorites" ? <p>点击作品上的爱心，就能在这里找到喜欢的作品。</p>
-            : filterMode === "recent" ? <p>播放作品后，可以在这里继续收听。</p>
-            : <><p>选择本地文件夹开始扫描，原始文件会保留在原处。</p>
-              <button type="button" className="btn btn-secondary" disabled={scanning || previewing}
-                onClick={() => void handleChooseFolder("library_root")}>选择音频库根目录</button></>}
-        </div>
-      ) : (
-        <>
-          <div className="work-grid" aria-busy={loading}>
-            {visibleWorks.map((work) => {
-              const listening = work.listeningStatus ?? (work.isListened ? "inProgress" : "unplayed");
-              const label = { played: "听过", inProgress: "在听", unplayed: "未听" }[listening];
-              const Status = listening === "played" ? CheckCheck : listening === "inProgress" ? Headphones : Circle;
-              const resume = !!work.lastVersionId && listening !== "played";
-              const hasStatus = work.listeningStatus !== undefined || work.isListened !== undefined;
-              const time = formatDurationMs(work.lastPositionMs);
-              return <article
-                key={work.id}
-                className={`work-card ${selecting && selectedIds.has(work.id) ? "is-bulk-selected" : ""}`}
-                tabIndex={0}
-                aria-label={selecting ? `${work.title}，${selectedIds.has(work.id) ? "已选中" : "未选中"}` : work.title}
-                onKeyDown={e => {
-                  if (e.target !== e.currentTarget) return;
-                  if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) {
-                    e.preventDefault(); e.stopPropagation();
-                    const rect = e.currentTarget.getBoundingClientRect();
-                    openContextMenuAt(work, rect.left + 16, rect.top + 16);
-                  } else if (e.key === " " || e.key === "Enter") {
-                    e.preventDefault(); e.stopPropagation();
-                    if (selecting) { if (!bulkBusy) toggleSelected(work.id); } else onSelectWork(work.id);
-                  }
-                }}
-                onClickCapture={e => { if (selecting) { e.preventDefault(); e.stopPropagation(); if (!bulkBusy) toggleSelected(work.id); } }}
-                onClick={() => onSelectWork(work.id)}
-                onContextMenu={(e) => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  e.currentTarget.focus({ preventScroll: true });
-                  openContextMenuAt(work, e.clientX, e.clientY);
-                }}
-              >
-                <WorkCardBody work={work} onVoice={canFilterCardDetails ? addCardVoice : undefined}
-                  onTag={tag => setSelectedTags(addLibraryTag(selectedTags, tag))}
-                  footer={<>
-                    <div className="jacket-lead">
-                      {resume ? <ListenButton variant="card" track={work.lastTrackTitle ?? work.title} time={time}
-                        onClick={event => void handleResumeWork(work, event)} /> : hasStatus && (canFilterCardDetails ?
-                        <button type="button" title={`筛选收听状态：${label}`} onClick={() => addCardCondition({ listening })}>
-                          <Status size={15} />{label}
-                        </button> : <span><Status size={15} />{label}</span>)}
-                    </div>
-                    <div className="jacket-tools">
-                      {!(work.hasLocalImported ?? (work.hasLocal && !work.hasDownloaded)) && <button type="button"
-                        aria-pressed={work.isCollected} onClick={event => void handleToggleCollected(work.id, event)}
-                        aria-label={work.isCollected ? "移出我的音频库" : "移到我的音频库"}
-                        title={work.isCollected ? "移出我的音频库（保留已下载文件）" : "移到我的音频库"}>
-                        <Bookmark size={17} fill={work.isCollected ? "currentColor" : "none"} />
-                      </button>}
-                      <button type="button" className="jacket-favorite" aria-pressed={work.isFavorite}
-                        onClick={event => void handleToggleFavorite(work, event)}
-                        aria-label={work.isFavorite ? "取消喜欢" : "加入我的喜欢"} title={work.isFavorite ? "取消喜欢" : "加入我的喜欢"}>
-                        <Heart size={17} fill={work.isFavorite ? "currentColor" : "none"} />
-                      </button>
-                      <button type="button" onClick={event => {
-                        const rect = event.currentTarget.getBoundingClientRect();
-                        openContextMenuAt(work, rect.left, rect.bottom);
-                      }} aria-label="打开作品操作菜单" title="更多操作" aria-haspopup="menu">
-                        <MoreHorizontal size={18} />
-                      </button>
-                    </div>
-                  </>} />
-              </article>;
-            })}
+      <div className="library-results" data-page-content={filterMode === "favorites" || hasShownResults}>
+        {awaitingResults ? <CardSkeletons /> : queryError ? (
+          <ErrorNotice message={queryError}>
+            <button className="btn btn-secondary btn-sm" type="button" disabled={loading} onClick={() => void loadWorks()}>重试查询</button>
+          </ErrorNotice>
+        ) : works.length === 0 ? (
+          <div className="empty-state-box">
+            <h3>
+              {hasQuery ? "没有符合当前条件的作品" : filterMode === "favorites"
+                ? "暂无喜欢的作品"
+                : filterMode === "recent"
+                ? "暂无收听记录"
+                : "还没有移入或导入的作品"}
+            </h3>
+            {hasQuery ? <button type="button" className="btn btn-secondary" onClick={resetSearch}>清除搜索和筛选</button>
+              : filterMode === "favorites" ? <p>点击作品上的爱心，就能在这里找到喜欢的作品。</p>
+              : filterMode === "recent" ? <p>播放作品后，可以在这里继续收听。</p>
+              : <><p>选择本地文件夹开始扫描，原始文件会保留在原处。</p>
+                <button type="button" className="btn btn-secondary" disabled={scanning || previewing}
+                  onClick={() => void handleChooseFolder("library_root")}>选择音频库根目录</button></>}
           </div>
-
-          {works.length > visibleCount && (
-            <div className="pagination-row">
-              <button
-                type="button"
-                className="btn btn-secondary"
-                onClick={() => setVisibleCount((c) => c + PAGE_SIZE)}
-              >
-                加载更多 ({visibleCount} / {works.length})
-              </button>
+        ) : (
+          <>
+            <div className="work-grid" aria-busy={loading}>
+              {visibleWorks.map((work) => {
+                const listening = work.listeningStatus ?? (work.isListened ? "inProgress" : "unplayed");
+                const label = { played: "听过", inProgress: "在听", unplayed: "未听" }[listening];
+                const Status = listening === "played" ? CheckCheck : listening === "inProgress" ? Headphones : Circle;
+                const resume = !!work.lastVersionId && listening !== "played";
+                const hasStatus = work.listeningStatus !== undefined || work.isListened !== undefined;
+                const time = formatDurationMs(work.lastPositionMs);
+                return <article
+                  key={work.id}
+                  className={`work-card ${selecting && selectedIds.has(work.id) ? "is-bulk-selected" : ""}`}
+                  tabIndex={0}
+                  aria-label={selecting ? `${work.title}，${selectedIds.has(work.id) ? "已选中" : "未选中"}` : work.title}
+                  onKeyDown={e => {
+                    if (e.target !== e.currentTarget) return;
+                    if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) {
+                      e.preventDefault(); e.stopPropagation();
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      openContextMenuAt(work, rect.left + 16, rect.top + 16);
+                    } else if (e.key === " " || e.key === "Enter") {
+                      e.preventDefault(); e.stopPropagation();
+                      if (selecting) { if (!bulkBusy) toggleSelected(work.id); } else onSelectWork(work.id);
+                    }
+                  }}
+                  onClickCapture={e => { if (selecting) { e.preventDefault(); e.stopPropagation(); if (!bulkBusy) toggleSelected(work.id); } }}
+                  onClick={() => onSelectWork(work.id)}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    e.currentTarget.focus({ preventScroll: true });
+                    openContextMenuAt(work, e.clientX, e.clientY);
+                  }}
+                >
+                  <WorkCardBody work={work} onVoice={canFilterCardDetails ? addCardVoice : undefined}
+                    onTag={tag => setSelectedTags(addLibraryTag(selectedTags, tag))}
+                    footer={<>
+                      <div className="jacket-lead">
+                        {resume ? <ListenButton variant="card" track={work.lastTrackTitle ?? work.title} time={time}
+                          onClick={event => void handleResumeWork(work, event)} /> : hasStatus && (canFilterCardDetails ?
+                          <button type="button" title={`筛选收听状态：${label}`} onClick={() => addCardCondition({ listening })}>
+                            <Status size={15} />{label}
+                          </button> : <span><Status size={15} />{label}</span>)}
+                      </div>
+                      <div className="jacket-tools">
+                        {!(work.hasLocalImported ?? (work.hasLocal && !work.hasDownloaded)) && <button type="button"
+                          aria-pressed={work.isCollected} onClick={event => void handleToggleCollected(work.id, event)}
+                          aria-label={work.isCollected ? "移出我的音频库" : "移到我的音频库"}
+                          title={work.isCollected ? "移出我的音频库（保留已下载文件）" : "移到我的音频库"}>
+                          <Bookmark size={17} fill={work.isCollected ? "currentColor" : "none"} />
+                        </button>}
+                        <button type="button" className="jacket-favorite" aria-pressed={work.isFavorite}
+                          onClick={event => void handleToggleFavorite(work, event)}
+                          aria-label={work.isFavorite ? "取消喜欢" : "加入我的喜欢"} title={work.isFavorite ? "取消喜欢" : "加入我的喜欢"}>
+                          <Heart size={17} fill={work.isFavorite ? "currentColor" : "none"} />
+                        </button>
+                        <button type="button" onClick={event => {
+                          const rect = event.currentTarget.getBoundingClientRect();
+                          openContextMenuAt(work, rect.left, rect.bottom);
+                        }} aria-label="打开作品操作菜单" title="更多操作" aria-haspopup="menu">
+                          <MoreHorizontal size={18} />
+                        </button>
+                      </div>
+                    </>} />
+                </article>;
+              })}
             </div>
-          )}
-        </>
-      )}
+
+            {works.length > visibleCount && (
+              <div className="pagination-row">
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => setVisibleCount((c) => c + PAGE_SIZE)}
+                >
+                  加载更多 ({visibleCount} / {works.length})
+                </button>
+              </div>
+            )}
+          </>
+        )}
+      </div>
 
       {/* 右键浮动菜单 (M3 Surface Container High) */}
       <BulkOrganizer context={contextMenu} onClose={() => setContextMenu(null)} selecting={selecting}

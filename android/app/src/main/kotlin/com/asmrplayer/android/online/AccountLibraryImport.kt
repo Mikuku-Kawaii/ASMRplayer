@@ -31,7 +31,7 @@ data class AccountLibrarySelection(val workIds: Set<String> = emptySet(), val pl
 }
 
 internal fun OnlineWork.catalogMetadata(id: String, origin: String, subtitles: Boolean = hasSubtitle) =
-    CatalogMetadata(id, circle, JSONArray(voices).toString(), JSONArray(tags).toString(), description, release, subtitles, origin, sourceId)
+    CatalogMetadata(id, circle, JSONArray(voices).toString(), JSONArray(tags).toString(), description, release, subtitles, origin, sourceId, score = score)
 
 internal data class AccountPage(val rows: JSONArray, val hasMore: Boolean)
 
@@ -61,8 +61,8 @@ internal fun accountPage(data: JSONObject, key: String, requested: Int): Account
 }
 
 class AccountLibraryImport(private val db: LibraryDatabase, private val provider: AsmrOneProvider) {
-    private class LibraryIndexBySource(rows: List<AccountLibraryEntry>, val base: String) {
-        private val byId = rows.associateBy { it.id }
+    internal class LibraryIndexBySource(rows: List<AccountLibraryEntry>, val base: String) {
+        val byId = rows.associateBy { it.id }
         private val bySource = rows.filter { !it.sourceId.isNullOrBlank() && (it.origin == base ||
             (it.inLibrary && base in ProviderAccount.OFFICIAL_BASES && it.origin in ProviderAccount.OFFICIAL_BASES)) }
             .groupBy { it.sourceId }

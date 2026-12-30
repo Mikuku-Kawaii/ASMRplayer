@@ -356,14 +356,21 @@ impl SyncProvider for WebDavProvider {
         t: &str,
         device: &str,
         doc: &mut Document,
+        prepare: &dyn Fn(&mut Document) -> AppResult<()>,
     ) -> AppResult<()> {
         let a = account(t)?;
-        exchange(c, &a, &a.file()?, device, doc)
+        exchange_prepared(c, &a, &a.file()?, device, doc, prepare)
     }
 }
+#[cfg(test)]
 fn exchange(c: &Client, a: &Account, url: &Url, device: &str, doc: &mut Document) -> AppResult<()> {
+    exchange_prepared(c, a, url, device, doc, &|_| Ok(()))
+}
+fn exchange_prepared(c: &Client, a: &Account, url: &Url, device: &str, doc: &mut Document,
+                     prepare: &dyn Fn(&mut Document) -> AppResult<()>) -> AppResult<()> {
     for _ in 0..3 {
         let rev = fetch(c, a, url, doc)?;
+        prepare(doc)?;
         if put(c, a, url, device, doc, rev.as_deref())? {
             return Ok(());
         }

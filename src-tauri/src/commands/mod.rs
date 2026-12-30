@@ -1366,10 +1366,6 @@ pub fn capture_and_save_window_placement(window: &tauri::WebviewWindow, _db: &Da
     window.app_handle().state::<AppState>().window_placement.capture(window);
 }
 
-pub fn restore_window_placement_from_db(window: &tauri::WebviewWindow, _db: &Database) {
-    window.app_handle().state::<AppState>().window_placement.restore(window);
-}
-
 #[tauri::command]
 pub fn window_set_mini_mode(
     window: tauri::WebviewWindow,

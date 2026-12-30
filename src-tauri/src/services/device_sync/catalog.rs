@@ -32,6 +32,8 @@ impl Catalog {
     pub fn use_verified_keys(&mut self, doc: &super::protocol::Document) -> BTreeMap<String, String> {
         let mut recorded=doc.records.keys().filter_map(|k|k.split('|').nth(1).map(str::to_owned)).collect::<BTreeSet<_>>();
         recorded.extend(super::playlist_sync::referenced(&doc.selected()));
+        recorded.extend(doc.daily.tracks());
+        recorded.extend(doc.daily.local_works());
         let mut replacements=BTreeMap::new();
         for (key,work) in &doc.online_works {
             if let Some(local)=work.local_key.as_ref().filter(|local|recorded.contains(*local)&&!recorded.contains(key)){replacements.insert(key.clone(),local.clone());}
@@ -56,6 +58,7 @@ impl Catalog {
             .filter_map(|k| k.split('|').nth(1).map(str::to_owned))
             .collect();
         tracked.extend(super::playlist_sync::referenced(&doc.selected()));
+        tracked.extend(doc.daily.tracks());
         let mut by_work: BTreeMap<String, BTreeMap<String, super::protocol::OnlineTrack>> =
             BTreeMap::new();
         let mut media=c.prepare("SELECT t.work_id,s.version_id,s.source_work_id,s.remote_file_id,s.remote_relative_path,s.byte_size FROM media_sources s JOIN track_versions v ON v.id=s.version_id JOIN tracks t ON t.id=v.track_id WHERE s.provider LIKE 'asmr_one%' AND s.source_work_id IS NOT NULL AND s.remote_file_id IS NOT NULL AND s.remote_relative_path IS NOT NULL")?;
@@ -144,6 +147,7 @@ impl Catalog {
         let replacements = self.use_verified_keys(doc);
         let effective = |key: &String| replacements.get(key).unwrap_or(key).clone();
         let mut needed = super::playlist_sync::referenced(values);
+        needed.extend(doc.daily.tracks());
         for (key, value) in values {
             let mut parts = key.split('|');
             let kind = parts.next().unwrap_or("");

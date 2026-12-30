@@ -23,8 +23,8 @@ test('play and skip triangles retain visible nonzero area after SVG point conver
   }
 });
 
-test('collection and heart selection keep identical geometry and change fill only', () => {
-  for (const name of ['bookmark', 'heart', 'flag']) {
+test('selected icons keep the same geometry and add a fill', () => {
+  for (const name of ['bookmark', 'heart', 'flag', 'thumbs_up']) {
     const outline = read(`lucide_${name}`), filled = read(`lucide_${name}_filled`);
     assert.deepEqual([...outline.matchAll(/android:pathData="([^"]+)"/g)].map(m => m[1]),
       [...filled.matchAll(/android:pathData="([^"]+)"/g)].map(m => m[1]));

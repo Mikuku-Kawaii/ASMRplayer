@@ -253,7 +253,7 @@ class OnlineDownloadTest {
                 old.execSQL("INSERT INTO works(id,rootId,relativePath,title,code,coverUri,favorite,rating) VALUES('preserved',NULL,'','Fixture',NULL,NULL,1,'UNRATED')")
                 old.version = 1
             }
-            val migrated = Room.databaseBuilder(context, LibraryDatabase::class.java, name).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, com.asmrplayer.android.sync.MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10).build()
+            val migrated = Room.databaseBuilder(context, LibraryDatabase::class.java, name).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, com.asmrplayer.android.sync.MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11).build()
             try { assertTrue(migrated.library().work("preserved")!!.favorite); assertTrue(migrated.library().downloadTasks().isEmpty()) }
             finally { migrated.close() }
         } finally { context.deleteDatabase(name) }

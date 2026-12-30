@@ -230,145 +230,147 @@ export const DownloadsView: React.FC<DownloadsViewProps> = ({
         </button>
       </ContextMenu>}
 
-      {tasks.length === 0 ? (
-        <div className={`downloads-empty${loadError && !loading ? " is-error" : ""}`} role="status">
-          <span className={`downloads-empty-icon${loading ? " is-loading" : ""}`} aria-hidden="true">
-            {loading ? <LoaderCircle size={24}/> : loadError ? <AlertTriangle size={24}/> : <CloudDownload size={24}/>}
-          </span>
-          <div className="downloads-empty-copy">
-            <h3>{loading ? "正在读取下载任务" : loadError ? "下载任务读取失败" : "暂无下载任务"}</h3>
-            <p>{loading ? "稍等片刻，正在获取最新状态。" : loadError || "在作品详情中选择文件，即可添加下载。"}</p>
-            {!loading && loadError && <button className="btn btn-secondary btn-sm" onClick={()=>void loadTasks()}>重新读取</button>}
+      <div data-page-content>
+        {tasks.length === 0 ? (
+          <div className={`downloads-empty${loadError && !loading ? " is-error" : ""}`} role="status">
+            <span className={`downloads-empty-icon${loading ? " is-loading" : ""}`} aria-hidden="true">
+              {loading ? <LoaderCircle size={24}/> : loadError ? <AlertTriangle size={24}/> : <CloudDownload size={24}/>}
+            </span>
+            <div className="downloads-empty-copy">
+              <h3>{loading ? "正在读取下载任务" : loadError ? "下载任务读取失败" : "暂无下载任务"}</h3>
+              <p>{loading ? "稍等片刻，正在获取最新状态。" : loadError || "在作品详情中选择文件，即可添加下载。"}</p>
+              {!loading && loadError && <button className="btn btn-secondary btn-sm" onClick={()=>void loadTasks()}>重新读取</button>}
+            </div>
           </div>
-        </div>
-      ) : tasks.length > 0 ? (
-        <div className="downloads-table-scroll" role="region" aria-label="下载任务列表" tabIndex={0}><table className="tracks-table">
-          <thead>
-            <tr>
-              <th>音轨 / 所属作品</th>
-              <th>状态</th>
-              <th>进度 / 速度</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            {tasks.map((task) => {
-              const pct =
-                task.totalBytes && task.totalBytes > 0
-                  ? Math.min(
-                      100,
-                      Math.round((task.downloadedBytes / task.totalBytes) * 100)
-                    )
-                  : null;
-              return (
-                <tr key={task.id} className="track-row" data-status={task.status}>
-                  <td>
-                    <div className="track-title-cell">
-                      <span className="track-main-name">{task.trackTitle}</span>
-                      <button
-                        type="button"
-                        className="link-btn"
-                        onClick={() => onSelectWork(task.workId)}
-                      >
-                        {task.workTitle}
-                      </button>
-                      <details className="download-details">
-                        <summary>文件与优先级</summary>
-                        <div>
-                          <span>下载优先级</span>
-                          <Select size="compact" aria-label={`${task.trackTitle} 下载优先级`} value={String(task.priority ?? 0)}
-                            disabled={bulkPending !== null || pending.includes(task.id) || ["completed", "canceled"].includes(task.status)}
-                            options={[{value:"1",label:"优先"},{value:"0",label:"普通"},{value:"-1",label:"稍后"}]}
-                            onValueChange={value => void mutate("set_download_priority", task.id, {priority:Number(value)})} />
-                        </div>
-                        <div><ShieldCheck size={13} aria-hidden="true" />
-                          {task.integrityMode === "remote_sha256" ? "远端 SHA-256 校验" : "长度与媒体头校验"}
-                        </div>
-                        <code className="code-inline">{task.targetRelativePath}</code>
-                      </details>
-                    </div>
-                  </td>
-                  <td>
-                    <div className="work-badges">
-                      <span className={`badge status-${task.status}`}>
-                        {task.status === "completed" && <CheckCircle2 size={11} />}
-                        {task.status === "failed" && <AlertTriangle size={11} />}
-                        <span>{task.status === "failed" && task.nextRetryAt ? "等待网络重试" : statusLabel(task.status)}</span>
-                      </span>
-                      {task.status === "failed" && task.errorMessage && <details className="download-details download-error">
-                        <summary>失败原因</summary>
-                        <p>{task.errorMessage}</p>
-                        {task.errorCode && <code>{task.errorCode}</code>}
-                        <p>已重试 {task.retryCount} 次，可点击「继续」重试。</p>
-                      </details>}
-                      {task.nextRetryAt && <span className="download-retry-hint" title={task.errorMessage ?? undefined}>最早重试时间 {new Date(task.nextRetryAt).toLocaleTimeString()}，是否自动继续取决于策略</span>}
-                    </div>
-                  </td>
-                  <td>
-                    {pct !== null && <progress className="download-progress" max={100} value={pct}
-                      aria-label={`${task.trackTitle} 下载进度`} />}
-                    <div className="tabular-nums">
-                      {formatBytes(task.downloadedBytes)} /{" "}
-                      {task.totalBytes
-                        ? formatBytes(task.totalBytes)
-                        : "未知总长度"}
-                      {pct !== null ? ` (${pct}%)` : ""}
-                    </div>
-                    {task.status === "downloading" && task.speedBps > 0 && (
-                      <div className="text-accent">
-                        {formatBytes(task.speedBps)}/s
+        ) : tasks.length > 0 ? (
+          <div className="downloads-table-scroll" role="region" aria-label="下载任务列表" tabIndex={0}><table className="tracks-table">
+            <thead>
+              <tr>
+                <th>音轨 / 所属作品</th>
+                <th>状态</th>
+                <th>进度 / 速度</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              {tasks.map((task) => {
+                const pct =
+                  task.totalBytes && task.totalBytes > 0
+                    ? Math.min(
+                        100,
+                        Math.round((task.downloadedBytes / task.totalBytes) * 100)
+                      )
+                    : null;
+                return (
+                  <tr key={task.id} className="track-row" data-status={task.status}>
+                    <td>
+                      <div className="track-title-cell">
+                        <span className="track-main-name">{task.trackTitle}</span>
+                        <button
+                          type="button"
+                          className="link-btn"
+                          onClick={() => onSelectWork(task.workId)}
+                        >
+                          {task.workTitle}
+                        </button>
+                        <details className="download-details">
+                          <summary>文件与优先级</summary>
+                          <div>
+                            <span>下载优先级</span>
+                            <Select size="compact" aria-label={`${task.trackTitle} 下载优先级`} value={String(task.priority ?? 0)}
+                              disabled={bulkPending !== null || pending.includes(task.id) || ["completed", "canceled"].includes(task.status)}
+                              options={[{value:"1",label:"优先"},{value:"0",label:"普通"},{value:"-1",label:"稍后"}]}
+                              onValueChange={value => void mutate("set_download_priority", task.id, {priority:Number(value)})} />
+                          </div>
+                          <div><ShieldCheck size={13} aria-hidden="true" />
+                            {task.integrityMode === "remote_sha256" ? "远端 SHA-256 校验" : "长度与媒体头校验"}
+                          </div>
+                          <code className="code-inline">{task.targetRelativePath}</code>
+                        </details>
                       </div>
-                    )}
-                  </td>
-                  <td>
-                    <div className="track-actions">
-                      {(task.status === "downloading" ||
-                        task.status === "queued" ||
-                        task.status === "resolving" || (task.status === "failed" && !!task.nextRetryAt)) && (
-                        <button
-                          type="button"
-                          className="btn btn-secondary btn-sm"
-                          disabled={bulkPending!==null || pending.includes(task.id)}
-                          onClick={() => void handlePause(task.id)}
-                          title="暂停下载并保留同目录 .part 分片"
-                        >
-                          <Pause size={13} />
-                          <span>暂停</span>
-                        </button>
+                    </td>
+                    <td>
+                      <div className="work-badges">
+                        <span className={`badge status-${task.status}`}>
+                          {task.status === "completed" && <CheckCircle2 size={11} />}
+                          {task.status === "failed" && <AlertTriangle size={11} />}
+                          <span>{task.status === "failed" && task.nextRetryAt ? "等待网络重试" : statusLabel(task.status)}</span>
+                        </span>
+                        {task.status === "failed" && task.errorMessage && <details className="download-details download-error">
+                          <summary>失败原因</summary>
+                          <p>{task.errorMessage}</p>
+                          {task.errorCode && <code>{task.errorCode}</code>}
+                          <p>已重试 {task.retryCount} 次，可点击「继续」重试。</p>
+                        </details>}
+                        {task.nextRetryAt && <span className="download-retry-hint" title={task.errorMessage ?? undefined}>最早重试时间 {new Date(task.nextRetryAt).toLocaleTimeString()}，是否自动继续取决于策略</span>}
+                      </div>
+                    </td>
+                    <td>
+                      {pct !== null && <progress className="download-progress" max={100} value={pct}
+                        aria-label={`${task.trackTitle} 下载进度`} />}
+                      <div className="tabular-nums">
+                        {formatBytes(task.downloadedBytes)} /{" "}
+                        {task.totalBytes
+                          ? formatBytes(task.totalBytes)
+                          : "未知总长度"}
+                        {pct !== null ? ` (${pct}%)` : ""}
+                      </div>
+                      {task.status === "downloading" && task.speedBps > 0 && (
+                        <div className="text-accent">
+                          {formatBytes(task.speedBps)}/s
+                        </div>
                       )}
-                      {(task.status === "paused" || task.status === "failed") && (
-                        <button
-                          type="button"
-                          className="btn btn-primary btn-sm"
-                          disabled={bulkPending!==null || pending.includes(task.id)}
-                          onClick={() => void handleResume(task.id)}
-                          title="继续下载，仍遵守当前下载时段与并发限制"
-                        >
-                          <Play size={13} />
-                          <span>继续</span>
-                        </button>
-                      )}
-                      {task.status !== "completed" &&
-                        task.status !== "canceled" && (
+                    </td>
+                    <td>
+                      <div className="track-actions">
+                        {(task.status === "downloading" ||
+                          task.status === "queued" ||
+                          task.status === "resolving" || (task.status === "failed" && !!task.nextRetryAt)) && (
                           <button
                             type="button"
-                            className="btn btn-ghost btn-sm"
+                            className="btn btn-secondary btn-sm"
                             disabled={bulkPending!==null || pending.includes(task.id)}
-                          onClick={() => void handleCancel(task.id)}
-                            title="取消下载任务并自动清理未完成的 .part 临时文件"
+                            onClick={() => void handlePause(task.id)}
+                            title="暂停下载并保留同目录 .part 分片"
                           >
-                            <XCircle size={13} />
-                            <span>取消下载</span>
+                            <Pause size={13} />
+                            <span>暂停</span>
                           </button>
                         )}
-                    </div>
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table></div>
-      ) : null}
+                        {(task.status === "paused" || task.status === "failed") && (
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm"
+                            disabled={bulkPending!==null || pending.includes(task.id)}
+                            onClick={() => void handleResume(task.id)}
+                            title="继续下载，仍遵守当前下载时段与并发限制"
+                          >
+                            <Play size={13} />
+                            <span>继续</span>
+                          </button>
+                        )}
+                        {task.status !== "completed" &&
+                          task.status !== "canceled" && (
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-sm"
+                              disabled={bulkPending!==null || pending.includes(task.id)}
+                            onClick={() => void handleCancel(task.id)}
+                              title="取消下载任务并自动清理未完成的 .part 临时文件"
+                            >
+                              <XCircle size={13} />
+                              <span>取消下载</span>
+                            </button>
+                          )}
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table></div>
+        ) : null}
+      </div>
       </div>
     </div>
   );

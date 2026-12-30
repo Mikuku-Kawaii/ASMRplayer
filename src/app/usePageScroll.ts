@@ -52,7 +52,12 @@ export function usePageScroll(ref: RefObject<HTMLElement>, page: string | null) 
     element.addEventListener("pointerdown", userInput);
     element.addEventListener("keydown", keyInput);
     window.addEventListener("pagehide", persist);
-    if (target === 0) restore();
+    // Reserve the saved offset in the disposable loading UI.
+    if (target > 0) {
+      const placeholder = element.querySelector<HTMLElement>(".view-switch-stage.is-foreground [data-scroll-placeholder]");
+      if (placeholder) placeholder.style.minHeight = `${target + element.clientHeight}px`;
+    }
+    if (target === 0 || element.clientHeight > 0) restore();
     observeChildren();
     return () => {
       // DOM can already have shrunk when layout cleanup runs. Keep the last

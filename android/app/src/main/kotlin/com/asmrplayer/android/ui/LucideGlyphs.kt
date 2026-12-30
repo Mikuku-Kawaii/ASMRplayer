@@ -4,10 +4,12 @@ package com.asmrplayer.android.ui
 import androidx.annotation.DrawableRes
 import com.asmrplayer.android.R
 
-enum class Glyph { Library, Discover, Heart, Queue, Menu, Search, Plus, Play, Pause, Next, Previous, Back, Eye, Download, Settings, Sliders, Audio, Stop, More, Folder, Collection, CollectionWide, TrackBookmark, Marker, Sleep, Sequence, Shuffle, Repeat, RepeatOne, Check, Close, Drag, Details, FileAudio, FileImage, ChevronDown, GroupAdd, Flame, Sales, NewArrival, Release, Discussion, History, ChevronRight, Star, Copy, Grid, List, Speed, Captions, FloatingCaptions, AddMarker, Edit, Palette, Headphones, HardDrive, Cloud, ArchiveRestore, CircleArrowUp, ShieldCheck, Globe, Smartphone, ListChecks, Type, Minus, Expand, Refresh, Account, SignOut, Info, Key, Warning, EyeOff, Lock, Book, Device, Volume, Bell, Upload, Trash, FolderPlus, FolderSync, Music, Archive, ArrowLeft, Dot, Layers, Clock, Radio, FolderOpen, FolderTree, ListRestart, ListPlus, CircleCheck, Circle, Users, Mic }
+enum class Glyph { ThumbsUp, ThumbsDown, Library, Discover, Heart, Queue, Menu, Search, Plus, Play, Pause, Next, Previous, Back, Eye, Download, Settings, Sliders, Audio, Stop, More, Folder, Collection, CollectionWide, TrackBookmark, Marker, Sleep, Sequence, Shuffle, Repeat, RepeatOne, Check, Close, Drag, Details, FileAudio, FileImage, ChevronDown, GroupAdd, Flame, Sales, NewArrival, Release, Discussion, History, ChevronRight, Star, Copy, Grid, List, Speed, Captions, FloatingCaptions, AddMarker, Edit, Palette, Headphones, HardDrive, Cloud, ArchiveRestore, CircleArrowUp, ShieldCheck, Globe, Smartphone, ListChecks, Type, Minus, Expand, Refresh, Account, SignOut, Info, Key, Warning, EyeOff, Lock, Book, Device, Volume, Bell, Upload, Trash, FolderPlus, FolderSync, Music, Archive, ArrowLeft, Dot, Layers, Clock, Radio, FolderOpen, FolderTree, ListRestart, ListPlus, CircleCheck, Circle, Users, Mic }
 
 @DrawableRes
 internal fun Glyph.lucideResource(filled: Boolean): Int = when (this) {
+    Glyph.ThumbsUp -> if (filled) R.drawable.lucide_thumbs_up_filled else R.drawable.lucide_thumbs_up
+    Glyph.ThumbsDown -> R.drawable.lucide_thumbs_down
     Glyph.Library -> R.drawable.lucide_library_big
     Glyph.Discover -> R.drawable.lucide_compass
     Glyph.Heart -> if (filled) R.drawable.lucide_heart_filled else R.drawable.lucide_heart

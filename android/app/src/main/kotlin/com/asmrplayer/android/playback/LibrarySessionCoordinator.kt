@@ -24,6 +24,12 @@ internal class LibrarySessionCoordinator(
     private val notifyChange: () -> Unit = {},
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val dailyClock = com.asmrplayer.android.data.DailyClock(backend.daily)
+    private fun sampleDaily(finished: String? = null) {
+        if (ready && backend.daily.options.value.enabled) {
+            dailyClock.tick(player.currentMediaItem?.mediaId?.takeIf { it in stableIds },player.isPlaying,finished)
+        }
+    }
     private val storage = backend.sessions
     private val dao = backend.database.library()
     private val stableIds = hashSetOf<String>()
@@ -63,6 +69,7 @@ internal class LibrarySessionCoordinator(
         return value
     }
     private val listener = object : Player.Listener {
+        override fun onIsPlayingChanged(isPlaying: Boolean) { sampleDaily() }
         override fun onVolumeChanged(volume: Float) { if (!changingVolume) { baseVolume = volume; appliedGain = 1f } }
         override fun onEvents(player: Player, events: Player.Events) { if (ready && (events.size() != 1 || !events.contains(Player.EVENT_VOLUME_CHANGED))) enqueue() }
         override fun onMediaItemTransition(item: MediaItem?, reason: Int) {
@@ -70,13 +77,17 @@ internal class LibrarySessionCoordinator(
             if (item?.mediaId != abVersion) clearAb()
         }
         override fun onPlaybackStateChanged(playbackState: Int) {
-            if (playbackState == Player.STATE_ENDED) completed = true
+            if (playbackState == Player.STATE_ENDED) {
+                completed = true
+                sampleDaily(player.currentMediaItem?.mediaId?.takeIf { it in stableIds })
+            }
         }
         override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
             if (reason == Player.DISCONTINUITY_REASON_SEEK || reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION) completed = false
             val id = oldPosition.mediaItem?.mediaId ?: return
             if (ready && id in stableIds && (id != newPosition.mediaItem?.mediaId || oldPosition.mediaItemIndex != newPosition.mediaItemIndex)) {
                 val record = snapshot()
+                sampleDaily(id.takeIf { reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION })
                 val finished = reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION ||
                     lastCheckpoint?.let { it.versionId == id && it.completed && it.positionMs == oldPosition.positionMs } == true
                 storage.enqueue(record, changedPosition(PlaybackPosition(id, oldPosition.positionMs.coerceAtLeast(0), 0,
@@ -147,6 +158,7 @@ internal class LibrarySessionCoordinator(
                 applyGain(if (player.playWhenReady) SleepEnvelope.gain(remaining, fadeMs) else 1f)
                 if (abVersion != null && player.duration > 0 && b!! > player.duration) clearAb()
                 if (player.isPlaying && abVersion == player.currentMediaItem?.mediaId && b != null && player.currentPosition >= b!!) player.seekTo(a!!)
+                sampleDaily()
                 if (++ticks >= 20) { ticks = 0; if (player.isPlaying) enqueue() }
             }
         }
@@ -380,6 +392,7 @@ internal class LibrarySessionCoordinator(
         return result
     }
     fun close() {
+        dailyClock.tick(null,false)
         enqueue(); applyGain(1f); player.removeListener(listener); scope.cancel()
     }
 }

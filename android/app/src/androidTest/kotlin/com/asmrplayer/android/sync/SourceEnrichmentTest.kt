@@ -5,6 +5,8 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.asmrplayer.android.data.*
 import com.asmrplayer.android.online.*
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.flow.first
 import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
@@ -13,7 +15,7 @@ import org.junit.Test
 class SourceEnrichmentTest {
     @Test fun receivedIdentityGetsLocalSourceMetadataAndRetriesFailures() = runBlocking {
         val context=InstrumentationRegistry.getInstrumentation().targetContext
-        assumeTrue(context.packageName.endsWith(".drivetest"))
+        assumeTrue(context.packageName.endsWith(".drivetest") || context.packageName.endsWith(".uitest"))
         val db=Room.inMemoryDatabaseBuilder(context,LibraryDatabase::class.java).build()
         val server=OnlineFixtureServer().apply { attachments=true; requireWebMetadataRequest=true }
         val backup=OnlineFixtureServer().apply { requireWebMetadataRequest=true }
@@ -29,7 +31,10 @@ class SourceEnrichmentTest {
             assertEquals(1,enricher.pending())
             assertTrue(db.metadata().observe().first().single().tags().isEmpty())
             server.mode="normal"
-            enricher.complete()
+            enricher.schedule()
+            withTimeout(10_000) {
+                while (enricher.pending() != 0) delay(20)
+            }
             assertEquals(0,enricher.pending())
             val work=requireNotNull(db.library().work("receiver"))
             val metadata=db.metadata().observe().first().single()

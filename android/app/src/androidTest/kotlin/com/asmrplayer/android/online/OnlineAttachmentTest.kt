@@ -209,7 +209,7 @@ class OnlineAttachmentTest {
                 old.execSQL("INSERT INTO download_tasks VALUES('audio-task','audio-version','PAUSED',123,456,'etag','modified','hash',NULL,2,10,20)")
                 old.version = 2
             }
-            val migrated = Room.databaseBuilder(context, LibraryDatabase::class.java, name).addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, com.asmrplayer.android.sync.MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10).build()
+            val migrated = Room.databaseBuilder(context, LibraryDatabase::class.java, name).addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, com.asmrplayer.android.sync.MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11).build()
             try {
                 val task = migrated.library().download("audio-task")!!
                 assertEquals("audio-version", task.versionId); assertNull(task.assetId)

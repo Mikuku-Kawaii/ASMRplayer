@@ -4,13 +4,17 @@ import { AppSettingsDto, callCommand, subscribeSettingsUpdated } from "../../lib
 /** Synchronize hidden and visible entry points with the persisted host setting. */
 export function useNsfwSetting() {
   const [enabled, setEnabled] = useState<boolean | null>(null);
+  const [readFailed, setReadFailed] = useState(false);
   useEffect(() => {
     let disposed = false;
     let received = false;
     let stop: (() => void) | undefined;
-    const read = () => callCommand<AppSettingsDto>("get_app_settings").then(settings => {
-      if (!disposed && !received && settings) setEnabled(settings.nsfwEnabled ?? false);
-    });
+    const read = async () => {
+      const settings = await callCommand<AppSettingsDto>("get_app_settings").catch(() => null);
+      if (disposed || received) return;
+      if (settings) setEnabled(settings.nsfwEnabled ?? false);
+      else setReadFailed(true);
+    };
     void subscribeSettingsUpdated(settings => {
       received = true;
       if (!disposed) setEnabled(settings.nsfwEnabled ?? false);
@@ -21,5 +25,5 @@ export function useNsfwSetting() {
     }, () => { if (!disposed) return read(); }).catch(() => {});
     return () => { disposed = true; stop?.(); };
   }, []);
-  return [enabled, setEnabled] as const;
+  return [enabled, setEnabled, enabled !== null || readFailed] as const;
 }

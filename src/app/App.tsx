@@ -49,12 +49,14 @@ import { Playlists } from "../features/player/PlaylistDrawer";
 import { PlaylistPickerHost } from "../features/player/PlaylistPicker";
 import { RightDrawer } from "../features/player/RightDrawer";
 import { LibraryView } from "../features/library/LibraryView";
+import { prepareLibraryEntry, type LibraryEntry } from "../features/library/libraryQuery";
 import { WorkDetailView } from "../features/library/WorkDetailView";
 import { OnlineView } from "../features/online/OnlineView";
 import { usePagePreferences } from "./usePagePreferences";
 import { usePageScroll } from "./usePageScroll";
 import { DownloadsView } from "../features/downloads/DownloadsView";
 import { SettingsView } from "../features/settings/SettingsView";
+import { SyncConflictPrompt } from "../features/settings/DeviceSyncSettings";
 import { useUpdater } from "../features/settings/useUpdater";
 import { ReleaseHistoryHost } from "../features/settings/ReleaseHistory";
 import { openUpdateDialog, UpdateDialogHost } from "../features/settings/UpdateDialog";
@@ -150,6 +152,11 @@ const AppShell: React.FC = () => {
   }, []);
   const [isAlwaysOnTop, setIsAlwaysOnTop] = useState<boolean>(false);
   const [libraryRefreshTick, setLibraryRefreshTick] = useState<number>(0);
+  const [libraryEntry, setLibraryEntry] = useState<LibraryEntry>();
+  const navigationSeq = useRef(0);
+  React.useLayoutEffect(() => () => { navigationSeq.current++; }, [activeNav, selectedWorkId]);
+  // Only the newly mounted list consumes this request. Never reuse it on return.
+  useEffect(() => { if (libraryEntry) setLibraryEntry(undefined); }, [libraryEntry]);
 
   // Mini-Player mode & Desktop Island & Immersive Playback Stage state
   const [isIslandOpen, setIsIslandOpen] = useState<boolean>(false);
@@ -498,15 +505,29 @@ const AppShell: React.FC = () => {
     [selectedWorkId, selectedWorkIsOnline, activeNav]
   );
 
-  const handleSelectNav = useCallback((page: NavPage, field?: string) => {
-    if (mainRef.current) mainRef.current.scrollTop = 0;
+  const handleSelectNav = useCallback(async (page: NavPage, field?: string) => {
+    const seq = ++navigationSeq.current;
+    const libraryPage = page === "library" || page === "favorites" || page === "recent";
+    if (page !== activeNav && libraryPage) {
+      const entry = await prepareLibraryEntry({
+        filterMode: page === "library" ? "all" : page,
+        searchQuery: pageSearches[page],
+        selectedTags: pageFilters[page],
+        collectionFilters: page === "library" ? libraryCollection.filters : null,
+      });
+      if (seq !== navigationSeq.current) return;
+      setLibraryEntry(entry);
+    }
+    // usePageScroll sets the destination offset before paint. Don't scroll the
+    // outgoing list or reset the current one when its navigation item is reselected.
+    if ((page === "settings" || page === "playlists") && mainRef.current) mainRef.current.scrollTop = 0;
     setSettingsField(field);
     setIsImmersiveOpen(false);
     detailHistoryRef.current = [];
     setSelectedWorkId(null);
     setActiveNav(page);
     setLibraryRefreshTick((t) => t + 1);
-  }, []);
+  }, [activeNav, pageSearches, pageFilters, libraryCollection.filters]);
 
   const commandDisabledReason = useCallback((id: string): string | null => {
     if (id === "play_pause" && !snapshot.currentVersionId && snapshot.queue.length === 0) return "队列为空，请先选择音轨";
@@ -978,6 +999,7 @@ const AppShell: React.FC = () => {
           )}
 
           <div
+            key={activeNav === "downloads" ? "tasks" : activeNav}
             className={`view-switch-stage ${
               selectedWorkId ? "is-backgrounded" : "is-foreground"
             }`}
@@ -985,7 +1007,7 @@ const AppShell: React.FC = () => {
           >
             {activeNav === "library" ? (
               <LibraryView
-                key="library"
+                initialEntry={libraryEntry}
                 collectionState={libraryCollection}
                 onCollectionStateChange={setLibraryCollection}
                 savedVisibleCount={visibleCounts.library} onVisibleCountChange={setLibraryVisibleCount}
@@ -1008,7 +1030,7 @@ const AppShell: React.FC = () => {
               />
             ) : activeNav === "favorites" ? (
               <LibraryView
-                key="favorites"
+                initialEntry={libraryEntry}
                 savedVisibleCount={visibleCounts.favorites} onVisibleCountChange={setFavoritesVisibleCount}
                 selectedTags={pageFilters.favorites}
                 onSelectedTagsChange={value => updatePageFilters("favorites", value)}
@@ -1029,7 +1051,7 @@ const AppShell: React.FC = () => {
               />
             ) : activeNav === "recent" ? (
               <LibraryView
-                key="recent"
+                initialEntry={libraryEntry}
                 savedVisibleCount={visibleCounts.recent} onVisibleCountChange={setRecentVisibleCount}
                 selectedTags={pageFilters.recent}
                 onSelectedTagsChange={value => updatePageFilters("recent", value)}
@@ -1074,7 +1096,8 @@ const AppShell: React.FC = () => {
                 onError={setGlobalError}
               />
             ) : activeNav === "playlists" ? (
-              <Playlists onSnapshotChange={applySnapshot} onOpenWork={handleSelectWork} queue={snapshot.queue}
+              <Playlists onSettings={() => {setSettingsSection("daily"); updatePageSearch("settings", ""); handleSelectNav("settings");}}
+                onLibrary={() => handleSelectNav("library")} onSnapshotChange={applySnapshot} onOpenWork={handleSelectWork} queue={snapshot.queue}
                 positionMs={Math.floor(snapshot.positionMs / 1000) * 1000} durationMs={snapshot.durationMs} playbackState={snapshot.state}
                 currentVersionId={snapshot.currentVersionId} currentWorkId={snapshot.currentWorkId} playing={snapshot.state === "playing"}/>
             ) : activeNav === "tasks" || activeNav === "downloads" ? (
@@ -1103,6 +1126,12 @@ const AppShell: React.FC = () => {
         {resumeNotice && deviceSync.status?.resume && <div className="sync-resume-toast" role="status"><span>另一台设备有更新的收听位置</span>
           <button className="btn btn-primary btn-sm" disabled={syncBusy} onClick={()=>void syncOperation("resume")}>继续收听</button>
           <button className="btn btn-ghost btn-sm" onClick={()=>{setResumeNotice(false);handleSelectNav("tasks");}}>查看</button></div>}
+        <SyncConflictPrompt key={deviceSync.status?.conflictPrompt} status={deviceSync.status} onManual={() => {
+          setDrawerTab("none");
+          updatePageSearch("settings", "");
+          setSettingsSection("sync");
+          handleSelectNav("settings");
+        }} />
         <PlaylistPickerHost />
         <RightDrawer
           activeTab={drawerTab}

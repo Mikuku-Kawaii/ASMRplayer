@@ -1,6 +1,7 @@
 import { settingsSections, resolveSettingsSection } from "./settingsCategories";
 import { notifyTimelineMarksChanged } from "../player/timelineMarks";
 import { SettingsNavigation } from "./SettingsNavigation";
+import { DailySettings } from "./DailySettings";
 import { PreferenceGroup, SettingLabel, SettingChoices } from "./PreferenceGroup";
 import { indexSettings, revealSetting, type SettingsSearchEntry } from "./settingsSearch";
 import { ErrorNotice } from "../../components/ErrorNotice";
@@ -11,7 +12,6 @@ import { HelpHint } from "../../components/HelpHint";
 import { DesktopLyricsSettings } from "./DesktopLyricsSettings";
 import { ExternalLyricsSettings } from "./ExternalLyricsSettings";
 import { usePageScroll } from "../../app/usePageScroll";
-import { usePanelMotion } from "../../components/useSurfaceMotion";
 import { InterfaceScaleSettings } from "./InterfaceScaleSettings";
 import { ThemeSettings } from "./ThemeSettings";
 import { FilePreferencesSettings } from "./FilePreferencesSettings";
@@ -21,7 +21,7 @@ import { EngineMaintenanceSettings } from "./EngineMaintenanceSettings";
 import { Select } from "../../components/Select";
 import { Toast } from "../../components/Toast";
 import { RemoveLibraryRootButton } from "./RemoveLibraryRootButton";
-import React, { useEffect, useState, useCallback, useRef } from "react";
+import React, { useEffect, useLayoutEffect, useState, useCallback, useRef } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   CheckCheck,
@@ -91,6 +91,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onError, currentVers
   const query = search.trim().toLowerCase();
   const current = settingsSections.find(item => item.id === section)!;
   const visible = (id: string) => current.members.includes(id);
+  const usesGeneralSettings = ["appearance", "privacy", "desktop-island", "audio-engine", "network-online", "storage-library", "download-directory"].some(visible);
   const recognitionVisible = section === "recognition" || section === "translation";
   const [recognitionVisited, setRecognitionVisited] = useState(recognitionVisible);
   const [downloadPolicyVisited, setDownloadPolicyVisited] = useState(section === "downloads");
@@ -102,15 +103,55 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onError, currentVers
   }, [recognitionVisible, query]);
   const contentRef = useRef<HTMLDivElement>(null);
   const panelsRef = useRef<HTMLDivElement>(null);
-  usePanelMotion(panelsRef, section);
+  // Saved settings and sync events must never replay a user's toggle animation.
+  // A click also covers keyboard activation and clicks forwarded by a label.
+  const movingSwitch = useRef<HTMLElement | null>(null);
+  const stopSwitchMotion = useCallback(() => {
+    if (movingSwitch.current) delete movingSwitch.current.dataset.switchMotion;
+    movingSwitch.current = null;
+  }, []);
+  useLayoutEffect(() => stopSwitchMotion, [section, stopSwitchMotion]);
+  function startSwitchMotion(event: React.MouseEvent) {
+    stopSwitchMotion();
+    if (!(event.target instanceof Element)) return;
+    const control = event.target.closest<HTMLElement>("button.settings-switch:enabled, input.toggle-switch:enabled");
+    if (!control) return;
+    control.dataset.switchMotion = "true";
+    movingSwitch.current = control;
+  }
+  function finishSwitchMotion(event: React.TransitionEvent) {
+    if (event.propertyName === "transform" && movingSwitch.current?.contains(event.target as Node)) stopSwitchMotion();
+  }
   const [located, setLocated] = useState<SettingsSearchEntry | null>(null);
-  usePageScroll(contentRef, located ? null : `settings:${section}`);
   useEffect(() => {
-    if (!located) return;
-    located.element.classList.add("settings-search-hit");
-    const frame = revealSetting(located);
-    const timer = window.setTimeout(() => located.element.classList.remove("settings-search-hit"), 2100);
-    return () => { clearTimeout(timer); cancelAnimationFrame(frame); located.element.classList.remove("settings-search-hit"); };
+    const panels = panelsRef.current;
+    if (!located || !panels) return;
+    let frame = 0;
+    let timer = 0;
+    let observer: MutationObserver | undefined;
+    const focus = document.activeElement;
+    const reveal = () => {
+      // Subtitle rows may still change the position of the audio controls.
+      if (located.element.closest('[data-settings-group="audio-engine"]') && panels.querySelector('[data-loading-track="true"]')) {
+        if (!observer) {
+          observer = new MutationObserver(reveal);
+          observer.observe(panels, { subtree: true, childList: true, attributes: true, attributeFilter: ["data-loading-track"] });
+        }
+        return;
+      }
+      observer?.disconnect();
+      if (document.activeElement !== focus && document.activeElement !== document.body) return;
+      located.element.classList.add("settings-search-hit");
+      frame = revealSetting(located);
+      timer = window.setTimeout(() => located.element.classList.remove("settings-search-hit"), 2100);
+    };
+    reveal();
+    return () => {
+      observer?.disconnect();
+      clearTimeout(timer);
+      cancelAnimationFrame(frame);
+      located.element.classList.remove("settings-search-hit");
+    };
   }, [located]);
   const [targetField, setTargetField] = useState<string | null>(initialField ?? (initialSection === "download-policy" ? "download-concurrency" : null));
   const navigate = (id: string, field?: string) => { setLocated(null); if (saveState === "saved") setSaveState("idle"); setTargetField(field ?? null); setSection(resolveSettingsSection(id)); setSearch(""); };
@@ -134,6 +175,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onError, currentVers
   const saveRevision = useRef(0);
   const failedOverrides = useRef<Record<string, unknown>>({});
   const [settings, setSettings] = useState<AppSettingsDto | null>(null);
+  const waitingForSettings = usesGeneralSettings && !settings && !loadError;
+  // Measure the actual form before showing its heading at the restored offset.
+  usePageScroll(contentRef, located || waitingForSettings ? null : `settings:${section}`);
   const [roots, setRoots] = useState<LibraryRootDto[]>([]);
   const [logs, setLogs] = useState<string[]>([]);
 
@@ -458,23 +502,26 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onError, currentVers
       <div className="settings-workspace">
         <SettingsNavigation section={section} search={search} setSearch={setSearch} navigate={navigate} panels={panelsRef}
           onResult={entry => { navigate(entry.category); setLocated(entry); }} />
-        <div className="settings-content" ref={contentRef} role="region" aria-label="设置内容" tabIndex={0}>
-          <div className="settings-section-title">
-            <h2 key={section}>{current.title}</h2>
+        <div className="settings-content" ref={contentRef} role="region" aria-label="设置内容" tabIndex={0}
+          onClickCapture={startSwitchMotion} onTransitionEnd={finishSwitchMotion}>
+          {waitingForSettings ? <div role="status">正在读取通用设置…</div> : <div className="settings-section-title">
+            <h2>{current.title}</h2>
             {(current.note || saveState !== "idle") && <span className="settings-save-indicator" role="status" data-save={saveState}>
               {saveState === "dirty" ? "等待保存…" : saveState === "saving" ? "正在保存…" : saveState === "error" ? "保存失败" :
                 <><CheckCheck size={16} aria-hidden="true" />{saveState === "saved" ? "已保存" : current.note}</>}
             </span>}
-          </div>
+          </div>}
           {savedNotice && <Toast key={savedNotice.id} message={savedNotice.message} onClose={() => setSavedNotice(null)} />}
           {saveState === "error" && <ErrorNotice message={saveError}><button type="button" className="btn btn-secondary btn-sm" onClick={() => void persistSettings()}>重试保存</button></ErrorNotice>}
-      <div className="settings-panels" ref={panelsRef}>
+      <div className="settings-panels" ref={panelsRef} hidden={waitingForSettings}>
       {loadError && <ErrorNotice message={loadError}><button type="button" className="btn btn-secondary" onClick={() => void loadAll()}>重新读取通用设置</button></ErrorNotice>}
-      {!settings && !loadError && <p role="status">正在读取通用设置…</p>}
 
       {/* Load on first visit, then retain drafts and disclosure state across categories. */}
       <div hidden={!recognitionVisible}>{(recognitionVisible || recognitionVisited) && <RecognitionSettings page={section === "translation" ? "translation" : "recognition"} onOpenGlossary={() => navigate("recognition", "subtitle-glossary")} />}</div>
 
+      <div className="settings-stack" data-settings-group="daily" hidden={!visible("daily")}>
+        <DailySettings active={visible("daily")} />
+      </div>
       <div className="settings-stack" data-settings-group="file-preferences" hidden={!visible("file-preferences")}>
         <FilePreferencesSettings />
         <SubtitleFetchSettings active={visible("file-preferences")} versionId={currentVersionId ?? null} />
@@ -494,7 +541,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onError, currentVers
           void persistSettings();
         }}
         className="settings-modular-stack"
-        hidden={!settings || !["appearance", "privacy", "desktop-island", "audio-engine", "network-online", "storage-library", "download-directory"].some(visible)}
+        hidden={!settings || !usesGeneralSettings}
       >
         <div className="settings-stack" data-settings-group="appearance" hidden={!visible("appearance")}>
           <ThemeSettings />
@@ -1034,7 +1081,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onError, currentVers
 
       <div className="settings-stack" hidden={section !== "storage"}><StorageSettings /></div>
       <div data-settings-group="updates" hidden={!visible("updates")}><UpdateSettings onError={onError} /></div>
-      <div data-settings-group="device-sync" hidden={!visible("device-sync")}><DeviceSyncSettings active={visible("device-sync")} onSynced={reloadRestoredData} /></div>
+      <div data-settings-group="device-sync" hidden={!visible("device-sync")}><DeviceSyncSettings active={visible("device-sync")} onSynced={notifyTimelineMarksChanged} /></div>
       <div data-settings-group="backup-sync" hidden={!visible("backup-sync")}><BackupSettings onRestored={reloadRestoredData} /></div>
       <div data-settings-group="cache-diagnostics" hidden={!visible("cache-diagnostics")}><DiagnosticSettings /></div>
 

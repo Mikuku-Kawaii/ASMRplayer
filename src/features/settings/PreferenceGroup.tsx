@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useRef, type ReactNode } from "react";
 import { useSelectionMotion } from "../../components/useSurfaceMotion";
 
 export function PreferenceGroup({ title, hint, children }: { title: string; hint?: ReactNode; children: ReactNode }) {
@@ -21,7 +21,8 @@ export function SettingChoices<T extends string | number>({ id, title, hint, val
   id: string; title: string; hint: ReactNode; value?: T; options: readonly (readonly [T, string])[];
   onChange: (next: T) => void; disabled?: boolean; keywords?: string;
 }) {
-  const marker = useSelectionMotion(value);
+  const requested = useRef<T>();
+  const marker = useSelectionMotion(value, requested);
   return <div className="settings-row preference-choice-row" role="group" aria-labelledby={id + "-title"} aria-describedby={id + "-hint"}>
     <div className="preference-label">
       <span id={id + "-title"} data-settings-search={title} data-keywords={[keywords, ...options.map(option => option[1])].join(" ")}>{title}</span>
@@ -30,7 +31,8 @@ export function SettingChoices<T extends string | number>({ id, title, hint, val
     <div className="preference-choices" id={id}>
       {options.map(([key, label]) => <label key={key}>
         {key === value && <i className="choice-marker" ref={marker} aria-hidden="true" />}
-        <input type="radio" name={id} value={key} disabled={disabled} checked={key === value} onChange={() => onChange(key)} />
+        <input type="radio" name={id} value={key} disabled={disabled} checked={key === value}
+          onChange={() => { requested.current = key; onChange(key); }} />
         <span>{label}</span>
       </label>)}
     </div>

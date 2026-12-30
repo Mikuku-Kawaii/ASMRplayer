@@ -7,6 +7,7 @@ use crate::{
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use tauri::Manager;
 
 const HISTORY_KEY: &str = "window_placement_history_json";
 const LEGACY_KEY: &str = "window_placement_json";
@@ -48,6 +49,20 @@ fn centered(
 }
 
 impl PlacementHistory {
+    fn resolve_layout(
+        &self,
+        monitors: &[MonitorDescriptorDto],
+    ) -> Option<(WindowPlacementDto, f64)> {
+        let saved = self.restore(monitors)?;
+        let dpi = monitors
+            .iter()
+            .find(|monitor| same_monitor(&saved, monitor))
+            .map(|monitor| monitor.scale_factor)
+            .filter(|scale| scale.is_finite() && *scale > 0.0)
+            .unwrap_or(1.0);
+        Some((saved, dpi))
+    }
+
     fn record(&mut self, mut placement: WindowPlacementDto, monitor: &MonitorDescriptorDto) {
         let index = self
             .monitors
@@ -263,15 +278,14 @@ impl WindowPlacementService {
         }
     }
 
-    /// Returns false only when no saved layout is available.
-    pub fn restore(&self, window: &tauri::WebviewWindow) -> bool {
-        let mut monitors: Vec<_> = window
+    fn saved_layout(&self, app: &tauri::AppHandle) -> Option<(WindowPlacementDto, f64)> {
+        let mut monitors: Vec<_> = app
             .available_monitors()
             .unwrap_or_default()
             .iter()
             .map(describe)
             .collect();
-        if let Ok(Some(primary)) = window.primary_monitor() {
+        if let Ok(Some(primary)) = app.primary_monitor() {
             let primary = describe(&primary);
             if let Some(index) = monitors
                 .iter()
@@ -280,25 +294,84 @@ impl WindowPlacementService {
                 monitors.swap(0, index);
             }
         }
-        let saved = {
-            let mut state = self.runtime.lock();
-            let Some(saved) = state.history.restore(&monitors) else {
-                return false;
+        self.runtime.lock().history.resolve_layout(&monitors)
+    }
+
+    /// The builder uses logical units, history uses physical pixels. Start at
+    /// the restore size before the other WebViews begin pumping messages.
+    pub fn build_main<M: tauri::Manager<tauri::Wry>>(
+        &self,
+        app: &tauri::AppHandle,
+        mut builder: tauri::WebviewWindowBuilder<'_, tauri::Wry, M>,
+        zoom: f64,
+    ) -> tauri::Result<tauri::WebviewWindow> {
+        let layout = self.saved_layout(app);
+        if let Some((saved, dpi)) = &layout {
+            builder = builder
+                .position(saved.x as f64 / dpi, saved.y as f64 / dpi)
+                .inner_size(saved.width as f64 / dpi, saved.height as f64 / dpi);
+        }
+        let window = builder.build()?;
+        // Win32 can still include the standard title bar in the first client
+        // rect. Recalculate the frameless insets before measuring or resizing.
+        #[cfg(windows)]
+        unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                SetWindowPos, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+                SWP_NOZORDER,
             };
-            state.restoring = true;
-            saved
+            SetWindowPos(
+                window.hwnd()?,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+            .map_err(std::io::Error::other)?;
+        }
+        if let Some((saved, _)) = layout {
+            self.apply_placement(&window, &saved);
+        }
+        // A monitor change or the OS minimum size can override the requested
+        // bounds. Use the resulting client area for WebView2 before page zoom.
+        let webview: &tauri::Webview = window.as_ref();
+        webview.set_bounds(tauri::Rect {
+            position: tauri::PhysicalPosition::new(0, 0).into(),
+            size: window.inner_size()?.into(),
+        })?;
+        window.set_zoom(zoom)?;
+        Ok(window)
+    }
+
+    /// Returns false only when no saved layout is available.
+    pub fn restore(&self, window: &tauri::WebviewWindow) -> bool {
+        let Some((saved, _)) = self.saved_layout(window.app_handle()) else {
+            return false;
         };
+        self.apply_placement(window, &saved);
+        true
+    }
+
+    fn apply_placement(&self, window: &tauri::WebviewWindow, saved: &WindowPlacementDto) {
+        self.runtime.lock().restoring = true;
         // Never hold runtime across native calls: native move/size events can reenter capture.
         if window.is_maximized().unwrap_or(false) {
             let _ = window.unmaximize();
         }
-        let _ = window.set_position(tauri::PhysicalPosition::new(saved.x, saved.y));
-        let _ = window.set_size(tauri::PhysicalSize::new(saved.width, saved.height));
+        let position = tauri::PhysicalPosition::new(saved.x, saved.y);
+        let size = tauri::PhysicalSize::new(saved.width, saved.height);
+        if window.outer_position().ok() != Some(position) {
+            let _ = window.set_position(position);
+        }
+        if window.inner_size().ok() != Some(size) {
+            let _ = window.set_size(size);
+        }
         if saved.maximized {
             let _ = window.maximize();
         }
         self.runtime.lock().restoring = false;
-        true
     }
 }
 
@@ -376,6 +449,107 @@ mod tests {
         let db = Database::open_and_migrate(&dir.path().join("data"), &dir.path().join("cache"))
             .unwrap();
         (dir, db)
+    }
+
+    #[test]
+    fn startup_layout_uses_target_screen_dpi_and_primary_fallback() {
+        let mut a = monitor("A", 0);
+        a.scale_factor = 1.25;
+        let mut b = monitor("B", -2560);
+        b.scale_factor = 1.5;
+        let mut history = PlacementHistory::default();
+        assert!(history.resolve_layout(&[a.clone()]).is_none());
+        let first = rect(&a, 50, 25, 1500, 875);
+        let second = rect(&b, 210, 90, 1715, 1217);
+        history.record(first.clone(), &a);
+        history.record(second.clone(), &b);
+        let (saved, dpi) = history.resolve_layout(&[a.clone(), b]).unwrap();
+        assert_eq!(saved, second);
+        assert_eq!(dpi, 1.5);
+        assert_eq!(history.resolve_layout(&[a]), Some((first, 1.25)));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore = "requires a Windows desktop and WebView2"]
+    fn startup_webview_matches_restored_window_before_show() {
+        let (dir, db) = database();
+        let app = tauri::Builder::default()
+            .any_thread()
+            .register_uri_scheme_protocol("viewport", |_, _| {
+                tauri::http::Response::builder()
+                    .header("Content-Type", "text/html")
+                    .body(br#"<!doctype html><script>
+                        requestAnimationFrame(() => {
+                            document.title = JSON.stringify([innerWidth, innerHeight, devicePixelRatio]);
+                        });
+                    </script>"#.to_vec())
+                    .unwrap()
+            })
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let monitor = describe(&app.primary_monitor().unwrap().unwrap());
+        let expected = centered(&monitor, 1715, 1217, false);
+        WindowPlacementService::new(db.clone()).remember(expected.clone(), &monitor);
+        let service = WindowPlacementService::new(db);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let builder = tauri::WebviewWindowBuilder::new(
+            &app,
+            "startup-test",
+            tauri::WebviewUrl::CustomProtocol("viewport://localhost/".parse().unwrap()),
+        )
+        .on_document_title_changed(move |window, title| {
+            if title.starts_with('[') {
+                // The system text scale also contributes to devicePixelRatio.
+                // Check the app zoom independently from the physical bounds.
+                let tx = tx.clone();
+                window
+                    .with_webview(move |view| {
+                        let mut zoom = 0.0;
+                        let mut bounds = windows::Win32::Foundation::RECT::default();
+                        unsafe {
+                            view.controller().ZoomFactor(&mut zoom).unwrap();
+                            view.controller().Bounds(&mut bounds).unwrap();
+                        }
+                        let _ = tx.send((title, zoom, bounds));
+                    })
+                    .unwrap();
+            }
+        })
+        .data_directory(dir.path().join("startup-webview"))
+        .visible(false)
+        .skip_taskbar(true)
+        .decorations(false)
+        .inner_size(1280.0, 820.0);
+        let zoom = 1.1;
+        let win = service.build_main(app.handle(), builder, zoom).unwrap();
+        let size = win.inner_size().unwrap();
+        assert!(!win.is_visible().unwrap());
+        let handle = app.handle().clone();
+        let check = std::thread::spawn(move || {
+            let result = rx.recv_timeout(std::time::Duration::from_secs(10));
+            handle.exit(0);
+            result
+        });
+        app.run_return(|_, _| {});
+        let (sample, actual_zoom, bounds) = check.join().unwrap().unwrap();
+        assert_eq!((size.width, size.height), (expected.width, expected.height));
+        assert_eq!((bounds.left, bounds.top), (0, 0));
+        assert_eq!(
+            (bounds.right, bounds.bottom),
+            (size.width as i32, size.height as i32)
+        );
+        assert!((actual_zoom - zoom).abs() < 0.01);
+        // WebView2 rounds both the scaled viewport and the zoomed CSS size.
+        let [width, height, ratio]: [f64; 3] = serde_json::from_str(&sample).unwrap();
+        assert!(
+            (width * ratio - size.width as f64).abs() <= 2.0 * ratio,
+            "{sample}"
+        );
+        assert!(
+            (height * ratio - size.height as f64).abs() <= 2.0 * ratio,
+            "{sample}"
+        );
     }
 
     /// Exercises real DPI conversion and native flags without opening a user's profile.

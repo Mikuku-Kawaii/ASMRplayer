@@ -82,6 +82,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
     private val syncStatusMutable = MutableStateFlow<com.asmrplayer.android.sync.SyncStatus?>(null)
     val syncStatus = syncStatusMutable.asStateFlow()
+    internal fun publishSyncStatus(status: com.asmrplayer.android.sync.SyncStatus) {
+        syncStatusMutable.value = status
+    }
     private val resumeNotices = application.getSharedPreferences("sync-resume-notices", Application.MODE_PRIVATE)
     private val foreground = MutableStateFlow(true)
     internal val floatingSubtitles = AndroidBackend.get(application).floatingSubtitles
@@ -134,6 +137,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private val soundMutex = Mutex()
     private var pendingSoundEdits = 0
     private var titles = emptyMap<String, String>()
+    val daily = AndroidBackend.get(application).daily
     private val libraryStore = AndroidBackend.get(application).library
     private val libraryMutex = Mutex()
     private val appearance = application.getSharedPreferences("appearance", Application.MODE_PRIVATE)
@@ -163,8 +167,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             foreground.collectLatest { visible ->
                 if(visible) while(isActive) {
                     try {
+                        val previous = syncStatusMutable.value
                         val status=withContext(Dispatchers.IO) { AndroidBackend.get(getApplication()).sync.status() }
-                        syncStatusMutable.value=status
+                        if (!syncStatusMutable.compareAndSet(previous, status)) continue
                         status.resume?.let { resume ->
                             val notice = resume.optString("noticeId", resume.getString("id"))
                             val key = status.provider.name

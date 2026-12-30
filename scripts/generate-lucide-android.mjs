@@ -9,6 +9,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const pkg = path.join(root, 'node_modules/lucide-react');
 const version = JSON.parse(fs.readFileSync(path.join(pkg, 'package.json'), 'utf8')).version;
 const mapping = {
+  ThumbsUp: 'thumbs-up', ThumbsDown: 'thumbs-down',
   Library: 'library-big', Discover: 'compass', Heart: 'heart', Queue: 'list-music',
   Menu: 'menu', Search: 'search', Plus: 'plus', Play: 'play', Pause: 'pause',
   Next: 'skip-forward', Previous: 'skip-back', Back: 'chevron-left', Eye: 'eye',
@@ -31,7 +32,7 @@ const mapping = {
   FolderOpen: 'folder-open', FolderTree: 'folder-tree', ListRestart: 'list-restart', ListPlus: 'list-plus',
   CircleCheck: 'circle-check', Circle: 'circle', Users: 'users', Mic: 'mic-vocal',
 };
-const filledIcons = new Set(['heart', 'bookmark', 'flag', 'play', 'pause', 'moon', 'star', 'skip-forward']);
+const filledIcons = new Set(['heart', 'thumbs-up', 'bookmark', 'flag', 'play', 'pause', 'moon', 'star', 'skip-forward']);
 const resource = (name, filled = false) => `lucide_${name.replaceAll('-', '_')}${filled ? '_filled' : ''}`;
 let changes = 0;
 function write(relative, value) {

@@ -10,17 +10,26 @@ import java.util.UUID
 @Entity(tableName = "device_sync_state")
 data class SyncState(@PrimaryKey val id: Int = 1, val json: String)
 
-internal fun readSyncJournal(db: SupportSQLiteDatabase): JSONObject {
+private fun storedJournal(db: SupportSQLiteDatabase): JSONObject? {
     // The journal can exceed CursorWindow's row limit. A scalar statement returns
     // the TEXT directly, including for existing installations with large playlists.
     val json = db.compileStatement("SELECT (SELECT json FROM device_sync_state WHERE id=1)")
         .use { it.simpleQueryForString() }
-    if (json == null) return JSONObject()
+    return json?.let { JSONObject(it) }
+}
+
+// A reset must only target the ID that was persisted before an upload. A new
+// installation has no file to delete, even if a status page has opened.
+internal fun savedSyncDevice(db: SupportSQLiteDatabase): String? =
+    storedJournal(db)?.getString("device")?.also { require(snapshot.matches(filename(it))) }
+
+internal fun readSyncJournal(db: SupportSQLiteDatabase): JSONObject {
+    val stored = storedJournal(db) ?: return JSONObject()
         .put("device", UUID.randomUUID().toString())
         .put("doc", SyncProtocol.empty())
         .put("baseline", JSONObject())
         .put("cache", JSONObject())
-    return JSONObject(json).also { SyncProtocol.expand(it.getJSONObject("doc")) }
+    return stored.also { SyncProtocol.expand(it.getJSONObject("doc")) }
 }
 
 internal fun writeSyncJournal(db: SupportSQLiteDatabase, journal: JSONObject) {

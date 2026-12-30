@@ -71,7 +71,7 @@ private fun TaskOverview(state: PlayerScreenState, model: PlayerViewModel, open:
             status.phase.ifBlank {status.autoError.ifBlank {"${status.records} 条记录 · ${status.pending} 条待匹配"}},busy=running,
             action=if(running)null else if(status.autoError.isNotBlank())"重试" else "立即同步",run={
                 syncing=true
-                scope.launch {try {withContext(Dispatchers.IO){AndroidBackend.get(context).sync.sync(status.provider)}}
+                scope.launch {try {model.publishSyncStatus(withContext(Dispatchers.IO){AndroidBackend.get(context).sync.sync(status.provider)})}
                     catch(e:CancellationException){throw e}catch(e:Exception){model.showError(e.message ?: "同步未完成")}
                     finally{syncing=false}}
             }))
@@ -90,7 +90,7 @@ private fun TaskOverview(state: PlayerScreenState, model: PlayerViewModel, open:
         rows.add(TaskRow(task.id,if(hidden)"内容已隐藏" else version?.title ?: asset?.relativePath?.substringAfterLast('/') ?: "下载文件",
             if(hidden)"下载" else work?.title?.let{"下载 · $it"} ?: "下载",task.state,
             "${byteSize(task.downloadedBytes)} / ${byteSize(task.totalBytes)}" + (task.errorCode?.let { " · ${downloadError(it)}" } ?: ""),
-            task.totalBytes?.takeIf{it>0}?.let{(task.downloadedBytes.toFloat()/it).coerceIn(0f,1f)},task.id in data.taskBusy,
+            task.activeDownloadProgress,task.id in data.taskBusy,
             when (task.state) {
                 "QUEUED", "DOWNLOADING", "VERIFYING" -> "暂停下载"
                 "PAUSED", "FAILED" -> downloadResumeLabel(task.state, task.errorCode)
@@ -122,9 +122,7 @@ private fun TaskOverview(state: PlayerScreenState, model: PlayerViewModel, open:
             val download = active.icon == Glyph.Download
             val label = if (download) "离线下载" else active.category
             SettingsHero(active.icon, "$label · $running 项进行中", active.title, active.detail) {
-                if (active.progress != null) LinearProgressIndicator(progress = { active.progress },
-                    modifier = Modifier.fillMaxWidth().height(6.dp), drawStopIndicator = {})
-                else LoadingRing()
+                LoadingRing(progress = active.progress)
                 SettingsActions { mod ->
                     active.action?.let { action ->
                         SettingsAction(action, mod, if (download) Glyph.Pause else Glyph.Close, ActionTone.Accent, !active.busy, active.run)
@@ -156,10 +154,7 @@ private fun TaskOverview(state: PlayerScreenState, model: PlayerViewModel, open:
                         if (row.action == null && row.icon == Glyph.Download) downloads()
                         else expanded = if (show) null else row.id
                     }
-                    if (row.state in runningStates) {
-                        if (row.progress != null) LinearProgressIndicator(progress = { row.progress }, modifier = Modifier.fillMaxWidth())
-                        else LoadingRing()
-                    }
+                    if (row.state in runningStates) LoadingRing(progress = row.progress)
                     if (show || paused) row.action?.let { action ->
                         SettingsPanelAction(action, row.icon, ActionTone.Accent, !row.busy, row.run)
                     }

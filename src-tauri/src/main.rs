@@ -104,8 +104,14 @@ pub fn run() {
             app.state::<AppState>().device_sync.start_automatic();
             for config in &app.config().app.windows {
                 if app.get_webview_window(&config.label).is_none() {
-                    tauri::WebviewWindowBuilder::from_config(app, config)?
-                        .zoom_hotkeys_enabled(false).visible(false).build()?;
+                    let builder = tauri::WebviewWindowBuilder::from_config(app, config)?
+                        .zoom_hotkeys_enabled(false).visible(false);
+                    if config.label == "main" {
+                        let zoom = services::interface_scale::read(&db).map_err(|e| e.message)?;
+                        app.state::<AppState>().window_placement.build_main(app.handle(), builder, zoom)?;
+                    } else {
+                        builder.build()?;
+                    }
                 }
             }
             // SMTC GetForWindow needs the main HWND. All windows use create=false,
@@ -120,8 +126,6 @@ pub fn run() {
                 }
             }
             if let Some(main_win) = app.get_webview_window("main") {
-                main_win.set_zoom(services::interface_scale::read(&db).map_err(|e| e.message)?)?;
-                commands::restore_window_placement_from_db(&main_win, &db);
                 if app.config().app.windows.iter().any(|config| config.label == "main" && config.visible) {
                     main_win.show()?;
                 }
@@ -483,6 +487,7 @@ pub fn run() {
             commands::clear_queue,
             commands::list_queue_plans,
             commands::playlists::playlist_command,
+            commands::playlists::daily_command,
             commands::immersion::immersion_command,
             commands::save_queue_plan,
             commands::rename_queue_plan,

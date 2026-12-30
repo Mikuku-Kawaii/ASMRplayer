@@ -102,7 +102,7 @@ export function ExternalLyricsSettings() {
               "让本机应用通过文件或本机接口读取当前音轨与字幕。无需开启桌面歌词。"}
           </span>
         </div>
-        <input id="lyrics-external" type="checkbox" role="switch" className="toggle-switch"
+        <input id="lyrics-external" type="checkbox" role="switch" className="toggle-switch" data-ready={!!sync}
           aria-describedby="lyrics-external-hint" disabled={busy || !sync} checked={sync?.enabled ?? false}
           onChange={() => void change("toggle")} />
       </div>

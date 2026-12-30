@@ -9,6 +9,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.rememberScrollState
@@ -46,30 +47,85 @@ import java.util.Locale
 
 @UnstableApi
 @Composable
+internal fun SyncConflictHost(model: PlayerViewModel, openManual: () -> Unit) {
+    val state by model.syncStatus.collectAsState()
+    val info = state ?: return
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var busy by remember { mutableStateOf(false) }
+    SyncConflictPrompt(info, !busy) { mode, rememberChoice ->
+        if (busy) return@SyncConflictPrompt
+        busy = true
+        scope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    AndroidBackend.get(context).sync.decideConflicts(info.provider, info.conflictPrompt, mode, rememberChoice)
+                }
+                model.publishSyncStatus(result)
+                if (mode == ConflictMode.MANUAL) openManual()
+                if (mode == ConflictMode.AUTOMATIC) model.feedback("已处理全部同步冲突")
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { model.feedback(e.message ?: "处理冲突失败，请重试") }
+            finally { busy = false }
+        }
+    }
+}
+
+@Composable
+internal fun SyncConflictPrompt(info: SyncStatus, enabled: Boolean, decide: (ConflictMode, Boolean) -> Unit) {
+    val prompt = info.conflictPrompt ?: return
+    if (!info.connected || info.conflictMode != ConflictMode.ASK || info.conflicts.isEmpty()) return
+    val ready = enabled && info.phase.isBlank()
+    var rememberChoice by rememberSaveable(prompt) { mutableStateOf(true) }
+    val count = NumberFormat.getIntegerInstance(Locale.CHINA).format(info.conflicts.size)
+    PlayerAlertDialog(
+        onDismissRequest = { if (ready) decide(ConflictMode.ASK, false) },
+        title = { Text("有 $count 项修改需要选择") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("其余内容已合并。手动处理可逐项选择保留哪个版本。")
+                Text("自动处理会一次解决全部冲突，优先保留收藏、喜欢和未删除的内容。歌单合并去重，顺序、名称和备注沿用当前有效版本。")
+                Row(Modifier.fillMaxWidth().toggleable(rememberChoice, enabled = ready, role = Role.Checkbox) {
+                    rememberChoice = it
+                }.heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = rememberChoice, onCheckedChange = null, enabled = ready)
+                    Text("记住我的选择", Modifier.padding(start = 10.dp))
+                }
+                Text("仅对本机的 ${info.provider.title} 生效，可在自动同步中恢复询问。", style = MaterialTheme.typography.bodySmall)
+            }
+        },
+        dismissButton = {
+            TextButton(enabled = ready, onClick = { decide(ConflictMode.MANUAL, rememberChoice) }) { Text("手动处理") }
+        },
+        confirmButton = {
+            Button(enabled = ready, onClick = { decide(ConflictMode.AUTOMATIC, rememberChoice) }) { Text("自动处理") }
+        },
+    )
+}
+
+@UnstableApi
+@Composable
 internal fun SyncPage(model: PlayerViewModel, back: (() -> Unit)? = null) {
     val context = LocalContext.current
     val repo = remember { AndroidBackend.get(context).sync }
     val scope = rememberCoroutineScope()
-    var status by remember { mutableStateOf<SyncStatus?>(null) }
+    val status by model.syncStatus.collectAsState()
     var busy by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf("") }
     var pendingProvider by rememberSaveable { mutableStateOf<Storage?>(null) }
     var browser by remember { mutableStateOf<AuthorizationService?>(null) }
     DisposableEffect(browser) { val service = browser; onDispose { service?.dispose() } }
-    LaunchedEffect(busy) {
-        if (!busy) while (true) {
-            try { status = withContext(Dispatchers.IO) { repo.status() } }
-            catch (e: CancellationException) { throw e }
-            catch (e: Exception) { message = e.message ?: "无法读取同步状态" }
-            delay(4000)
-        }
+    LaunchedEffect(repo) {
+        try { model.publishSyncStatus(withContext(Dispatchers.IO) { repo.status() }) }
+        catch (e: CancellationException) { throw e }
+        catch (e: Exception) { message = e.message ?: "无法读取同步状态" }
     }
     fun operate(block: suspend () -> SyncStatus) {
         if (busy) return
         busy = true
         message = ""
         scope.launch {
-            try { status = withContext(Dispatchers.IO) { block() } }
+            try { model.publishSyncStatus(withContext(Dispatchers.IO) { block() }) }
             catch (e: CancellationException) { throw e }
             catch (e: Exception) { message = e.message ?: "操作失败，请重试" }
             finally { busy = false }
@@ -110,6 +166,7 @@ internal fun SyncPage(model: PlayerViewModel, back: (() -> Unit)? = null) {
                     policy = { operate { repo.setAutoPolicy(it, id) } },
                     logout = { operate { repo.logout(id) } },
                     resolve = { key, device, seq -> operate { repo.resolve(key, device, seq) } },
+                    resetChoice = { operate { repo.decideConflicts(id, null, ConflictMode.ASK, false) } },
                     resume = { if (info.resume != null) SyncResumeCard(info, model) })
             } else key(id) {
                 // Leaving this composition also drops all unsubmitted credentials.
@@ -148,12 +205,16 @@ internal fun syncTime(last: Long): String {
 internal fun ConnectedSync(
     info: SyncStatus, enabled: Boolean, message: String,
     select: (Storage) -> Unit, onSync: () -> Unit, policy: (AutoSyncPolicy) -> Unit, logout: () -> Unit,
-    resolve: (String, String, Long) -> Unit, resume: @Composable () -> Unit,
+    resolve: (String, String, Long) -> Unit, resetChoice: () -> Unit, resume: @Composable () -> Unit,
 ) {
     val id = info.provider
     var details by rememberSaveable(id) { mutableStateOf(false) }
     var signingOut by rememberSaveable(id) { mutableStateOf(false) }
-    var conflicts by rememberSaveable(id) { mutableStateOf(false) }
+    val hasConflicts = info.conflicts.isNotEmpty()
+    var manual by rememberSaveable(id, hasConflicts, info.conflictPrompt) {
+        mutableStateOf(hasConflicts && info.conflictPrompt == null)
+    }
+    val conflictCount = NumberFormat.getIntegerInstance(Locale.CHINA).format(info.conflicts.size)
     val count = NumberFormat.getIntegerInstance(Locale.CHINA).format(info.records)
     val hasDetails = info.details.optJSONArray("summary")?.length()?.let { it > 0 } == true
     val auto = info.autoPolicy
@@ -181,6 +242,13 @@ internal fun ConnectedSync(
             }
         }
         if (problem.isNotBlank()) item { SettingsNote(problem, Glyph.Warning, error = true) }
+        if (hasConflicts) item {
+            PreferencePanel {
+                SettingsRow(Glyph.Warning, "待处理的冲突 · $conflictCount 项", if (manual) "收起列表" else "查看详情",
+                    arrow = false, onClick = { manual = !manual })
+            }
+        }
+        if (manual) conflictItems(info, enabled, resolve)
         item {
             PreferenceSection("同步账号") {
                 StoragePicker(id, enabled, select)
@@ -188,16 +256,36 @@ internal fun ConnectedSync(
                 SettingsRow(Glyph.Account, "已连接账号", "已连接", info.accountLabel ?: id.title, accent = true)
             }
             Spacer(Modifier.height(10.dp))
-            SettingsNote("两台设备需选择相同存储方式，并登录同一账号。", null)
+            SettingsNote("两台设备需选择相同存储方式，并登录同一账号。同步内容包括每日推荐的实际收听时长和反馈。", null)
         }
         item {
             PreferenceSection("自动同步") {
+                if (info.conflictMode != ConflictMode.ASK) {
+                    val mode = if (info.conflictMode == ConflictMode.AUTOMATIC) "自动处理" else "手动处理"
+                    SettingsRow(null, "遇到冲突时", "恢复询问", "已记住$mode", enabled = enabled,
+                        accent = true, arrow = false, onClick = resetChoice)
+                    PreferenceLine()
+                }
                 SettingsToggle("回到应用时同步", auto.foreground, enabled = enabled) { policy(auto.copy(foreground = it)) }
                 PreferenceLine()
                 SettingsToggle("后台自动同步", auto.periodic, enabled = enabled) { policy(auto.copy(periodic = it)) }
                 if (auto.periodic) {
+                    Box(Modifier.padding(start = 6.dp, end = 6.dp, bottom = 12.dp)) {
+                        SettingsNote("收藏、喜欢、歌单、标记和推荐反馈有变动时立即同步。播放进度和实际收听时长按播放同步间隔发送。间隔越长，流量消耗越少。" +
+                            if (id == Storage.SUPABASE) "应用在前台时会检查其他设备的更新时间，有变化才下载。" else "", null)
+                    }
                     PreferenceLine()
-                    SyncChoice(Glyph.Clock, "空闲同步间隔", auto.intervalMinutes, listOf(15, 30, 60, 180, 360),
+                    SyncChoice(Glyph.Clock, "播放同步间隔", auto.positionIntervalMinutes, AutoSyncPolicy.playbackMinutes,
+                        enabled, { "$it 分钟" }) { minutes -> policy(auto.copy(positionIntervalMinutes = minutes)) }
+                    if (id == Storage.SUPABASE) {
+                        PreferenceLine()
+                        SyncChoice(Glyph.Cloud, "云端检查间隔", auto.peerIntervalSeconds, AutoSyncPolicy.checkSeconds,
+                            enabled, { if (it < 60) "$it 秒" else "${it / 60} 分钟" }) { seconds ->
+                            policy(auto.copy(peerIntervalSeconds = seconds))
+                        }
+                    }
+                    PreferenceLine()
+                    SyncChoice(Glyph.Clock, "空闲同步间隔", auto.intervalMinutes, AutoSyncPolicy.idleMinutes,
                         enabled, { "$it 分钟" }) { minutes -> policy(auto.copy(intervalMinutes = minutes)) }
                 }
             }
@@ -206,14 +294,6 @@ internal fun ConnectedSync(
         if (info.metadataPending > 0) item {
             SettingsNote("${info.metadataPending} 部作品的来源信息待补全。${info.metadataError} 下次同步时将重试。", Glyph.Warning, error = true)
         }
-        if (info.conflicts.isNotEmpty()) item {
-            PreferencePanel {
-                SettingsRow(Glyph.Warning, "待处理的冲突", if (conflicts) "收起" else "${info.conflicts.size} 项") {
-                    conflicts = !conflicts
-                }
-            }
-        }
-        if (conflicts) conflictItems(info, enabled, resolve)
         item { SettingsAction("退出此设备", icon = Glyph.SignOut, tone = ActionTone.Neutral, enabled = enabled) { signingOut = true } }
     }
     if (details) androidx.compose.ui.window.Dialog({ details = false }) {
@@ -221,7 +301,7 @@ internal fun ConnectedSync(
         Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             if (hasDetails) SyncResultDetails(info)
             else SettingsNote(if (last == 0L) "完成首次同步后可查看同步明细。" else "上次同步没有分项记录。", panel = true)
-            if (auto.periodic) SettingsNote("收藏、喜欢、歌单和标记有变动时立即同步。播放进度有变动时每 2 分钟同步一次。没有变动时按空闲同步间隔检查。", panel = true)
+            if (auto.periodic) SettingsNote("收藏、喜欢、歌单、标记和推荐反馈有变动时立即同步。播放进度和实际收听时长有变动时约每 ${auto.positionIntervalMinutes} 分钟同步一次。空闲时约每 ${auto.intervalMinutes} 分钟同步一次。", panel = true)
             SettingsAction("关闭", tone = ActionTone.Neutral) { details = false }
         }
     }

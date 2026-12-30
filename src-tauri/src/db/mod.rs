@@ -78,6 +78,7 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
     (23, "023_work_collections", include_str!("../../migrations/023_work_collections.sql")),
     (24, "024_local_metadata", include_str!("../../migrations/024_local_metadata.sql")),
     (25, "025_import_metadata", include_str!("../../migrations/025_import_metadata.sql")),
+    (26, "026_daily", include_str!("../../migrations/026_daily.sql")),
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -92,6 +93,8 @@ type ChangeListener = Box<dyn Fn(LocalChange) + Send + Sync>;
 pub struct Database {
     conn: Arc<Mutex<Connection>>,
     local_changes: Arc<std::sync::OnceLock<ChangeListener>>,
+    // Discard unflushed playback samples when another device resets recommendation history.
+    pub(crate) daily_clock_epoch: Arc<std::sync::atomic::AtomicU64>,
     pub data_dir: PathBuf,
     pub cache_dir: PathBuf,
     pub log_dir: PathBuf,
@@ -178,6 +181,7 @@ impl Database {
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
             local_changes: Default::default(),
+            daily_clock_epoch: Default::default(),
             data_dir: data_dir.to_path_buf(),
             cache_dir: cache_dir.to_path_buf(),
             log_dir,

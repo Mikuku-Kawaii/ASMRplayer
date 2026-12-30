@@ -231,6 +231,7 @@ article:focus-visible {
 .titlebar-left {
   display: flex;
   align-items: center;
+  align-self: stretch;
   padding-inline-start: 12px;
   min-width: 0;
   overflow: hidden;
@@ -453,6 +454,8 @@ article:focus-visible {
   scroll-padding-top: 66px;
 }
 
+.main-content:not(.is-settings-page, .is-playlists-page) { scrollbar-gutter: stable; }
+
 .main-content :is(input, textarea)::placeholder {
   color: var(--text-secondary);
   opacity: 0.92;
@@ -471,13 +474,14 @@ article:focus-visible {
   top: -20px;
   z-index: 12;
   background-color: var(--bg-root);
-  padding: 10px 0;
-  margin: -10px 0;
+  /* Cover card outlines and shadows in both gutters without moving the controls. */
+  padding: 10px var(--page-gutter);
+  margin: -10px calc(-1 * var(--page-gutter));
 }
 .library-page .top-bar-controls-row::after {
   content: "";
   position: absolute;
-  inset: auto 0 2px;
+  inset: auto var(--page-gutter) 2px;
   border-bottom: 1px solid var(--section-divider);
   pointer-events: none;
 }
@@ -967,7 +971,7 @@ button { font-family: inherit; }
 @container work-browser (max-width: 475px) {
   .top-bar-controls-row .search-input-wrap { flex-basis: 100%; }
   .online-category-bar, .toolbar-actions { flex-wrap: wrap; }
-  .top-bar-controls-row { position: static; }
+  .top-bar-controls-row { position: relative; top: auto; }
 }
 .filter-controls-group {
   display: flex;
@@ -1060,6 +1064,8 @@ button { font-family: inherit; }
 @media (prefers-reduced-motion: reduce) { .online-tag-option { transition: none; } }
 
 .library-page, .online-page { container: work-browser / inline-size; }
+.library-results, .online-results { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+:is(.library-page, .online-page) .top-bar-count { min-width: 8em; }
 
 /* Keep empty columns when there are only one or two works. */
 [data-density] { --card-min: clamp(264px, 23cqi, 300px); }
@@ -1321,6 +1327,7 @@ button { font-family: inherit; }
   .jacket-copy .tag-pill { padding-inline: 7px; }
   .jacket-photo .jacket-caption > div { column-gap: 6px; }
 }
+[data-scroll-placeholder] > .work-grid { position: sticky; top: 0; }
 .card-skeleton { pointer-events: none; }
 .card-skeleton .jacket-body { gap: 14px; }
 .card-skeleton i { height: 22px; background: var(--bg-hover); border-radius: 7px; width: 90%; }
@@ -1640,6 +1647,7 @@ button { font-family: inherit; }
 
 /* Detail & Tables */
 .work-detail-page { container: work-detail / inline-size; min-width: 0; gap: 22px; }
+.work-detail-page > [data-page-content] { gap: inherit; min-width: 0; }
 .detail-top-bar { display: flex; align-items: center; gap: 12px; position: relative; z-index: 3; }
 .detail-top-bar .detail-back, .detail-management > .btn { color: var(--text-secondary); font-size: 13px; font-weight: 500; }
 .detail-top-bar .detail-back { margin-left: -9px; }
@@ -4391,6 +4399,8 @@ button { font-family: inherit; }
    (全局动效系统：页面/详情切换、卡片级联与悬浮微距、按钮回弹、收藏/喜欢脉冲、抽屉与沉浸舞台流光)
    ========================================================================== */
 :root {
+  --page-enter-offset: 6px;
+  --page-enter-ms: 280;
   --md-sys-motion-easing-emphasized: cubic-bezier(0.2, 0, 0, 1);
   --md-sys-motion-easing-decelerate: cubic-bezier(0.05, 0.7, 0.1, 1);
   --md-sys-motion-easing-accelerate: cubic-bezier(0.3, 0, 0.8, 0.15);
@@ -4403,17 +4413,13 @@ button { font-family: inherit; }
   from { opacity: 0; transform: translate3d(0, 10px, 0) scale(.994); }
   to { opacity: 1; transform: none; }
 }
-@keyframes m3StageRestore {
-  from { opacity: .78; transform: translateY(-4px); }
-  to { opacity: 1; transform: none; }
+@keyframes m3NavEnter {
+  from { transform: translateY(var(--page-enter-offset)); }
+  to { transform: none; }
 }
 @keyframes m3CardAppear {
   from { opacity: 0; translate: 0 14px; }
   to { opacity: 1; translate: 0 0; }
-}
-@keyframes m3HeroSectionRise {
-  from { opacity: 0; transform: translateY(12px); }
-  to { opacity: 1; transform: none; }
 }
 @keyframes m3IconSpringPop {
   from { transform: scale(.78); }
@@ -4482,12 +4488,14 @@ button { font-family: inherit; }
   }
 }
 
-/* Entry motion ends with no transform, so fixed overlays keep their viewport. */
-.page-container { animation: m3PageEnter 280ms var(--md-sys-motion-easing-decelerate) backwards; }
-.view-switch-stage.is-foreground { animation: m3StageRestore 220ms var(--md-sys-motion-easing-standard) backwards; }
-.detail-hero-card { animation: m3HeroSectionRise 280ms var(--md-sys-motion-easing-decelerate) backwards; }
-.directory-groups-section { animation: m3HeroSectionRise 300ms var(--md-sys-motion-easing-decelerate) 35ms backwards; }
-.tracks-section { animation: m3HeroSectionRise 320ms var(--md-sys-motion-easing-decelerate) 65ms backwards; }
+/* Start on the commit that contains the first result, never on a pending list. */
+@media (prefers-reduced-motion: no-preference) {
+  .view-switch-stage.is-foreground [data-page-content="true"],
+  .work-detail-page > [data-page-content="true"] {
+    animation: m3NavEnter calc(var(--page-enter-ms) * 1ms) var(--md-sys-motion-easing-decelerate) backwards;
+  }
+  [data-page-content] > [data-scroll-placeholder] { animation: m3BackdropFade 140ms ease-in backwards; }
+}
 
 /* 3. Left Navigation Sidebar & Brand Motion */
 .brand-icon-wrap {
@@ -4639,7 +4647,8 @@ button { font-family: inherit; }
     animation-duration: 0.01ms !important;
     animation-delay: 0ms !important;
     animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
+    /* A nonzero duration also turns the implicit 'all' into a one-frame layout shift. */
+    transition: none !important;
   }
 }
 
@@ -5916,6 +5925,9 @@ svg.lucide-play, svg.lucide-pause { fill: currentColor; stroke-width: 0; }
 .btn:disabled { opacity: 1; background: var(--action-disabled-bg); color: var(--action-disabled-text); border-color: transparent; box-shadow: none; }
 :is(.btn-ghost, .btn-icon, .btn-icon-sm):disabled { opacity: 1; background: transparent; color: var(--action-disabled-text); }
 .btn[aria-busy="true"] { cursor: progress; }
+.library-page .toolbar-actions > .btn-primary:disabled[aria-busy="true"] { background: var(--action-fill); color: var(--action-on-fill); }
+.library-page .toolbar-actions > .btn-ghost:disabled[aria-busy="true"] { color: var(--text-secondary); }
+.online-page .toolbar-actions > .btn-icon:disabled[aria-busy="true"] { color: var(--text-secondary); cursor: progress; }
 .btn[aria-busy="true"] > .lucide-loader-circle { animation: m3Spin 900ms linear infinite; }
 .search-input-wrap .btn-sm { min-height: 30px; }
 .btn-split { display: inline-flex; align-items: stretch; border-radius: 10px; flex: none; }
@@ -6018,8 +6030,8 @@ dialog.backup-dialog, .modal-card.update-dialog { width: min(560px, calc(100vw -
   .cv-list[data-open=true] .cv-pill:nth-of-type(n+4) {
     animation: m3BackdropFade 180ms ease-out backwards;
   }
-  .jacket-tools [aria-pressed="true"] > svg, .player-library-actions .active > svg,
-  .detail-hero-buttons [aria-pressed="true"]:focus > svg, .track-row-actions [aria-pressed="true"]:focus > svg {
+  .player-library-actions .active > svg,
+  :is(.jacket-tools, .detail-hero-buttons, .track-row-actions) [aria-pressed="true"]:focus > svg {
     animation: m3HeartBookmarkPop 340ms var(--md-sys-motion-easing-standard);
   }
   .app-context-menu { animation: m3ContextPop 200ms var(--md-sys-motion-easing-decelerate) backwards; }

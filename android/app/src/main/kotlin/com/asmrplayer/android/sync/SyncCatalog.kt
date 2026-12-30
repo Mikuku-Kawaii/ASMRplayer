@@ -13,6 +13,7 @@ internal class SyncCatalog(val versions: MutableMap<String, String>, val works: 
         val descriptors = doc.optJSONObject("onlineWorks") ?: JSONObject().also { doc.put("onlineWorks", it) }
         val tracked=doc.getJSONObject("records").keys().asSequence().map { it.split('|')[1] }.toHashSet()
         tracked.addAll(SyncPlaylists.referenced(SyncProtocol.selected(doc)))
+        tracked.addAll(DailySync.tracks(doc))
         val byWork=mutableMapOf<String,JSONObject>()
         db.query("SELECT t.workId,r.versionId,r.sourceWorkId,r.remoteFileId,r.relativePath,r.byteSize FROM remote_media r JOIN track_versions v ON v.id=r.versionId JOIN tracks t ON t.id=v.trackId").use { rows ->
             while(rows.moveToNext()){
@@ -43,6 +44,8 @@ internal class SyncCatalog(val versions: MutableMap<String, String>, val works: 
         val entries=doc.optJSONObject("onlineWorks") ?: return emptyMap()
         val recorded=doc.getJSONObject("records").keys().asSequence().map { it.split('|')[1] }.toHashSet()
         recorded.addAll(SyncPlaylists.referenced(SyncProtocol.selected(doc)))
+        recorded.addAll(DailySync.tracks(doc))
+        recorded.addAll(DailySync.localWorks(doc))
         val replacements=mutableMapOf<String,String>()
         fun accept(key:String,item:JSONObject) {
             val local=item.optString("localKey")
@@ -70,6 +73,7 @@ internal class SyncCatalog(val versions: MutableMap<String, String>, val works: 
             kind=="position" || (kind=="bookmark" && !values.isNull(it)) || (kind=="track" && values.optBoolean(it))
         }.map { it.split('|')[1] }.toHashSet()
         needed.addAll(SyncPlaylists.referenced(values).map { replacements[it] ?: it })
+        needed.addAll(DailySync.tracks(doc))
         val owners=works.entries.associate { it.value to it.key }
         for (canonical in descriptors.keys()) {
             val key=replacements[canonical] ?: canonical

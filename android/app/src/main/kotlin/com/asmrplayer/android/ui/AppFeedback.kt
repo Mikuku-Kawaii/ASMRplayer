@@ -18,10 +18,15 @@ import kotlinx.coroutines.delay
 internal const val NOTICE_DURATION_MS = 3000L
 
 @Composable
-internal fun LoadingRing(label: String? = null) {
-    Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), horizontalArrangement = Arrangement.Center,
+internal fun LoadingRing(label: String? = null, modifier: Modifier = Modifier, progress: Float? = null) {
+    Row(modifier.fillMaxWidth().padding(vertical = 4.dp), horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically) {
-        CircularProgressIndicator(Modifier.size(24.dp).semantics { contentDescription = "加载中" }, strokeWidth = 2.dp)
+        val ring = Modifier.size(24.dp)
+        if (progress == null) {
+            CircularProgressIndicator(ring.semantics { contentDescription = "加载中" }, strokeWidth = 2.dp)
+        } else {
+            CircularProgressIndicator(progress = { progress }, modifier = ring, strokeWidth = 2.dp)
+        }
         if (label != null) Text(label, Modifier.padding(start = 8.dp), style = MaterialTheme.typography.labelMedium)
     }
 }

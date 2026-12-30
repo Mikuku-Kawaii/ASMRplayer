@@ -28,11 +28,13 @@ export function useGridDensity() {
 }
 
 export function CardSkeletons({ online = false }: { online?: boolean }) {
-  return <div className="work-grid" role="status" aria-label="正在加载作品">
-    {Array.from({ length: 8 }, (_, i) => <div className="work-card card-skeleton" key={i} aria-hidden="true">
-      <div className="jacket-photo" />
-      <div className="jacket-body"><i /><i /><i />{!online && <i />}</div>
-    </div>)}
+  return <div role="status" aria-label="正在加载作品" data-scroll-placeholder>
+    <div className="work-grid">
+      {Array.from({ length: 8 }, (_, i) => <div className="work-card card-skeleton" key={i} aria-hidden="true">
+        <div className="jacket-photo" />
+        <div className="jacket-body"><i /><i /><i />{!online && <i />}</div>
+      </div>)}
+    </div>
   </div>;
 }
 

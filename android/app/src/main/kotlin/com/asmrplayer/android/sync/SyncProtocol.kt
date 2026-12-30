@@ -26,6 +26,33 @@ internal object SyncProtocol {
     fun samePosition(a: JSONObject, b: JSONObject) =
         a.getLong("positionMs") == b.getLong("positionMs") && a.getBoolean("completed") == b.getBoolean("completed")
     fun rows(array: JSONArray) = (0 until array.length()).map(array::getJSONObject)
+
+    // org.json compares objects by identity and serializes them in insertion
+    // order. Windows and Android can write the same object in different orders.
+    fun sameValue(a: Any?, b: Any?): Boolean = when {
+        a === b -> true
+        a == null || b == null -> false
+        a is JSONObject && b is JSONObject ->
+            a.length() == b.length() && a.keys().asSequence().all { b.has(it) && sameValue(a.get(it), b.get(it)) }
+        a is JSONArray && b is JSONArray ->
+            a.length() == b.length() && (0 until a.length()).all { sameValue(a.get(it), b.get(it)) }
+        a is Number && b is Number -> a.toString() == b.toString()
+        else -> a == b
+    }
+
+    // Group by payload, keeping the last (selected) revision for each choice.
+    // Preserve all siblings in the journal so the next edit supersedes them all.
+    fun conflictChoices(key: String, revisions: JSONArray): List<JSONObject> {
+        if (revisions.length() < 2 || key.startsWith("position|")) return emptyList()
+        val choices = mutableListOf<JSONObject>()
+        for (i in revisions.length() - 1 downTo 0) {
+            val row = revisions.getJSONObject(i)
+            val value = row.get("value")
+            if (choices.none { sameValue(it.get("value"), value) }) choices.add(row)
+        }
+        return if (choices.size > 1) choices.asReversed() else emptyList()
+    }
+
     fun wire(doc: JSONObject):JSONObject {
         val wire=JSONObject().put("schema",doc.getInt("schema"))
         val ordinary=JSONObject()
@@ -36,6 +63,7 @@ internal object SyncProtocol {
         if(library.length()>0) wire.put("libraryRecords",library)
         if(playlists.length()>0)wire.put("playlistRecords",playlists)
         doc.optJSONObject("onlineWorks")?.let { wire.put("onlineWorks",it) }
+        doc.optJSONObject("daily")?.let { wire.put("daily",it) }
         return wire.put("records",ordinary)
     }
     fun expand(doc:JSONObject):JSONObject {
@@ -54,6 +82,7 @@ internal object SyncProtocol {
     }
     fun validate(doc: JSONObject) {
         require(doc.getInt("schema") == 1) { "不支持的同步格式" }
+        if (doc.has("daily")) DailySync.validate(doc.getJSONObject("daily"))
         doc.optJSONObject("onlineWorks")?.let { works ->
             require(works.length() <= 100000 && works.keys().asSequence().all { SyncCatalog.validDescriptor(it, works.getJSONObject(it)) }) { "在线作品身份无效" }
         }
@@ -105,6 +134,7 @@ internal object SyncProtocol {
     fun merge(local: JSONObject, remote: JSONObject) {
         expand(remote)
         validate(remote)
+        remote.optJSONObject("daily")?.let { DailySync.merge(local,it) }
         remote.optJSONObject("onlineWorks")?.let { source ->
             val dest=local.optJSONObject("onlineWorks") ?: JSONObject().also { local.put("onlineWorks",it) }
             for (key in source.keys()) {
@@ -128,13 +158,39 @@ internal object SyncProtocol {
         records.keys().forEach { key -> val rows = records.getJSONArray(key); result.put(key, rows.getJSONObject(rows.length() - 1).get("value")) }
         return result
     }
-    fun edit(j: JSONObject, key: String, value: Any) {
-        val doc = j.getJSONObject("doc"); val context = vector(doc); val device = j.getString("device")
-        val records = doc.getJSONObject("records"); var clock = 0L
-        records.keys().forEach { k -> rows(records.getJSONArray(k)).forEach { clock = maxOf(clock, it.getLong("clock")) } }
-        val r = JSONObject().put("device", device).put("seq", context.optLong(device) + 1).put("clock", clock + 1).put("context", context).put("value", value)
-        records.put(key, JSONArray().put(r))
+    fun edit(j: JSONObject, key: String, value: Any) = editBatch(j, listOf(key to value))
+
+    // Read the complete journal after local capture, independent of the UI's
+    // visible rows. Apply all new revisions together in the same transaction.
+    fun mergeAllConflicts(j: JSONObject) {
+        mergeConflicts(j, true)
     }
+
+    fun mergeConflicts(j: JSONObject, resolveChoices: Boolean): Boolean {
+        val records = j.getJSONObject("doc").getJSONObject("records")
+        val changes = mutableListOf<Pair<String, Any>>()
+        val ids = records.keys().asSequence()
+            .filter { it.startsWith("playlist|") || it.startsWith("worklist|") }
+            .mapTo(hashSetOf()) { it.substringAfterLast('|') }
+        for (key in records.keys()) {
+            val choices = conflictChoices(key, records.getJSONArray(key))
+            if (choices.isEmpty()) continue
+            val live = choices.asReversed().mapNotNull { it.optJSONObject("value") }
+            when {
+                key.startsWith("playlist|") || key.startsWith("worklist|") -> {
+                    val compatible = if (live.size == choices.size) SyncPlaylists.compatibleList(live) else null
+                    if (compatible != null) SyncPlaylists.mergeLists(key, listOf(compatible), ids, changes)
+                    else if (resolveChoices) SyncPlaylists.mergeLists(key, live, ids, changes)
+                }
+                !resolveChoices -> continue
+                key.startsWith("bookmark|") -> changes.add(key to live.first())
+                else -> changes.add(key to true)
+            }
+        }
+        editBatch(j, changes)
+        return changes.isNotEmpty()
+    }
+
     fun capture(j: JSONObject, current: JSONObject, targets: Set<String>) {
         val baseline = j.getJSONObject("baseline")
         val changes = mutableListOf<Pair<String, Any>>()
@@ -148,13 +204,16 @@ internal object SyncProtocol {
                             .getLong("updatedMs") >= v.getLong("updatedMs")) return@forEach
                 }
             }
-            if (baseline.opt(key)?.toString() != v.toString() && (baseline.has(key) || v != false)) changes.add(key to v)
+            if (!sameValue(baseline.opt(key), v) && (baseline.has(key) || v != false)) changes.add(key to v)
         }
         baseline.keys().forEach { key -> if (!current.has(key) && (key.startsWith("worklist|") || key.startsWith("playlist|") || (key.startsWith("bookmark|") && key.split('|')[1] in targets))) changes.add(key to JSONObject.NULL) }
-        if (changes.isEmpty()) {
-            j.put("baseline", current)
-            return
-        }
+        editBatch(j, changes)
+        j.put("baseline", current)
+    }
+
+    // Compute the initial vector and clock only once, even for thousands of edits.
+    private fun editBatch(j: JSONObject, changes: List<Pair<String, Any>>) {
+        if (changes.isEmpty()) return
         val doc = j.getJSONObject("doc"); val context = vector(doc); val device = j.getString("device"); val records = doc.getJSONObject("records"); var clock = 0L
         records.keys().forEach { key -> rows(records.getJSONArray(key)).forEach { clock = maxOf(clock, it.getLong("clock")) } }
         changes.forEach { (key, value) ->
@@ -165,6 +224,5 @@ internal object SyncProtocol {
             records.put(key, JSONArray().put(JSONObject().put("device", device).put("seq", seq).put("clock", clock).put("context", prior).put("value", value)))
             context.put(device, seq)
         }
-        j.put("baseline", current)
     }
 }

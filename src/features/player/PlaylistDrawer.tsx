@@ -1,11 +1,14 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ListMusic, Plus, X } from "lucide-react";
+import { useSavedState } from "../../app/usePagePreferences";
 import { ContentDialog, dialogAutofocus } from "../../components/ContentDialog";
 import { ErrorNotice } from "../../components/ErrorNotice";
 import { Toast } from "../../components/Toast";
 import { callCommand, formatDurationMs, normalizeAppError, type PlaybackSnapshot } from "../../lib/api";
 import { markPlaylistUsed, playlistCommand, recentPlaylists, watchPlaylists, type Playlist, type PlaylistTrack } from "./playlists";
 
+import { DailyDetail, DailyEntry, useDailyOptions } from "./DailyDetail";
+import { dailyId } from "./daily";
 import { PlaylistBrowser, PlaylistDetail } from "./PlaylistView";
 
 interface Choice { id: string; title: string; detail?: string; coverRef?: string | null }
@@ -58,7 +61,9 @@ function LibraryMemberPicker({group,busy,error,onClose,onAdd}:{group:Playlist;bu
 type Selection = { works: boolean; id: string | null };
 type PlaylistProps = {
   onSnapshotChange: (value: PlaybackSnapshot) => void;
-  onOpenWork?: (id: string) => void;
+  onOpenWork?: (id: string, online?: boolean) => void;
+  onSettings?: () => void;
+  onLibrary?: () => void;
   currentVersionId?: string | null;
   currentWorkId?: string | null;
   playing?: boolean;
@@ -68,10 +73,16 @@ type PlaylistProps = {
   playbackState?: PlaybackSnapshot["state"];
 };
 
-export const Playlists = memo(function Playlists({ onSnapshotChange, onOpenWork, ...playback }: PlaylistProps) {
+export const Playlists = memo(function Playlists({ onSnapshotChange, onOpenWork, onSettings, onLibrary, ...playback }: PlaylistProps) {
+  const options = useDailyOptions();
+  const [dailySize, setDailySize] = useState<number>();
+  const [showDaily, setShowDaily] = useState(false);
   const [groups, setGroups] = useState<Playlist[]>([]);
   const [ready, setReady] = useState(false);
-  const [selection, setSelection] = useState<Selection | null>(null);
+  // Restore the browser independently of the picker's recently used destinations.
+  const [selection, setSelection] = useSavedState<Selection | null>("playlist-selection", null,
+    value => !!value && typeof value === "object" && "works" in value && typeof value.works === "boolean"
+      && "id" in value && (value.id === null || typeof value.id === "string"));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -101,7 +112,7 @@ export const Playlists = memo(function Playlists({ onSnapshotChange, onOpenWork,
     } catch (e) {
       if (token === epoch.current) setError(normalizeAppError(e).message);
     }
-  }, []);
+  }, [setSelection]);
   useEffect(() => {
     void reload();
     return watchPlaylists(() => {
@@ -111,6 +122,9 @@ export const Playlists = memo(function Playlists({ onSnapshotChange, onOpenWork,
   }, [reload]);
 
   const works = selection?.works ?? false;
+  const enabled = !!options?.enabled;
+  const inDaily = enabled && works && showDaily;
+  useEffect(() => { if (!enabled) setShowDaily(false); }, [enabled]);
   const label = works ? "作品集" : "音轨歌单";
   const lists = useMemo(() => groups.filter(g => (g.workItems != null) === works), [groups, works]);
   const group = lists.find(g => g.id === selection?.id) ?? lists[0];
@@ -123,14 +137,15 @@ export const Playlists = memo(function Playlists({ onSnapshotChange, onOpenWork,
 
   // A refresh from another window can remove the selected list. Never retarget an open editor.
   useEffect(() => {
-    if (selection && selection.id !== (group?.id ?? null)) {
+    if (ready && selection && selection.id !== (group?.id ?? null)) {
       setSelection({ works, id: group?.id ?? null });
       setEditing(false);
       if (dialog !== "create") setDialog(null);
     }
-  }, [selection, group?.id, works, dialog]);
+  }, [ready, selection, group?.id, works, dialog, setSelection]);
 
   function open(id: string | null, nextWorks = works) {
+    setShowDaily(false);
     setSelection({ id, works: nextWorks });
     setEditing(false);
     setDialog(null);
@@ -177,16 +192,24 @@ export const Playlists = memo(function Playlists({ onSnapshotChange, onOpenWork,
   }
 
   return <section className="playlists-page" aria-label="我的歌单" aria-busy={busy}>
-    <PlaylistBrowser lists={lists} playedId={playedId} selected={group?.id} works={works} counts={[workCount, groups.length - workCount]}
+    <PlaylistBrowser lists={lists} playedId={playedId} selected={inDaily ? dailyId : group?.id} works={selection?.works}
+      counts={[workCount + Number(enabled), groups.length - workCount]}
+      first={works && enabled && <DailyEntry selected={inDaily} count={dailySize}
+        open={() => {setShowDaily(true); setEditing(false); setError("");}}/>}
       {...playback} busy={busy} ready={ready} create={() => show("create")} open={open}
       play={id => void run("play", { id })} switchType={next => {
-        if (next !== works) open(groups.find(g => (g.workItems != null) === next)?.id ?? null, next);
+        if (next !== selection?.works) {
+          open(groups.find(g => (g.workItems != null) === next)?.id ?? null, next);
+          if (next && enabled) setShowDaily(true);
+        }
       }}/>
-    <div className="pl-content">
+    <div className="pl-content" data-page-content={ready}>
       {!dialog && error && <ErrorNotice message={error}>
         {!ready && <button className="btn btn-secondary" onClick={() => { setError(""); void reload(); }}>重试</button>}
       </ErrorNotice>}
       {!ready ? !error && <p className="pl-placeholder" role="status">正在读取歌单…</p>
+        : inDaily ? <DailyDetail onSnapshot={onSnapshotChange} onSize={setDailySize} onSettings={onSettings}
+          onLibrary={onLibrary} onOpen={onOpenWork}/>
         : !group ? <div key={label} className="pl-placeholder">
           <span className="pl-cover pl-stack" aria-hidden="true"><ListMusic /></span>
           <h3>还没有{label}</h3>

@@ -47,8 +47,9 @@ internal interface SyncProvider {
 
     fun accessToken(): String
 
-    fun exchangeSyncData(token:String, device:String, merged:JSONObject) {
+    fun exchangeSyncData(token:String, device:String, merged:JSONObject, prepare: (JSONObject) -> Unit = {}) {
         val own=downloadSyncData(token,device,merged)
+        prepare(merged)
         uploadSyncData(token,device,merged,own)
     }
     fun authorizationRequest(): AuthorizationRequest? = null
@@ -56,6 +57,9 @@ internal interface SyncProvider {
     fun downloadSyncData(token: String, device: String, merged: JSONObject): String?
 
     fun uploadSyncData(token: String, device: String, merged: JSONObject, own: String?)
+
+    // Remove only this installation's own copy. Never edit a peer's history.
+    fun deleteDeviceFile(token: String, device: String)
 }
 
 internal abstract class OAuthSyncProvider(context: Context, private val profile: OAuthProfile) :
@@ -78,6 +82,9 @@ private const val GRAPH = "https://graph.microsoft.com/v1.0/me/drive/special/app
 private const val DESCRIPTION = "ASMR Player sync v1"
 
 internal fun filename(device: String) = "asmr-sync-v1-$device.json"
+
+internal fun deviceFileForDeletion(device: String): String =
+    filename(device).also { require(snapshot.matches(it)) { "无效的本机设备 ID" } }
 
 internal val snapshot =
     Regex(
@@ -120,7 +127,8 @@ internal object StorageHttp : StorageTransport {
                 conn.outputStream.use { it.write(bytes) }
             }
             val status = conn.responseCode
-            check(status in 200..299) { "同步存储返回 HTTP $status" }
+            check(if (method == "DELETE") status == 204 else status in 200..299) { "同步存储返回 HTTP $status" }
+            if (status == 204) return ""
             val output = ByteArrayOutputStream()
             conn.inputStream.use { input ->
                 val buf = ByteArray(8192)
@@ -174,8 +182,7 @@ internal class GitHubGistProvider(
     override fun accessToken() =
         GitHubAuthorization.access(cipher.decrypt(requireNotNull(prefs.getString("token", null)) { "请先绑定 GitHub" }, GISTS), ::save)
 
-    override fun downloadSyncData(token: String, device: String, merged: JSONObject): String? {
-        var own: String? = null
+    private fun forEachSyncGist(token: String, visit: (String, JSONObject) -> Unit) {
         var page = 1
         do {
             val items = JSONArray(http.request("$GISTS?per_page=100&page=$page", token))
@@ -188,23 +195,50 @@ internal class GitHubGistProvider(
                 val detail = JSONObject(http.request("$GISTS/$id", token))
                 if (detail.getBoolean("public") || detail.optString("description") != DESCRIPTION)
                     continue
-                val files = detail.getJSONObject("files")
-                for (name in files.keys()) {
-                    if (!snapshot.matches(name)) continue
-                    val file = files.getJSONObject(name)
-                    val content =
-                        if (file.optBoolean("truncated")) {
-                            val raw = URL(file.getString("raw_url"))
-                            require(raw.host == "gist.githubusercontent.com" && raw.port == -1)
-                            http.request(raw.toString(), limit = SyncProtocol.LIMIT)
-                        } else file.getString("content")
-                    require(content.toByteArray().size <= SyncProtocol.LIMIT)
-                    SyncProtocol.merge(merged, JSONObject(content))
-                    if (name == filename(device)) own = id
-                }
+                visit(id, detail)
             }
             page++
         } while (items.length() == 100)
+    }
+
+    override fun deleteDeviceFile(token: String, device: String) {
+        val name = deviceFileForDeletion(device)
+        // Finish paging before removing any Gists to avoid skipping entries.
+        val matches = mutableMapOf<String, Boolean>()
+        forEachSyncGist(token) { id, detail ->
+            val files = detail.getJSONObject("files")
+            if (files.has(name)) {
+                check(!detail.optBoolean("truncated"))
+                matches[id] = files.length() == 1
+            }
+        }
+        for ((id, soleFile) in matches) {
+            if (soleFile) http.request("$GISTS/$id", token, "DELETE")
+            else {
+                val change = JSONObject().put("files", JSONObject().put(name, JSONObject.NULL))
+                http.request("$GISTS/$id", token, "PATCH", change.toString())
+            }
+        }
+    }
+
+    override fun downloadSyncData(token: String, device: String, merged: JSONObject): String? {
+        var own: String? = null
+        forEachSyncGist(token) { id, detail ->
+            val files = detail.getJSONObject("files")
+            for (name in files.keys()) {
+                if (!snapshot.matches(name)) continue
+                val file = files.getJSONObject(name)
+                val content =
+                    if (file.optBoolean("truncated")) {
+                        val raw = URL(file.getString("raw_url"))
+                        require(raw.host == "gist.githubusercontent.com" && raw.port == -1)
+                        http.request(raw.toString(), limit = SyncProtocol.LIMIT)
+                    } else file.getString("content")
+                require(content.toByteArray().size <= SyncProtocol.LIMIT)
+                SyncProtocol.merge(merged, JSONObject(content))
+                if (name == filename(device)) own = id
+            }
+        }
         return own
     }
 
@@ -232,7 +266,7 @@ internal class OneDriveProvider(
     context: Context,
     private val http: StorageTransport = StorageHttp,
 ) : OAuthSyncProvider(context, StorageOAuth.oneDrive) {
-    override fun downloadSyncData(token: String, device: String, merged: JSONObject): String? {
+    private fun forEachSyncFile(token: String, visit: (JSONObject) -> Unit) {
         http.request(GRAPH, token)
         var page: String? = "$GRAPH/children"
         while (page != null) {
@@ -242,15 +276,28 @@ internal class OneDriveProvider(
             val files = data.getJSONArray("value")
             for (i in 0 until files.length()) {
                 val file = files.getJSONObject(i)
-                if (!snapshot.matches(file.getString("name")) || !file.has("file")) continue
-                val raw =
-                    http.request(
-                        file.getString("@microsoft.graph.downloadUrl"),
-                        limit = SyncProtocol.LIMIT,
-                    )
-                SyncProtocol.merge(merged, JSONObject(raw))
+                if (snapshot.matches(file.getString("name")) && file.has("file")) visit(file)
             }
             page = data.optString("@odata.nextLink").takeIf { it.isNotEmpty() }
+        }
+    }
+
+    override fun deleteDeviceFile(token: String, device: String) {
+        val name = deviceFileForDeletion(device)
+        var itemId: String? = null
+        forEachSyncFile(token) { file ->
+            if (file.getString("name") == name) {
+                check(!file.has("folder") && !file.has("remoteItem") && itemId == null)
+                itemId = file.getString("id").also { require(it.matches(Regex("[a-zA-Z0-9!_-]+"))) }
+            }
+        }
+        itemId?.let { http.request("https://graph.microsoft.com/v1.0/me/drive/items/$it", token, "DELETE") }
+    }
+
+    override fun downloadSyncData(token: String, device: String, merged: JSONObject): String? {
+        forEachSyncFile(token) { file ->
+            val raw = http.request(file.getString("@microsoft.graph.downloadUrl"), limit = SyncProtocol.LIMIT)
+            SyncProtocol.merge(merged, JSONObject(raw))
         }
         return null
     }

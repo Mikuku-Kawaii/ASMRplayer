@@ -65,9 +65,10 @@ internal fun QueueGroupsPage(state: PlayerScreenState, model: PlayerViewModel, b
     val data by model.queueGroups.state.collectAsStateWithLifecycle()
     var creating by rememberSaveable { mutableStateOf(false) }
     var category by rememberSaveable { mutableStateOf<Boolean?>(null) }
-    val counts = remember(data.groups) {
+    val dailyOptions by model.daily.options.collectAsStateWithLifecycle()
+    val counts = remember(data.groups,dailyOptions.enabled) {
         val works = data.groups.count { it.isWorks }
-        works to (data.groups.size - works)
+        (works + if (dailyOptions.enabled) 1 else 0) to (data.groups.size - works)
     }
     val works = category ?: (counts.second == 0 && counts.first > 0)
     val motion = LocalUiMotion.current
@@ -123,7 +124,10 @@ internal fun QueueGroupsPage(state: PlayerScreenState, model: PlayerViewModel, b
                     }
                     if (data.error != null) item(span = { GridItemSpan(maxLineSpan) }) { GroupFeedback(data) }
                     if (!data.ready && data.error == null) item(span = { GridItemSpan(maxLineSpan) }) { LoadingRing() }
-                    if (data.ready && groups.isEmpty() && !creating) item(span = { GridItemSpan(maxLineSpan) }) {
+                    if (works && dailyOptions.enabled) item(key = "daily", contentType = "daily") {
+                        DailyTile(entrance) { open("daily") }
+                    }
+                    if (data.ready && groups.isEmpty() && !(works && dailyOptions.enabled) && !creating) item(span = { GridItemSpan(maxLineSpan) }) {
                         Box(entrance) {
                             EmptyContent("还没有$label", if (works) "点击右上角加号新建作品集，或从音频库和发现添加整部作品。"
                                 else "点击右上角加号新建歌单，或从作品详情挑选音轨。", Glyph.Queue)

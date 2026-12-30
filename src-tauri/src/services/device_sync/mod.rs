@@ -1,5 +1,7 @@
 pub mod automatic;
 mod catalog;
+mod conflicts;
+pub use conflicts::{ConflictDecision, ConflictMode};
 mod insights;
 mod playlist_sync;
 pub(crate) mod codec;
@@ -26,6 +28,12 @@ pub(super) fn fail(s: impl Into<String>) -> AppError {
     AppError::new(ErrorCode::InvalidInput, s.into())
 }
 
+enum Resolution<'a> {
+    One(&'a str, &'a str, u64),
+    All,
+    Sync(bool, &'a std::cell::Cell<bool>),
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {
@@ -40,6 +48,8 @@ pub struct Status {
     pub records: usize,
     pub pending: usize,
     pub conflicts: Vec<Value>,
+    pub conflict_mode: ConflictMode,
+    pub conflict_prompt: Option<String>,
     pub last_sync: Option<String>,
     pub metadata_pending: usize,
     pub metadata_error: Option<String>,
@@ -56,6 +66,8 @@ pub struct SyncService {
     github_cancel: Arc<std::sync::atomic::AtomicBool>,
     auto_attempt: Arc<std::sync::atomic::AtomicI64>,
     changes: Arc<automatic::Schedule>,
+    supabase_watch: Arc<Mutex<Option<Arc<providers::supabase::Watch>>>>,
+    metadata_job: Arc<Mutex<source_enrichment::MetadataJob>>,
     source:crate::providers::AsmrOneProvider,
 }
 impl SyncService {
@@ -92,6 +104,8 @@ impl SyncService {
             github_cancel: Default::default(),
             auto_attempt: Default::default(),
             changes: Default::default(),
+            supabase_watch: Default::default(),
+            metadata_job: Default::default(),
         }
     }
     pub fn attach_app_handle(&self, app: tauri::AppHandle) {
@@ -125,7 +139,8 @@ impl SyncService {
             .ok_or_else(|| fail("同步或授权正在进行"))?;
         self.db
             .set_setting("device_sync_provider", &codec::to_string(&id)?)?;
-        self.changes.reset(self.auto_policy(id)?.periodic);
+        self.supabase_watch.lock().take();
+        self.changes.reset(self.auto_policy(id)?);
         self.auto_attempt
             .store(chrono::Utc::now().timestamp(), Ordering::Relaxed);
         self.status()
@@ -152,6 +167,7 @@ impl SyncService {
             .try_lock()
             .ok_or_else(|| fail("同步或授权正在进行"))?;
         let id = self.check_selected(expected)?;
+        self.supabase_watch.lock().take();
         if id == ProviderId::Github && input["device"].as_bool() == Some(true) {
             let pending = self
                 .github_challenge
@@ -184,7 +200,7 @@ impl SyncService {
             self.db
                 .set_setting(&id.setting("device_sync_auto"), &codec::to_string(&policy)?)?;
         }
-        self.changes.reset(self.auto_policy(id)?.periodic);
+        self.changes.reset(self.auto_policy(id)?);
         self.status()
     }
     pub fn logout(&self, expected: Option<ProviderId>) -> AppResult<Status> {
@@ -194,7 +210,9 @@ impl SyncService {
             .ok_or_else(|| fail("同步或授权正在进行"))?;
         let id = self.check_selected(expected)?;
         id.provider().logout(&self.entry(id)?)?;
-        self.changes.reset(false);
+        self.clear_conflict_choice(id)?;
+        self.supabase_watch.lock().take();
+        self.changes.reset(automatic::AutoPolicy::default());
         self.db.set_setting(&id.setting("device_sync_resume"),"null")?;
         self.status()
     }
@@ -205,7 +223,7 @@ impl SyncService {
         if let Some(value) = summary.as_ref() { return Ok(value.clone()); }
         let j = self.db.with_conn(|c| catalog::read_journal(c))?;
         let mut conflicting = j.doc.records.iter()
-            .filter(|(key, r)| r.len() > 1 && !key.starts_with("position|"))
+            .filter_map(|(key, rows)| protocol::conflict_choices(key, rows).map(|choices| (key, choices)))
             .peekable();
         let names: std::collections::BTreeMap<String, String> = if conflicting.peek().is_some() {
             self.db.get_setting("device_sync_names")?
@@ -227,6 +245,7 @@ impl SyncService {
             .unwrap_or(0);
         let id = self.selected()?;
         let (configured, connected) = id.provider().get_status(&self.entry(id)?)?;
+        let handling = self.conflict_handling(id)?;
         Ok(Status {
             details: self.db.get_setting(&id.setting("device_sync_details"))?.and_then(|s|serde_json::from_str(&s).ok()).unwrap_or(json!({"summary":[],"pendingItems":[]})),
             resume: if connected { self.resume_candidate(Some(id), None)? } else { None },
@@ -238,6 +257,8 @@ impl SyncService {
             auto_error: self.db.get_setting(&id.setting("device_sync_auto_error"))?,
             records,
             pending,
+            conflict_mode: handling.mode,
+            conflict_prompt: if conflicts.is_empty() { None } else { handling.prompt },
             conflicts,
             last_sync: self.db.get_setting(&id.setting("device_sync_last"))?,
             metadata_pending:self.db.get_setting("device_sync_metadata_pending")?.and_then(|s|s.parse().ok()).unwrap_or(0),
@@ -247,35 +268,49 @@ impl SyncService {
     fn exchange_local(
         &self,
         incoming: Option<&Document>,
-        resolve: Option<(&str, &str, u64)>,
+        resolve: Option<Resolution<'_>>,
     ) -> AppResult<Document> {
         self.exchange_with_device(incoming, resolve).map(|(_, doc)| doc)
     }
     fn exchange_with_device(
         &self,
         incoming: Option<&Document>,
-        resolve: Option<(&str, &str, u64)>,
+        resolve: Option<Resolution<'_>>,
     ) -> AppResult<(String, Document)> {
         let _guard = self.gate.lock();
         let mut catalog = catalog::Catalog::load(&self.db)?;
         let provider=self.selected()?;
-        let doc = self.db.with_conn(|c| {
+        let (doc, daily_changed) = self.db.with_conn(|c| {
             let tx = c.transaction()?;
             let mut j = catalog::read_journal(&tx)?;
             catalog.use_verified_keys(&j.doc);
+            j.doc.daily.capture(&tx, &j.device, &catalog.versions, &catalog.works)?;
             let before = catalog.snapshot(&tx)?;
             j.capture(&before, &catalog.targets());
             for (key,rows) in &mut j.doc.records { if key.starts_with("position|") { for row in rows.iter_mut().filter(|r|r.device==j.device) { row.value["deviceName"]=json!("Windows 电脑"); } } }
             catalog.describe_likes(&tx,&mut j.doc)?;
             if let Some(doc)=incoming {j.doc.merge(doc).map_err(fail)?;}
-            if let Some((key,device,seq))=resolve {let v=j.doc.records.get(key).and_then(|v|v.iter().find(|r|r.device==device && r.seq==seq)).ok_or_else(||fail("记录已变化，请重新同步后选择"))?.value.clone();j.edit(key.into(),v);}
+            match resolve {
+                Some(Resolution::All) => j.merge_all_conflicts(),
+                Some(Resolution::Sync(automatic, changed)) => changed.set(j.merge_conflicts(automatic)),
+                Some(Resolution::One(key, device, seq)) => {
+                    let chosen = j.doc.records.get(key)
+                        .and_then(|rows| protocol::conflict_choices(key, rows))
+                        .and_then(|choices| choices.into_iter().find(|r| r.device == device && r.seq == seq))
+                        .ok_or_else(|| fail("记录已变化，请重新同步后选择"))?;
+                    j.edit(key.into(), chosen.value.clone());
+                }
+                None => {}
+            }
             j.doc.validate().map_err(fail)?;
             let selected = j.doc.selected();
             catalog.restore_likes(&tx, &j.doc, &selected)?;
             catalog.apply(&tx, &selected, &before)?;
+            let daily_changed = j.doc.daily.apply(&tx, &j.device, &catalog.versions, &catalog.works, &catalog.names)?;
             j.baseline = catalog.snapshot(&tx)?;
             let targets=catalog.targets();
-            let pending=j.doc.records.keys().filter(|k|!k.starts_with("playlist|")&&!k.starts_with("worklist|")&&!targets.contains(k.split('|').nth(1).unwrap_or(""))).count()+playlist_sync::referenced(&selected).difference(&targets).count();
+            let pending = selected.iter().filter(|(k, v)| insights::needs_match(k, v, &targets)).count()
+                + playlist_sync::referenced(&selected).difference(&targets).count();
             for (key,value) in selected.iter().filter(|(key,_)|key.starts_with("playlist|")||key.starts_with("worklist|")){if let Some(name)=value["name"].as_str(){catalog.names.insert(key.split('|').nth(1).unwrap_or("").into(),format!("歌单 · {name}"));}}
             tx.execute("INSERT INTO app_settings(key,value_json,updated_at) VALUES('device_sync_pending',?1,'') ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",[pending.to_string()])?;
             tx.execute("INSERT INTO app_settings(key,value_json,updated_at) VALUES('device_sync_names',?1,'') ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",[codec::to_string(&catalog.names)?])?;
@@ -287,17 +322,31 @@ impl SyncService {
                 tx.execute("INSERT INTO app_settings(key,value_json,updated_at) VALUES(?1,?2,'') ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",rusqlite::params![provider.setting("device_sync_details"),codec::to_string(&details)?])?;
                 tx.execute("INSERT INTO app_settings(key,value_json,updated_at) VALUES(?1,?2,'') ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",rusqlite::params![key,codec::to_string(&resume)?])?;
             }
-            catalog::save_journal(&tx,&j)?;tx.commit()?;Ok((j.device, j.doc))})?;
+            catalog::save_journal(&tx,&j)?;
+            tx.commit()?;
+            if daily_changed.reset {
+                self.db.daily_clock_epoch.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            Ok(((j.device, j.doc), daily_changed))
+        })?;
         self.journal_summary.lock().take();
-        if incoming.is_some() || resolve.is_some() {
-            if let Some(app) = self.app.lock().as_ref() {
+        if let Some(app) = self.app.lock().as_ref() {
+            if incoming.is_some() || resolve.is_some() {
                 let _ = app.emit("library:affinity", "");
+            }
+            if daily_changed.feedback || daily_changed.history {
+                let _ = app.emit("daily:synced", daily_changed.feedback);
             }
         }
         Ok(doc)
     }
     pub fn resolve(&self, key: &str, device: &str, seq: u64) -> AppResult<Status> {
-        self.exchange_local(None, Some((key, device, seq)))?;
+        self.resolve_locked(None, Resolution::One(key, device, seq))
+    }
+    fn resolve_locked(&self, expected: Option<ProviderId>, resolution: Resolution<'_>) -> AppResult<Status> {
+        let _operation = self.run_gate.try_lock().ok_or_else(|| fail("同步正在进行"))?;
+        self.check_selected(expected)?;
+        self.exchange_local(None, Some(resolution))?;
         self.db.local_change(crate::db::LocalChange::Edit);
         self.status()
     }
@@ -319,14 +368,41 @@ impl SyncService {
             .set_setting("device_sync_provider", &codec::to_string(&id)?)?;
         let provider = id.provider();
         let client = http::client()?;
-        let access = provider.access_token(&client, &self.entry(id)?)?;
+        let cached = self.supabase_watch.lock().clone().filter(|watch| {
+            id == ProviderId::Supabase && batch.is_some() && !watch.expired(chrono::Utc::now().timestamp())
+        });
+        let access = match &cached {
+            Some(watch) => watch.token(),
+            None => provider.access_token(&client, &self.entry(id)?)?,
+        };
         *self.phase.lock()="正在整理本机数据".into();
         let (device, mut merged) = self.exchange_with_device(None, None)?;
+        let mode = self.conflict_handling(id)?.mode;
+        let prepare = |doc: &mut Document| self.prepare_upload(doc, mode);
         *self.phase.lock()="正在上传与拉取".into();
-        provider.exchange_sync_data(&client, &access, &device, &mut merged)?;
+        let watch = if id == ProviderId::Supabase && self.auto_policy(id)?.periodic {
+            let watch = if let Some(prev) = cached.filter(|v| v.matches_device(&device)) {
+                match prev.changes()? {
+                    Some((next, incoming)) => {
+                        merged.merge(&incoming).map_err(fail)?;
+                        Arc::new(next)
+                    }
+                    None => prev,
+                }
+            } else {
+                Arc::new(providers::supabase::Watch::download(&access, &device, &mut merged)?)
+            };
+            prepare(&mut merged)?;
+            provider.upload_sync_data(&client, &access, &device, &merged, None)?;
+            Some(watch)
+        } else {
+            provider.exchange_sync_data(&client, &access, &device, &mut merged, &prepare)?;
+            None
+        };
         *self.phase.lock()="正在应用同步数据".into();
-        self.exchange_local(Some(&merged), None)?;
-        self.complete_source_information()?;
+        self.finish_incoming(id, &merged, mode)?;
+        *self.supabase_watch.lock() = watch;
+        self.schedule_source_information();
         self.db
             .set_setting(&id.setting("device_sync_auto_error"), "")?;
         self.db.set_setting(
@@ -337,6 +413,7 @@ impl SyncService {
         })();
         self.phase.lock().clear();
         if let Err(ref error) = result {
+            self.supabase_watch.lock().take();
             self.changes.retry(batch);
             let _ = self.db.set_setting(&id.setting("device_sync_auto_error"), &error.message);
         }

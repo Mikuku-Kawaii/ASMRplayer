@@ -162,11 +162,12 @@ interface LibraryDao {
 
 @Database(entities = [LibraryRoot::class, LibraryWork::class, LibraryTrack::class, TrackVersion::class,
     MediaSource::class, SubtitleSource::class, WorkAsset::class, SubtitlePreference::class, PlaybackPosition::class,
-    Bookmark::class, SessionRecord::class, LibraryPreference::class, RemoteMedia::class, RemoteAsset::class, DownloadTask::class, VersionPreference::class, CatalogMetadata::class, com.asmrplayer.android.sync.SyncState::class, QueueGroup::class], version = 10, exportSchema = true)
+    Bookmark::class, SessionRecord::class, LibraryPreference::class, RemoteMedia::class, RemoteAsset::class, DownloadTask::class, VersionPreference::class, CatalogMetadata::class, com.asmrplayer.android.sync.SyncState::class, QueueGroup::class, DailyListen::class, DailyDocument::class], version = 11, exportSchema = true)
 abstract class LibraryDatabase : RoomDatabase() {
     // Only local writes notify the scheduler. Remote merges use their own
     // transaction and must not start another sync.
     internal var onLocalChange: (LocalChange) -> Unit = {}
+    internal val dailyClockEpoch = java.util.concurrent.atomic.AtomicLong()
 
     internal suspend fun <T> withLocalEdit(edit: suspend () -> T): T =
         withTransaction(edit).also { onLocalChange(LocalChange.EDIT) }
@@ -174,10 +175,11 @@ abstract class LibraryDatabase : RoomDatabase() {
     abstract fun library(): LibraryDao
     abstract fun metadata(): CatalogMetadataDao
     abstract fun collections(): LibraryCollectionsDao
+    internal abstract fun daily(): DailyDao
     abstract fun queueGroups(): QueueGroupDao
     companion object {
         fun open(context: Context): LibraryDatabase = Room.databaseBuilder(context.applicationContext,
-            LibraryDatabase::class.java, "asmr-library.db").addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, com.asmrplayer.android.sync.MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10).build()
+            LibraryDatabase::class.java, "asmr-library.db").addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, com.asmrplayer.android.sync.MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11).build()
     }
 }
 

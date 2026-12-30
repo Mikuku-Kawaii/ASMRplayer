@@ -4,6 +4,15 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 internal object SyncInsights {
+    // Keep deletions in the journal for peers, without waiting for the deleted bookmark's audio.
+    private fun needsMatch(key: String, selected: JSONObject, targets: Set<String>) =
+        !selected.isNull(key) && !key.startsWith("playlist|") && !key.startsWith("worklist|") &&
+            key.substringAfter('|').substringBefore('|') !in targets
+
+    fun pendingCount(selected: JSONObject, targets: Set<String>) =
+        selected.keys().asSequence().count { needsMatch(it, selected, targets) } +
+            SyncPlaylists.referenced(selected).count { it !in targets }
+
     private val kinds = linkedMapOf("library" to "音频库作品", "work" to "喜欢作品", "track" to "收藏音轨",
         "position" to "收听进度", "bookmark" to "时间标记", "playlist" to "音轨歌单", "worklist" to "作品集")
     private fun normalized(value: Any?): String = when(value) {
@@ -18,7 +27,7 @@ internal object SyncInsights {
         val records = doc.getJSONObject("records")
         val keys = selected.keys().asSequence().toList()
         val targets = catalog.targets
-        fun pending(key: String) = !key.startsWith("playlist|") && !key.startsWith("worklist|") && key.split('|')[1] !in targets
+        fun pending(key: String) = needsMatch(key, selected, targets)
         val summary = JSONArray()
         for ((kind,label) in kinds) {
             val rows = keys.filter { it.startsWith("$kind|") }
@@ -34,7 +43,7 @@ internal object SyncInsights {
                 work.optJSONObject("tracks")?.optJSONObject(target)?.let { "${work.optString("title")} · ${it.optString("path")}" }
             }.firstOrNull() ?: "尚未匹配的本地内容"
         val pendingItems=JSONArray()
-        keys.filter(::pending).take(50).forEach { key -> pendingItems.put(JSONObject().put("key",key).put("label",label(key.split('|')[1]))
+        keys.asSequence().filter(::pending).take(50).forEach { key -> pendingItems.put(JSONObject().put("key",key).put("label",label(key.split('|')[1]))
             .put("kind",key.substringBefore('|')).put("reason","未找到相同音源，请导入原文件或补全在线作品")) }
         val resume = keys.asSequence().filter { it.startsWith("position|") }
             .maxWithOrNull(compareBy<String> { selected.getJSONObject(it).getLong("updatedMs") }.thenBy { it })

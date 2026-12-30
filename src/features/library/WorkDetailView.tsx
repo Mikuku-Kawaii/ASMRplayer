@@ -77,6 +77,17 @@ export function WorkDetailView(props: WorkDetailViewProps) {
   return <WorkDetailLoader key={`${props.online ? "online" : "local"}:${props.workId}`} {...props} />;
 }
 
+function DetailOrigin({ sourceLabel, onBack }: Pick<WorkDetailViewProps, "sourceLabel" | "onBack">) {
+  return <>
+    <button type="button" className="btn btn-ghost btn-sm detail-back" onClick={onBack}
+      aria-label={sourceLabel ? "返回" + sourceLabel : "返回"}>
+      <ArrowLeft size={16} aria-hidden="true" />
+      <span>{sourceLabel || "返回"}</span>
+    </button>
+    <span className="detail-origin" aria-current="page"><ChevronRight size={13} aria-hidden="true" />作品详情</span>
+  </>;
+}
+
 function WorkDetailLoader(props: WorkDetailViewProps) {
   const [detail, setDetail] = useState<WorkDetailDto | null>(null);
   const [filePreferences, setFilePreferences] = useState(defaultFilePreferences);
@@ -99,10 +110,9 @@ function WorkDetailLoader(props: WorkDetailViewProps) {
   if (detail) return <WorkDetailContent {...props} workId={detail.id} initialDetail={detail} filePreferences={filePreferences} />;
   return <div className="page-container" aria-busy={!error}>
     <div className="detail-top-bar">
-      <button type="button" className="btn btn-ghost btn-sm" onClick={onBack}><ArrowLeft size={16} />返回</button>
+      <DetailOrigin sourceLabel={props.sourceLabel} onBack={onBack} />
     </div>
     <div className="empty-state-box">
-      <h2>作品详情</h2>
       {error ? <>
         <p>作品详情加载失败</p>
         <ErrorNotice message={[error.message, error.hint].filter(Boolean).join(" ")} />
@@ -125,7 +135,7 @@ const WorkDetailContent: React.FC<WorkDetailViewProps & { initialDetail: WorkDet
   onSearchKeyword,
   onError,
 }) => {
-  const [detail, setDetail] = useState<WorkDetailDto | null>(initialDetail);
+  const [detail, setDetail] = useState<WorkDetailDto>(initialDetail);
   const [loading, setLoading] = useState(false);
   const [selectedGroupPath, setSelectedGroupPath] = useState(() => preferredDirectory(initialDetail.directoryGroups, filePreferences, resumeDirectory(initialDetail.tracks, initialDetail.lastVersionId)));
   const explicitDirectory = useRef(false);
@@ -545,19 +555,6 @@ const WorkDetailContent: React.FC<WorkDetailViewProps & { initialDetail: WorkDet
     }
   }, [detail]);
 
-  if (loading || !detail) {
-    return (
-      <div className="page-container">
-        <div className="detail-top-bar">
-          <button type="button" className="btn btn-ghost btn-sm" onClick={onBack}>
-            <ArrowLeft size={16} />
-            <span>返回</span>
-          </button>
-        </div>
-      </div>
-    );
-  }
-
   const activeGroup = detail.directoryGroups.find(
     (g) => g.groupPath === selectedGroupPath
   );
@@ -595,15 +592,9 @@ const WorkDetailContent: React.FC<WorkDetailViewProps & { initialDetail: WorkDet
     }))
   );
 
-  return (
-    <div className="page-container work-detail-page">
+  const topBar = (
       <div className="detail-top-bar">
-        <button type="button" className="btn btn-ghost btn-sm detail-back" onClick={onBack}
-          aria-label={sourceLabel ? "返回" + sourceLabel : "返回"}>
-          <ArrowLeft size={16} aria-hidden="true" />
-          <span>{sourceLabel || "返回"}</span>
-        </button>
-        <span className="detail-origin" aria-current="page"><ChevronRight size={13} aria-hidden="true" />作品详情</span>
+        <DetailOrigin sourceLabel={sourceLabel} onBack={onBack} />
         <div ref={management} className="detail-management" onKeyDown={event => {
           if (event.key === "Escape" && manageOpen) {
             event.preventDefault(); event.stopPropagation(); closeManagement();
@@ -671,7 +662,10 @@ const WorkDetailContent: React.FC<WorkDetailViewProps & { initialDetail: WorkDet
           </div>}
         </div>
       </div>
+  );
 
+  const content = (
+    <div className="page-container" data-page-content aria-busy={loading}>
       {(fetchingSubs || subtitleNotice) && <div role="status" className="settings-field-hint">
         {fetchingSubs ? "正在匹配本地字幕并查询多个字幕来源…" : subtitleNotice}
       </div>}
@@ -1096,4 +1090,5 @@ const WorkDetailContent: React.FC<WorkDetailViewProps & { initialDetail: WorkDet
       />
     </div>
   );
+  return <div className="page-container work-detail-page">{topBar}{content}</div>;
 };

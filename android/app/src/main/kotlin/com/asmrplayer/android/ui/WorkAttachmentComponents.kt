@@ -151,9 +151,9 @@ internal fun AttachmentDownloadIcon(title: String, task: DownloadTask?, busy: Bo
     MotionIconButton(download, Modifier.size(48.dp).semantics { contentDescription = label },
         enabled = !busy && !running) {
         if (state == "DOWNLOADING") {
-            val total = task.totalBytes ?: 0L
-            if (total > 0) CircularProgressIndicator(
-                progress = { (task.downloadedBytes.toFloat() / total).coerceIn(0f, 1f) },
+            val progress = task.activeDownloadProgress
+            if (progress != null) CircularProgressIndicator(
+                progress = { progress },
                 modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
             else CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
         } else {

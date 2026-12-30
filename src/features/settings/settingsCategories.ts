@@ -1,10 +1,11 @@
-import { AppWindow, AudioLines, Download, FolderOpen, Globe, HardDrive, Keyboard, Languages, Mic, Palette, RefreshCw, ShieldCheck, Wrench } from "lucide-react";
+import { Sparkles, AppWindow, AudioLines, Download, FolderOpen, Globe, HardDrive, Keyboard, Languages, Mic, Palette, RefreshCw, ShieldCheck, Wrench } from "lucide-react";
 
 export const settingsSections = [
   { id: "appearance", members: ["appearance"], title: "外观与窗口", group: "界面与操作", icon: Palette, note: "自动保存" },
   { id: "desktop", members: ["desktop-island", "desktop-lyrics", "external-lyrics"], title: "桌面显示", group: "界面与操作", icon: AppWindow },
   { id: "shortcuts", members: ["shortcuts"], title: "快捷键", group: "界面与操作", icon: Keyboard },
   { id: "playback", members: ["file-preferences", "audio-engine"], title: "播放偏好", group: "收听与字幕", icon: AudioLines, note: "自动保存" },
+  { id: "daily", members: ["daily"], title: "每日推荐", group: "收听与字幕", icon: Sparkles, note: "自动保存" },
   { id: "recognition", members: ["recognition"], title: "字幕识别", group: "收听与字幕", icon: Mic },
   { id: "translation", members: ["translation"], title: "字幕翻译", group: "收听与字幕", icon: Languages },
   { id: "library", members: ["storage-library"], title: "音频库", group: "媒体与连接", icon: FolderOpen },

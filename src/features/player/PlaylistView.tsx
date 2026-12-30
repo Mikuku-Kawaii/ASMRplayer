@@ -9,7 +9,7 @@ import { requestPlaylist, type CollectionCard, type Playlist, type PlaylistTrack
 type Playback = { currentVersionId?: string | null; currentWorkId?: string | null; playing?: boolean };
 type Item = CollectionCard | PlaylistTrack;
 
-function Cover({ src, stacked = false }: { src?: string | null; stacked?: boolean }) {
+export function Cover({ src, stacked = false }: { src?: string | null; stacked?: boolean }) {
   const [failed, setFailed] = useState<string>();
   return <span className={stacked ? "pl-cover pl-stack" : "pl-cover"} aria-hidden="true">
     {src && failed !== src
@@ -37,7 +37,7 @@ function workProgress(work: CollectionCard) {
 }
 
 interface MenuItem { title: string; icon: ReactNode; action: () => void; disabled?: boolean; danger?: boolean }
-function More({ title, items, disabled }: { title: string; items: MenuItem[]; disabled: boolean }) {
+export function More({ title, items, disabled }: { title: string; items: MenuItem[]; disabled: boolean }) {
   const [anchor, setAnchor] = useState<HTMLButtonElement | null>(null);
   return <>
     <button type="button" aria-label={title} title={title} disabled={disabled} aria-haspopup="menu" aria-expanded={!!anchor}
@@ -51,16 +51,16 @@ function More({ title, items, disabled }: { title: string; items: MenuItem[]; di
 }
 
 type BrowserProps = Playback & {
-  lists: Playlist[]; playedId?: string; queue?: PlaybackSnapshot["queue"]; selected?: string; works: boolean; counts: [number, number]; busy: boolean;
+  first?: ReactNode; lists: Playlist[]; playedId?: string; queue?: PlaybackSnapshot["queue"]; selected?: string; works: boolean | undefined; counts: [number, number]; busy: boolean;
   ready: boolean; create: () => void; open: (id: string) => void; play: (id: string) => void;
   switchType: (works: boolean) => void;
 };
 
-export function PlaylistBrowser({ lists, selected, works, counts, busy, ready, create, open, play, switchType,
+export function PlaylistBrowser({ first, lists, selected, works, counts, busy, ready, create, open, play, switchType,
   currentWorkId, currentVersionId, playing, playedId, queue }: BrowserProps) {
   const label = works ? "作品集" : "音轨歌单";
   const list = useRef<HTMLDivElement>(null);
-  useListMotion(list, lists, works);
+  useListMotion(list, lists, !ready ? "loading" : works && first ? "daily" : !!works);
   const matches = playing ? lists.filter(group => works
     ? currentWorkId && group.workItems?.some(w => w.id === currentWorkId)
     : currentVersionId && group.versionIds.includes(currentVersionId)) : [];
@@ -86,6 +86,7 @@ export function PlaylistBrowser({ lists, selected, works, counts, busy, ready, c
         </button>)}
     </div>
     <div className="pl-lists" ref={list} key={label}>
+      {first}
       {lists.map(group => {
         return <div className="pl-entry" key={group.id}>
           <button type="button" className="pl-open" aria-current={selected === group.id} aria-label={`打开${label} ${group.name}`}

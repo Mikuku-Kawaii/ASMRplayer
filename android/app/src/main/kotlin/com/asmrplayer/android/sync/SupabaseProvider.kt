@@ -21,6 +21,10 @@ internal class SupabaseProvider(context: Context) : SyncProvider {
     private val prefs = app.getSharedPreferences("supabase-sync",Context.MODE_PRIVATE)
     private val cipher = TokenCipher("asmr-supabase-refresh-v1")
     private val main = Handler(Looper.getMainLooper())
+    // Access credentials and peer timestamps live only for this process.
+    class Watch(val token: String, val device: String, val versions: Map<String, String>) {
+        fun valid() = JSONObject(token).optLong("expiresAt") > System.currentTimeMillis() / 1000L + 60
+    }
 
     private class Reply(private val result: ArrayBlockingQueue<String>) {
         @JavascriptInterface fun finish(json: String) { result.offer(json) }
@@ -87,18 +91,51 @@ internal class SupabaseProvider(context: Context) : SyncProvider {
         return save(request(JSONObject().put("action","refresh").put("refreshToken",cipher.decrypt(encrypted,"supabase"))))
     }
     override fun downloadSyncData(token:String,device:String,merged:JSONObject):String? {
+        download(token, device, merged)
+        return null
+    }
+
+    fun download(token: String, device: String, merged: JSONObject): Watch {
         var cursor=""
+        val versions = mutableMapOf<String, String>()
         while(true) {
             val row=request(JSONObject().put("action","select").put("session",JSONObject(token)).put("after",cursor))
-            if(row.length()==0) return null
+            if(row.length()==0) return Watch(token, device, versions)
             val next=row.getString("device_id")
             check(next>cursor) { "云端设备分页无效" }
-            val doc=row.getJSONObject("sync_data")
-            require(doc.toString().toByteArray().size<=SyncProtocol.LIMIT)
-            SyncProtocol.merge(merged,doc)
+            mergeRow(merged, row)
+            if (next != device) versions[next] = row.getString("updated_at")
             cursor=next
         }
     }
+
+    private fun mergeRow(merged: JSONObject, row: JSONObject) {
+        val doc = row.getJSONObject("sync_data")
+        require(doc.toString().toByteArray().size <= SyncProtocol.LIMIT)
+        SyncProtocol.merge(merged, doc)
+    }
+
+    fun changes(watch: Watch, incoming: JSONObject, call: (JSONObject) -> JSONObject = ::request): Watch? {
+        val session = JSONObject(watch.token)
+        val devices = call(JSONObject().put("action", "changes").put("session", session)
+            .put("device", watch.device).put("versions", JSONObject(watch.versions))).getJSONArray("devices")
+        if (devices.length() == 0) return null
+        val next = watch.versions.toMutableMap()
+        for (i in 0 until devices.length()) {
+            val id = devices.getString(i)
+            check(id.isNotEmpty() && id != watch.device) { "云端设备 ID 无效" }
+            val row = call(JSONObject().put("action", "select").put("device", id).put("session", session))
+            check(row.optString("device_id") == id) { "云端设备已变化，请重试" }
+            mergeRow(incoming, row)
+            next[id] = row.getString("updated_at")
+        }
+        return Watch(watch.token, watch.device, next)
+    }
+    override fun deleteDeviceFile(token: String, device: String) {
+        deviceFileForDeletion(device)
+        request(JSONObject().put("action", "deleteDevice").put("session", JSONObject(token)).put("device", device))
+    }
+
     override fun uploadSyncData(token:String,device:String,merged:JSONObject,own:String?) {
         require(merged.toString().toByteArray().size<=SyncProtocol.LIMIT)
         request(JSONObject().put("action","upsert").put("session",JSONObject(token)).put("device",device).put("document",SyncProtocol.wire(merged)))

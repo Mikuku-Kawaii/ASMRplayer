@@ -20,6 +20,90 @@ class MultiStorageTest {
     private val name = "asmr-sync-v1-$device.json"
     private val key = "work|" + "a".repeat(64) + "|"
 
+    @Test fun webDavResetProtectsPeersSharedFilesAndCollections() {
+        val root = "https://files.example.test/dav/"
+        val peer = "asmr-sync-v1-ff11994d-3d81-49e1-9ae0-fab40460f33e.json"
+        val account = JSONObject().put("file", root + DAV_SHARED_FILE)
+            .put("username", "fixture").put("password", "fixture").toString()
+        val calls = mutableListOf<String>()
+        var listed: Set<String>? = null
+        var content = "<html>Collection</html>"
+        var status = 204
+        val dav = WebDavProvider(context, { folder, _ ->
+            assertFalse(folder.createIfMissing)
+            listed
+        }, { _, _ -> error("unexpected MKCOL") }) { url ->
+            assertEquals(root + "ASMRplayer/" + name, url.toString())
+            object : javax.net.ssl.HttpsURLConnection(url) {
+                override fun usingProxy() = false
+                override fun connect() = Unit
+                override fun disconnect() = Unit
+                override fun getCipherSuite() = "fixture"
+                override fun getLocalCertificates(): Array<java.security.cert.Certificate>? = null
+                override fun getServerCertificates() = emptyArray<java.security.cert.Certificate>()
+                override fun getInputStream() = content.byteInputStream()
+                override fun getHeaderField(field: String) = if (field == "ETag") "\"rev\"" else null
+                override fun getResponseCode(): Int {
+                    calls += requestMethod
+                    assertFalse(instanceFollowRedirects)
+                    if (requestMethod == "GET") return 200
+                    assertEquals("DELETE", requestMethod)
+                    assertEquals("\"rev\"", getRequestProperty("If-Match"))
+                    return status
+                }
+            }
+        }
+        assertTrue(runCatching { dav.deleteDeviceFile(account, device) }.exceptionOrNull() is SharedWebDavFile)
+        listed = setOf(peer, DAV_SHARED_FILE)
+        dav.deleteDeviceFile(account, device)
+        assertTrue(calls.isEmpty())
+        listed = setOf(peer, DAV_SHARED_FILE, name)
+        assertTrue(runCatching { dav.deleteDeviceFile(account, "../invalid") }.isFailure)
+        assertTrue(runCatching { dav.deleteDeviceFile(account, device) }.isFailure)
+        assertEquals(listOf("GET"), calls)
+        content = remote().toString()
+        calls.clear()
+        dav.deleteDeviceFile(account, device)
+        assertEquals(listOf("GET", "DELETE"), calls)
+        status = 412
+        assertTrue(runCatching { dav.deleteDeviceFile(account, device) }.isFailure)
+    }
+
+    @Test fun gistAndOneDriveDeleteOnlyMatchingPrivateAppFiles() {
+        val gist = "https://api.github.com/gists"
+        val drive = "https://graph.microsoft.com/v1.0/me/drive"
+        val mutations = mutableListOf<String>()
+        val http = object : StorageTransport {
+            override fun request(url: String, token: String?, method: String, body: String?, limit: Int): String {
+                assertEquals("fixture", token)
+                if (method != "GET") {
+                    mutations += "$method $url"
+                    if (method == "PATCH") {
+                        val update = JSONObject(requireNotNull(body)).getJSONObject("files")
+                        assertEquals(setOf(name), update.keys().asSequence().toSet())
+                        assertTrue(update.isNull(name))
+                    }
+                    return ""
+                }
+                fun item(id: String) = JSONObject().put("id", id).put("public", false)
+                    .put("description", "ASMR Player sync v1")
+                return when (url) {
+                    "$gist?per_page=100&page=1" -> JSONArray().put(item("aa")).put(item("bb"))
+                        .put(item("cc")).put(item("dd").put("public", true)).toString()
+                    "$gist/aa" -> item("aa").put("files", JSONObject().put(name, JSONObject())).toString()
+                    "$gist/bb" -> item("bb").put("files", JSONObject().put(name, JSONObject()).put("extra.md", JSONObject())).toString()
+                    "$gist/cc" -> item("cc").put("files", JSONObject().put("other.json", JSONObject())).toString()
+                    "$drive/special/approot" -> "{}"
+                    "$drive/special/approot/children" -> """{"value":[{"name":"other.json","file":{},"id":"peer"},{"name":"$name","file":{},"id":"own!123"}]}"""
+                    else -> error(url)
+                }
+            }
+        }
+        GitHubGistProvider(context, http).deleteDeviceFile("fixture", device)
+        OneDriveProvider(context, http).deleteDeviceFile("fixture", device)
+        assertEquals(listOf("DELETE $gist/aa", "PATCH $gist/bb", "DELETE $drive/items/own!123"), mutations)
+    }
+
     private fun remote(): JSONObject {
         val journal = JSONObject().put("doc", SyncProtocol.empty()).put("device", "pc")
         SyncProtocol.edit(journal, key, true)

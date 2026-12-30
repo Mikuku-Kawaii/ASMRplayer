@@ -41,6 +41,7 @@ struct SavedAudioInfo {
 }
 
 pub struct PlaybackStateInner {
+    daily: super::daily::clock::ListeningClock,
     maintenance: MaintenanceClock,
     pub session_generation: u64,
     pub state: String,
@@ -93,6 +94,11 @@ pub struct PlaybackStateInner {
 }
 
 impl PlaybackStateInner {
+    fn sample_daily(&mut self, db: &Database, flush: bool, finished: bool) {
+        let active = self.file_loaded_for_gen && self.state == "playing" && !self.mpv_buffering
+            && !self.user_paused_intent && self.pending_seek_ms.is_none() && !self.current_completed;
+        self.daily.tick(db, self.current_version_id.as_deref(), active, flush, finished);
+    }
     fn clear_prefetch(&mut self) {
         self.preview.clear_next();
         self.prefetched_next = None;
@@ -198,6 +204,7 @@ impl PlaybackService {
             .filter(|settings|settings.validate().is_ok()).unwrap_or_default();
         mpv.set_initial_immersion(immersion.reverse_stereo,immersion.gapless_playback);
         let mut initial = PlaybackStateInner {
+            daily: super::daily::clock::ListeningClock::new(&db),
             immersion, transition_serial:0, fade_in_pending:false,
             maintenance: MaintenanceClock::new(db.get_setting(super::engine_maintenance::SETTINGS_KEY).ok().flatten()
                 .and_then(|raw| serde_json::from_str::<EngineMaintenanceSettings>(&raw).ok())
@@ -881,6 +888,15 @@ impl PlaybackService {
         state.alternative_sources = sources;
     }
 
+    pub fn configure_daily(&self, next: super::daily::Options, reset: bool) -> AppResult<()> {
+        let mut state = self.inner.lock();
+        state.sample_daily(&self.db, true, false);
+        super::daily::configure(&self.db, &next, reset)?;
+        state.daily.set(next.enabled);
+        state.sample_daily(&self.db, false, false);
+        Ok(())
+    }
+
     pub fn persist_current_state(&self, mark_recent: bool) {
         if let Err(error) = self.try_persist_current_state(mark_recent) {
             self.db.append_log("ERROR", &format!("保存播放状态失败: {error}"));
@@ -891,6 +907,7 @@ impl PlaybackService {
         // Serialize the session pointer with queue-plan replacement (inner -> database).
         let mut guard = self.inner.lock();
         let (ver_opt, pos, qid_opt, vol, lmode, sgen, completed) = {
+            guard.sample_daily(&self.db, true, false);
             guard.last_persisted_at = Instant::now();
             (
                 guard.current_version_id.clone(),
@@ -3222,6 +3239,7 @@ impl PlaybackService {
                             {
                                 continue;
                             }
+                            guard.sample_daily(&this.db, false, false);
                             guard.position_ms = pos_ms.max(0);
                             let rewind = guard.active_ab_loop.as_ref().and_then(|ab| {
                                 if pos_ms >= ab.end_ms {
@@ -3295,6 +3313,7 @@ impl PlaybackService {
                                     "playing".into()
                                 };
                             }
+                            guard.sample_daily(&this.db, true, false);
                         }
                         this.emit_snapshot();
                     }
@@ -3315,6 +3334,7 @@ impl PlaybackService {
                                     };
                                 }
                             }
+                            guard.sample_daily(&this.db, true, false);
                         }
                         this.emit_snapshot();
                     }
@@ -3372,6 +3392,7 @@ impl PlaybackService {
                             };
                             let (vid_opt, dur_opt, loop_mode, stop_at_end_of_track, base_vol) = {
                                 let mut guard = this.inner.lock();
+                                guard.sample_daily(&this.db, true, true);
                                 guard.current_completed = true;
                                 guard.position_ms = guard.duration_ms.unwrap_or(guard.position_ms);
                                 let stop_eot = guard.sleep_timer.mode == "end_of_track";

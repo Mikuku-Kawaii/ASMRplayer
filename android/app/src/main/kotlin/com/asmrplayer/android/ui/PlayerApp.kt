@@ -184,7 +184,7 @@ fun PlayerApp(model: PlayerViewModel, playerRequest: Int = 0, refraction: Boolea
         val backdrop=rememberGlassBackdrop(refraction)
         val depth = routes.size
         val density=LocalDensity.current
-        val playlistDetail = route?.startsWith("queue-group:") == true
+        val playlistDetail = route == "daily" || route?.startsWith("queue-group:") == true
         val dockVisible = (route == null || playlistDetail) && WindowInsets.ime.getBottom(density) == 0
         val detailMini=isDetail&&state.queue.isNotEmpty()&&WindowInsets.ime.getBottom(density)==0
         // Keep the exiting player's geometry and material until its own fade has finished.
@@ -194,6 +194,7 @@ fun PlayerApp(model: PlayerViewModel, playerRequest: Int = 0, refraction: Boolea
         val dockState = remember { androidx.compose.animation.core.MutableTransitionState(dockVisible || detailMini) }
         dockState.targetState = dockVisible || detailMini
         fun routeTitle(route: String?): String = settingsTitles[route] ?: when {
+            route == "daily" -> "每日推荐"
             route == "queue-current" -> "当前队列"
             route?.startsWith("queue-group:") == true -> "歌单详情"
             route == "player" -> "正在播放"
@@ -223,7 +224,7 @@ fun PlayerApp(model: PlayerViewModel, playerRequest: Int = 0, refraction: Boolea
               val detailRoute = route?.startsWith("audio:") == true || route?.startsWith("online:") == true
               val title = routeTitle(route)
               val navigationInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-              val playlistRoute = route?.startsWith("queue-group:") == true
+              val playlistRoute = route == "daily" || route?.startsWith("queue-group:") == true
               val bottom = if (detailRoute) navigationInset + (if (state.queue.isNotEmpty() && WindowInsets.ime.getBottom(density)==0) controlHeight + 8.dp else 0.dp)
                   else if (route == null || playlistRoute) navigationInset + 24.dp + controlHeight +
                   (if ((route == null || playlistRoute) && state.queue.isNotEmpty() && !shortWide) controlHeight + 12.dp else 0.dp) + 16.dp else 24.dp
@@ -288,6 +289,11 @@ fun PlayerApp(model: PlayerViewModel, playerRequest: Int = 0, refraction: Boolea
                         route=="floating-subtitles" -> FloatingSubtitlePage(model.floatingSubtitles, hiddenCurrent(state), toolState)
                         route=="appearance" -> AppearancePage(state,model)
                         route=="file-preferences" -> FilePreferencesPage(state,model)
+                        route=="daily-settings" -> DailySettingsPage(model)
+                        route=="daily" -> DailyPage(state, model, bottom, onlineState.account.apiBase, ::back, ::open) {
+                            routes = emptyList()
+                            chooseTab(Destination.Library)
+                        }
                         route=="content-settings" -> ContentPreferencesPage(state,model,::open)
                         route=="queue-current" -> QueuePage(state,model,24.dp,locateCurrent=true,directControls=true)
                         route?.startsWith("queue-group:")==true -> SavedQueuePage(route.substringAfter(":"),state,model,bottom,::back,::open)
@@ -359,6 +365,9 @@ fun PlayerApp(model: PlayerViewModel, playerRequest: Int = 0, refraction: Boolea
         }
 
         NoticeOverlay()
+        if (lifecycleState == Lifecycle.State.RESUMED) {
+            SyncConflictHost(model) { if (routes.lastOrNull() != "sync") open("sync") }
+        }
         UpdateReminder(
             update = update,
             canShow = lifecycleState == Lifecycle.State.RESUMED && route == null && dockVisible &&

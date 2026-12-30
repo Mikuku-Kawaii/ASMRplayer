@@ -23,6 +23,7 @@ class AndroidBackend private constructor(context: Context) {
     val library = LibraryRepository(context, database, online::resolve) { candidates ->
         importScope.launch { online.enrichImported(candidates) }
     }
+    val daily = DailyRepository(this, importScope)
     val queueGroups = QueueGroupRepository(database)
     val subtitles = SubtitleRepository(context, database, online.provider)
     internal val playbackSubtitles = com.asmrplayer.android.subtitles.PlaybackSubtitles(this)

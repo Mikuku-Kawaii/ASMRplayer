@@ -3,6 +3,7 @@
 .settings-page-container {
   --settings-space: 26px;
   --settings-control-height: 38px;
+  --settings-switch-width: 42px;
   --settings-canvas: var(--bg-root);
   --settings-sidebar: var(--bg-chrome);
   --settings-surface: var(--bg-surface);
@@ -128,6 +129,7 @@
 .settings-search-result span { font-size: 12px; color: var(--text-secondary); }
 .settings-search-result:is(:hover, :focus-visible) { background: var(--settings-focus); color: var(--settings-key); }
 .settings-category-nav { padding: 0 12px 20px; overflow-y: auto; scrollbar-width: thin; overscroll-behavior: contain; }
+.settings-category-nav, .settings-content { scrollbar-gutter: stable; }
 .settings-nav-group + .settings-nav-group { margin-top: 12px; }
 .settings-nav-group-label { padding: 4px 12px 6px; margin: 0; font-size: 12px; line-height: 1.5; color: var(--settings-muted); }
 .settings-category-nav button {
@@ -236,9 +238,14 @@
   font-size: 14px;
   line-height: 1.5;
 }
-.settings-content .settings-row:has(> .preference-label, > .toggle-switch, > .settings-switch, > :where(div) > .settings-switch) {
+.settings-content .settings-row:has(> .preference-label, > :where(div) > .settings-switch) {
   grid-template-columns: minmax(0, 1fr) auto;
 }
+/* Reserve the switch column before the saved state is known. */
+.settings-content .settings-row:has(> .toggle-switch, > .settings-switch) {
+  grid-template-columns: minmax(0, 1fr) var(--settings-switch-width);
+}
+.settings-content :is(.settings-switch, .toggle-switch)[data-ready="false"] { display: none; }
 .settings-content .settings-row:has(> .input-text, > .app-select) {
   grid-template-columns: minmax(0, 1fr) min(46%, 320px);
 }
@@ -309,7 +316,7 @@
   display: grid;
   place-items: center;
   flex: none;
-  width: 42px;
+  width: var(--settings-switch-width);
   height: 24px;
   margin: 0;
   padding: 0;
@@ -336,7 +343,16 @@
 .settings-content :is(.settings-switch, .toggle-switch):enabled:hover { box-shadow: 0 0 0 4px var(--accent-bg); }
 .settings-content :is(.settings-switch, .toggle-switch):focus-visible { outline: 2px solid var(--settings-key); outline-offset: 3px; }
 .settings-content :is(.settings-switch, .toggle-switch):disabled { opacity: .42; cursor: not-allowed; }
+.settings-content [data-settings-group="daily"] [aria-busy="true"] .settings-switch:disabled {
+  opacity: 1;
+  cursor: progress;
+}
 
+/* A track can add subtitle rows above audio output. Wait for its initial
+   layout without interrupting an active editor. */
+.settings-panels:has([data-loading-track="true"]) [data-settings-group="audio-engine"]:not(:focus-within) {
+  visibility: hidden;
+}
 .settings-content .subtitle-lookup-toggle {
   justify-self: end;
   color: var(--settings-key);
@@ -640,11 +656,14 @@
   100% { background-color: transparent; }
 }
 @media (prefers-reduced-motion: no-preference) {
-  .settings-switch, .toggle-switch { transition: background-color 160ms ease, border-color 160ms ease, box-shadow 150ms ease; }
-  .settings-switch > span, .toggle-switch::after, .subtitle-lookup-toggle svg {
+  .settings-switch, .toggle-switch { transition: box-shadow 150ms ease; }
+  :is(.settings-switch, .toggle-switch)[data-switch-motion] {
+    transition: background-color 160ms ease, border-color 160ms ease, box-shadow 150ms ease;
+  }
+  .settings-switch[data-switch-motion] > span, .toggle-switch[data-switch-motion]::after, .subtitle-lookup-toggle svg {
     transition: transform 180ms var(--md-sys-motion-easing-standard), background-color 160ms ease;
   }
-  .subtitle-source-links:not([hidden]) { animation: settingsConfirm 170ms var(--md-sys-motion-easing-decelerate); }
+  .subtitle-lookup-toggle:focus + .subtitle-source-links:not([hidden]) { animation: settingsConfirm 170ms var(--md-sys-motion-easing-decelerate); }
   .settings-sidebar, .settings-content, .settings-content .settings-group-body {
     transition: background-color 210ms ease, border-color 210ms ease, color 180ms ease;
   }
@@ -652,7 +671,6 @@
   .settings-disclosure-trigger, .preference-choices label span, .scale-stepper button {
     transition: background-color 150ms ease, color 150ms ease;
   }
-  .settings-category-nav [aria-current] svg { animation: m3IconSpringPop 240ms var(--md-sys-motion-easing-standard); }
   .settings-search, .settings-content :is(.input-text, .app-select) {
     transition: border-color 160ms ease, box-shadow 160ms ease, background-color 180ms ease;
   }
@@ -660,8 +678,7 @@
   .settings-search-hit { animation: settingsLocate 1350ms ease-out; }
   .settings-jump > svg { transition: translate 180ms var(--md-sys-motion-easing-standard); }
   .settings-jump:is(:hover, :focus-visible) > svg { translate: 3px 0; }
-  .settings-section-title h2, .settings-save-indicator:is([data-save=saved], [data-save=error]),
-  .scale-stepper output span, .theme-presets > .settings-group-body {
+  .settings-save-indicator:is([data-save=saved], [data-save=error]), .scale-stepper:focus-within output span {
     animation: settingsConfirm 190ms var(--md-sys-motion-easing-decelerate);
   }
   .settings-save-indicator[data-save=saved] svg { animation: m3IconSpringPop 260ms var(--md-sys-motion-easing-standard); }
@@ -683,8 +700,13 @@
         opacity 150ms ease, display 220ms allow-discrete;
     }
     .settings-disclosure-content[hidden] { height: 0; opacity: 0; padding-bottom: 0; pointer-events: none; }
+    /* Revealing an entire category must not expand its open panels again. */
     @starting-style {
-      .settings-disclosure-content:not([hidden]) { height: 0; opacity: 0; padding-bottom: 0; }
+      .settings-disclosure-trigger:focus + .settings-disclosure-content:not([hidden]) {
+        height: 0;
+        opacity: 0;
+        padding-bottom: 0;
+      }
     }
   }
 }

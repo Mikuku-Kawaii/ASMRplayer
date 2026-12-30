@@ -236,7 +236,7 @@ internal fun SettingsToggle(
     }
 }
 
-internal enum class ActionTone { Primary, Accent, Neutral }
+internal enum class ActionTone { Primary, Accent, Neutral, Danger }
 
 @Composable
 internal fun SettingsAction(
@@ -249,6 +249,7 @@ internal fun SettingsAction(
         ActionTone.Primary -> c.primary to c.onPrimary
         ActionTone.Accent -> c.primaryContainer to c.primary
         ActionTone.Neutral -> c.surfaceContainerHigh to c.onSurface
+        ActionTone.Danger -> c.error to c.onError
     }
     Button(click, modifier.fillMaxWidth().heightIn(min = 48.dp).pressMotion(interaction), enabled = enabled,
         shape = RoundedCornerShape(15.dp), contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
@@ -293,7 +294,7 @@ internal fun SettingsNote(text: String, icon: Glyph? = Glyph.Info, error: Boolea
 
 @Composable
 internal fun SettingsConfirm(icon: Glyph, title: String, detail: String, confirm: String,
-    cancel: () -> Unit, enabled: Boolean = true, accept: () -> Unit) {
+    cancel: () -> Unit, enabled: Boolean = true, tone: ActionTone = ActionTone.Primary, accept: () -> Unit) {
     androidx.compose.ui.window.Dialog(onDismissRequest = cancel) {
         DialogMotion()
         Surface(shape = RoundedCornerShape(24.dp), color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -305,7 +306,7 @@ internal fun SettingsConfirm(icon: Glyph, title: String, detail: String, confirm
                     style = MaterialTheme.typography.bodyMedium, fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 SettingsActions { mod ->
                     SettingsAction("取消", tone = ActionTone.Neutral, modifier = mod, click = cancel)
-                    SettingsAction(confirm, modifier = mod, enabled = enabled, click = accept)
+                    SettingsAction(confirm, modifier = mod, enabled = enabled, tone = tone, click = accept)
                 }
             }
         }

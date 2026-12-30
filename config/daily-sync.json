@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "records": {},
+  "daily": {
+    "reset": 0,
+    "listening": {
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|20500": { "phone": [600000, false], "pc": [300000, true] }
+    },
+    "feedback": {
+      "RJ123456": { "at": 100, "by": "phone", "day": 20500, "kind": "tag", "value": "雨声", "title": "合成作品", "rating": "SAFE" }
+    }
+  }
+}

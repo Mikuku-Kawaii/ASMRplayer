@@ -3,8 +3,37 @@ use crate::domain::AppResult;
 use futures_util::{stream, StreamExt};
 use rusqlite::params;
 use std::{collections::BTreeSet, time::Duration};
+use tauri::Emitter;
+
+#[derive(Default)]
+pub(super) struct MetadataJob {
+    running: bool,
+    queued: bool,
+}
 
 impl SyncService {
+    // Source requests may take minutes for a large library. Do not hold the
+    // exchange gate or block the next user edit while covers are fetched.
+    pub(super) fn schedule_source_information(&self) {
+        let mut job = self.metadata_job.lock();
+        if job.running {
+            job.queued = true;
+            return;
+        }
+        job.running = true;
+        let service = self.clone();
+        std::thread::spawn(move || loop {
+            if let Err(err) = service.complete_source_information() {
+                let _ = service.db.set_setting("device_sync_metadata_error", &err.message);
+            }
+            let mut job = service.metadata_job.lock();
+            if !std::mem::take(&mut job.queued) {
+                job.running = false;
+                break;
+            }
+        });
+    }
+
     pub(super) fn complete_source_information(&self) -> AppResult<()> {
         let base = self.source.api_base();
         let completed_key = format!(
@@ -44,6 +73,7 @@ impl SyncService {
                 .collect::<Vec<_>>()
                 .await
         });
+        let refreshed = results.iter().any(|(_, err)| err.is_none());
         let mut errors = Vec::new();
         for (source, error) in results {
             if let Some(error) = error {
@@ -63,6 +93,12 @@ impl SyncService {
                 tx.execute("INSERT INTO app_settings(key,value_json,updated_at) VALUES(?1,?2,?3) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at",params![key,value,chrono::Utc::now().to_rfc3339()])?;
             }
             tx.commit()?;Ok(())
-        })
+        })?;
+        if refreshed {
+            if let Some(app) = self.app.lock().as_ref() {
+                let _ = app.emit("library:affinity", "");
+            }
+        }
+        Ok(())
     }
 }

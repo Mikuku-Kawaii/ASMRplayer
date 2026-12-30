@@ -11,7 +11,7 @@
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <application android:name=".PlayerApplication" android:label="${appDisplayName}" android:theme="@android:style/Theme.Material.NoActionBar"
-        android:icon="${appIcon}"
+        android:icon="${appIcon}" android:manageSpaceActivity="com.asmrplayer.android.ManageSpaceActivity"
         android:allowBackup="false" android:supportsRtl="true" android:usesCleartextTraffic="false">
         <provider android:name="androidx.core.content.FileProvider" android:authorities="${applicationId}.updates"
             android:exported="false" android:grantUriPermissions="true">
@@ -35,6 +35,8 @@
             </intent-filter>
         </activity>
         <activity android:name=".widget.WidgetConfigurationActivity" android:exported="true"><intent-filter><action android:name="android.appwidget.action.APPWIDGET_CONFIGURE"/></intent-filter></activity>
+        <activity android:name=".ManageSpaceActivity" android:theme="@style/Theme.AsmrPlayer"
+            android:exported="true" android:permission="android.permission.CLEAR_APP_USER_DATA" />
         <activity android:name=".MainActivity" android:theme="@style/Theme.AsmrPlayer" android:launchMode="singleTop" android:exported="true" android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

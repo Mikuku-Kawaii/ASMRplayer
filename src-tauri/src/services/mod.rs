@@ -44,3 +44,4 @@ pub mod device_sync;
 
 pub mod immersion;
 pub mod work_files;
+pub mod daily;

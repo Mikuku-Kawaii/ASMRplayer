@@ -103,7 +103,7 @@ export const OnlineView: React.FC<OnlineViewProps> = ({
   const setFilters: React.Dispatch<React.SetStateAction<OnlineFilter[]>> = update => setFilterState(previous => ({
     ...previous, filters: typeof update === "function" ? update(previous.filters) : update,
   }));
-  const [nsfwSetting, setNsfwEnabled] = useNsfwSetting();
+  const [nsfwSetting, setNsfwEnabled, filterReady] = useNsfwSetting();
   const nsfwEnabled = nsfwSetting ?? false;
   const [nsfwSaving, setNsfwSaving] = useState(false);
   const [localPage, setLocalPage] = useState(1);
@@ -117,6 +117,7 @@ export const OnlineView: React.FC<OnlineViewProps> = ({
   const [recommendationIdentity, setRecommendationIdentity] = useState<RecommendationIdentity | null>(null);
   const [totalCount, setTotalCount] = useState(0);
   const [loading, setLoading] = useState(true);
+  const [hasShownResults, setHasShownResults] = useState(false);
   const { density, control } = useGridDensity();
   const [queryError, setQueryError] = useState<AppError | null>(null);
 
@@ -147,10 +148,10 @@ export const OnlineView: React.FC<OnlineViewProps> = ({
   const pageElement = useRef<HTMLDivElement>(null);
 
   const fetchPage = useCallback(
-    async (targetPage: number) => {
+    async (targetPage: number, resetScroll = true) => {
       const mySeq = ++reqSeqRef.current;
       const main = pageElement.current?.closest(".main-content");
-      if (main && pageElement.current?.offsetWidth) main.scrollTop = 0;
+      if (resetScroll && main && pageElement.current?.offsetWidth) main.scrollTop = 0;
       setLoading(true);
       setQueryError(null);
       setPage(targetPage);
@@ -191,6 +192,7 @@ export const OnlineView: React.FC<OnlineViewProps> = ({
           setPageSize(res.pageSize);
         }
         setWorks(res.items);
+        setHasShownResults(true);
         setRecommendationIdentity(res.recommendationIdentity ?? null);
       } catch (e) {
         if (reqSeqRef.current === mySeq) {
@@ -210,6 +212,8 @@ export const OnlineView: React.FC<OnlineViewProps> = ({
   const lastRequest = useRef<string | null>(null);
   useEffect(() => () => { ++reqSeqRef.current; lastRequest.current = null; }, []);
   useEffect(() => {
+    // Wait for the initial filter instead of fetching twice when the saved mode is on.
+    if (!filterReady) return;
     if (nsfwSaving) { lastRequest.current = null; ++reqSeqRef.current; return; }
     const query = JSON.stringify([committedKeyword, order, sort, subtitleOnly, filters]);
     const request = JSON.stringify([query, nsfwEnabled]);
@@ -219,13 +223,14 @@ export const OnlineView: React.FC<OnlineViewProps> = ({
       || (previousNsfw.current !== null && previousNsfw.current !== nsfwEnabled);
     previousQuery.current = query;
     previousNsfw.current = nsfwSetting;
-    void fetchPage(changed ? 1 : pageRef.current);
-  }, [fetchPage, nsfwSaving, nsfwEnabled, nsfwSetting, committedKeyword, order, sort, subtitleOnly, filters]);
+    // On entry usePageScroll has already restored the last reading position.
+    void fetchPage(changed ? 1 : pageRef.current, changed);
+  }, [fetchPage, filterReady, nsfwSaving, nsfwEnabled, nsfwSetting, committedKeyword, order, sort, subtitleOnly, filters]);
 
   const handleSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (keyword.trim() === committedKeyword) void fetchPage(1);
-    else setCommittedKeyword(keyword.trim());
+    if (keyword.trim() !== committedKeyword) setCommittedKeyword(keyword.trim());
+    else if (filterReady && !nsfwSaving) void fetchPage(1);
   };
 
   const addFilter = (kind: OnlineFilter["kind"], value: string) => {
@@ -359,7 +364,9 @@ export const OnlineView: React.FC<OnlineViewProps> = ({
         <div className="top-bar-primary-row">
           <div className="top-bar-title-group">
             <h2 className="top-bar-title">在线浏览</h2>
-            <span className="top-bar-count"><span className="ui-tag-label">共 {totalCount} 部作品</span></span>
+            <span className="top-bar-count" aria-busy={loading}>
+              {!loading && !queryError && <span className="ui-tag-label">共 {totalCount} 部作品</span>}
+            </span>
           </div>
 
           <div className="toolbar-actions">
@@ -389,7 +396,7 @@ export const OnlineView: React.FC<OnlineViewProps> = ({
               type="button"
               className="btn-icon"
               onClick={() => void fetchPage(page)}
-              disabled={loading || nsfwSaving}
+              disabled={loading || nsfwSaving} aria-busy={loading}
               aria-label="刷新在线作品列表"
               title="刷新"
             >
@@ -423,7 +430,7 @@ export const OnlineView: React.FC<OnlineViewProps> = ({
               className={`btn-chip ${nsfwEnabled ? "active btn-chip-nsfw" : ""}`}
               aria-label="切换全年龄或NSFW模式"
               aria-pressed={nsfwEnabled ?? false}
-              disabled={nsfwSaving}
+              disabled={!filterReady || nsfwSaving}
               onClick={() => void handleToggleNsfwMode()}
               title={
                 nsfwEnabled
@@ -477,89 +484,90 @@ export const OnlineView: React.FC<OnlineViewProps> = ({
           {recommendationIdentity?.kind === "account" ? "管理站点账号" : "登录 asmr.one"}</button>}
       </div>}
 
-      {queryError && <ErrorNotice message={[queryError.message, queryError.hint].filter(Boolean).join(" ")}>
-        <button type="button" className="btn btn-secondary btn-sm" disabled={loading || nsfwSaving}
-          onClick={() => void fetchPage(page)}>重试查询</button>
-      </ErrorNotice>}
+      <div className="online-results" data-page-content={hasShownResults}>
+        {queryError && <ErrorNotice message={[queryError.message, queryError.hint].filter(Boolean).join(" ")}>
+          <button type="button" className="btn btn-secondary btn-sm" disabled={loading || nsfwSaving}
+            onClick={() => void fetchPage(page)}>重试查询</button>
+        </ErrorNotice>}
 
-      {loading && !works.length && <CardSkeletons online />}
-      {works.length === 0 && !loading && !queryError ? (
-        <div className="empty-state-box">
-          <h3>未找到匹配的在线作品</h3>
-          <p>尝试移除部分条件，或更换关键词后重新搜索。</p>
-          {committedKeyword || filters.length || subtitleOnly
-            ? <button type="button" className="btn btn-secondary" onClick={() => { clearKeyword(); setFilters([]); setSubtitleOnly(false); }}>清除搜索和筛选</button>
-            : <button type="button" className="btn btn-secondary" onClick={() => void fetchPage(1)}>重新加载</button>}
-        </div>
-      ) : (
-        <>
-          <div className="work-grid online-work-grid" aria-busy={loading} aria-label="在线作品结果">
-            {works.slice(0, 12).map((w) => (
-              <article
-                key={w.sourceWorkId}
-                className="work-card"
-                tabIndex={0}
-                onKeyDown={(e) => {
-                  if (e.target !== e.currentTarget) return;
-                  if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) {
-                    e.preventDefault();
-                    const rect = e.currentTarget.getBoundingClientRect();
-                    setContextMenu({ work: w, x: rect.left + 16, y: rect.top + 16 });
-                  } else if (e.key === "Enter" || e.key === " ") {
-                    e.preventDefault();
-                    void handleOpenOnlineWork(w.sourceWorkId);
-                  }
-                }}
-                onClick={() => void handleOpenOnlineWork(w.sourceWorkId)}
-                onContextMenu={(e) => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  setContextMenu({ work: w, x: e.clientX, y: e.clientY });
-                }}
-              >
-                <WorkCardBody work={w} onVoice={name => addFilter("voiceActor", name)}
-                  onTag={tag => addFilter("tag", tag)} />
-              </article>
-            ))}
+        {loading && !works.length ? <CardSkeletons online /> : works.length === 0 && !queryError ? (
+          <div className="empty-state-box">
+            <h3>未找到匹配的在线作品</h3>
+            <p>尝试移除部分条件，或更换关键词后重新搜索。</p>
+            {committedKeyword || filters.length || subtitleOnly
+              ? <button type="button" className="btn btn-secondary" onClick={() => { clearKeyword(); setFilters([]); setSubtitleOnly(false); }}>清除搜索和筛选</button>
+              : <button type="button" className="btn btn-secondary" onClick={() => void fetchPage(1)}>重新加载</button>}
           </div>
+        ) : (
+          <>
+            <div className="work-grid online-work-grid" aria-busy={loading} aria-label="在线作品结果">
+              {works.slice(0, 12).map((w) => (
+                <article
+                  key={w.sourceWorkId}
+                  className="work-card"
+                  tabIndex={0}
+                  onKeyDown={(e) => {
+                    if (e.target !== e.currentTarget) return;
+                    if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) {
+                      e.preventDefault();
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      setContextMenu({ work: w, x: rect.left + 16, y: rect.top + 16 });
+                    } else if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      void handleOpenOnlineWork(w.sourceWorkId);
+                    }
+                  }}
+                  onClick={() => void handleOpenOnlineWork(w.sourceWorkId)}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setContextMenu({ work: w, x: e.clientX, y: e.clientY });
+                  }}
+                >
+                  <WorkCardBody work={w} onVoice={name => addFilter("voiceActor", name)}
+                    onTag={tag => addFilter("tag", tag)} />
+                </article>
+              ))}
+            </div>
 
-          {totalCount > 0 && (
-            <nav className="pagination-row online-pagination" aria-label="在线作品分页">
-              <button type="button" className="btn btn-secondary btn-sm" disabled={loading || page <= 1}
-                onClick={() => void fetchPage(1)}><ChevronsLeft size={14} aria-hidden="true" /><span className="ui-icon-label">首页</span></button>
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                disabled={loading || page <= 1}
-                onClick={() => void fetchPage(page - 1)}
-              >
-                <ChevronLeft size={14} aria-hidden="true" /><span className="ui-icon-label">上一页</span>
-              </button>
-              <span className="tabular-nums text-muted" style={{ padding: "0 12px" }}>
-                第 {page} / {totalPages} 页
-              </span>
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                disabled={loading || page >= totalPages}
-                onClick={() => void fetchPage(page + 1)}
-              >
-                <span className="ui-icon-label">下一页</span><ChevronRight size={14} aria-hidden="true" />
-              </button>
-              <button type="button" className="btn btn-secondary btn-sm" disabled={loading || page >= totalPages}
-                onClick={() => void fetchPage(totalPages)}><span className="ui-icon-label">尾页</span><ChevronsRight size={14} aria-hidden="true" /></button>
-              <form className="online-page-jump" onSubmit={event => { event.preventDefault(); if (!loading && canJump) void fetchPage(targetPage); }}>
-                <label htmlFor="online-jump-page">跳至</label>
-                <input id="online-jump-page" className="input-text tabular-nums" type="text" inputMode="numeric" pattern="[0-9]+"
-                  aria-label="跳转页码" title={`输入 1 至 ${totalPages} 的整数页码`} placeholder="页码" value={jumpPage}
-                  disabled={loading} onChange={event => setJumpPage(event.target.value)} />
-                <span>页</span>
-                <button type="submit" className="btn btn-secondary btn-sm" disabled={loading || !canJump}>跳转</button>
-              </form>
-            </nav>
-          )}
-        </>
-      )}
+            {totalCount > 0 && (
+              <nav className="pagination-row online-pagination" aria-label="在线作品分页">
+                <button type="button" className="btn btn-secondary btn-sm" disabled={loading || page <= 1}
+                  onClick={() => void fetchPage(1)}><ChevronsLeft size={14} aria-hidden="true" /><span className="ui-icon-label">首页</span></button>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={loading || page <= 1}
+                  onClick={() => void fetchPage(page - 1)}
+                >
+                  <ChevronLeft size={14} aria-hidden="true" /><span className="ui-icon-label">上一页</span>
+                </button>
+                <span className="tabular-nums text-muted" style={{ padding: "0 12px" }}>
+                  第 {page} / {totalPages} 页
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={loading || page >= totalPages}
+                  onClick={() => void fetchPage(page + 1)}
+                >
+                  <span className="ui-icon-label">下一页</span><ChevronRight size={14} aria-hidden="true" />
+                </button>
+                <button type="button" className="btn btn-secondary btn-sm" disabled={loading || page >= totalPages}
+                  onClick={() => void fetchPage(totalPages)}><span className="ui-icon-label">尾页</span><ChevronsRight size={14} aria-hidden="true" /></button>
+                <form className="online-page-jump" onSubmit={event => { event.preventDefault(); if (!loading && canJump) void fetchPage(targetPage); }}>
+                  <label htmlFor="online-jump-page">跳至</label>
+                  <input id="online-jump-page" className="input-text tabular-nums" type="text" inputMode="numeric" pattern="[0-9]+"
+                    aria-label="跳转页码" title={`输入 1 至 ${totalPages} 的整数页码`} placeholder="页码" value={jumpPage}
+                    disabled={loading} onChange={event => setJumpPage(event.target.value)} />
+                  <span>页</span>
+                  <button type="submit" className="btn btn-secondary btn-sm" disabled={loading || !canJump}>跳转</button>
+                </form>
+              </nav>
+            )}
+          </>
+        )}
+      </div>
 
       {/* 在线作品卡片右键菜单 */}
       {affinityNotice && <Toast message={affinityNotice} onClose={() => setAffinityNotice(null)} />}

@@ -564,6 +564,48 @@ impl AsmrOneProvider {
         }
     }
 
+    pub(crate) fn daily_scope(&self) -> (String,u64) {
+        use sha2::{Digest, Sha256};
+        let account = self.account.read();
+        let name = account.credential.as_ref().map(|c|c.name.as_deref().unwrap_or(&c.token)).unwrap_or("");
+        let revision = account.revision;
+        let id = format!("{}\0{}\0{}", account.base, name, self.nsfw_enabled());
+        (hex::encode(Sha256::digest(id.as_bytes())), revision)
+    }
+
+    // Daily generation consumes complete upstream pages once. No automatic retry or
+    // unfiltered fallback on 429, even when a general-audience page is empty.
+    pub(crate) async fn daily_tags(&self) -> AppResult<Vec<ProviderTag>> {
+        let url = format!("{}/api/tags/", self.api_base());
+        let body = self.request_api_text_attempts(&url, None, self.token_for_url(&url).as_deref(), 1).await?;
+        filters::parse_tags(&body)
+    }
+
+    pub(crate) async fn daily_page(&self, tag: &str, page: u32, order: &str) -> AppResult<Page<ProviderWork>> {
+        let base = self.api_base();
+        let mut query = if tag.is_empty() { String::new() } else {
+            build_filter_query("", &[OnlineFilter {
+                kind: filters::OnlineFilterKind::Tag, value: tag.to_owned(), exclude: false
+            }])?
+        };
+        if !self.nsfw_enabled() {
+            if !query.is_empty() { query.push(' '); }
+            query.push_str("$age:general$");
+        }
+        let (url, payload) = if order == "popular" {
+            (format!("{base}/api/recommender/popular"), Some(serde_json::json!({
+                "keyword": if query.is_empty() { " " } else { &query }, "page": page, "subtitle": 0,
+                "localSubtitledWorks": [], "withPlaylistStatus": []
+            })))
+        } else {
+            let route = if query.is_empty() { "works".into() } else { format!("search/{}", urlencoding::encode(&query)) };
+            (format!("{base}/api/{route}?order={order}&sort=desc&page={page}&subtitle=0"), None)
+        };
+        let token = self.token_for_url(&url);
+        let body = self.request_api_text_attempts(&url, payload.as_ref(), token.as_deref(), 1).await?;
+        Ok(self.apply_nsfw_filter(Self::fill_default_cover_urls(&base, parse_works_page_json(&body, page)?)))
+    }
+
     pub fn nsfw_enabled(&self) -> bool {
         *self.nsfw_enabled.read()
     }
@@ -704,10 +746,14 @@ impl AsmrOneProvider {
     }
 
     async fn request_api_text(&self, url: &str, json_body: Option<&Value>, token: Option<&str>) -> AppResult<String> {
+        self.request_api_text_attempts(url, json_body, token, 3).await
+    }
+
+    async fn request_api_text_attempts(&self, url: &str, json_body: Option<&Value>, token: Option<&str>, attempts: u32) -> AppResult<String> {
         let client = self.build_client()?;
         let mut last_err = None;
 
-        for attempt in 0..3 {
+        for attempt in 0..attempts {
             let mut req = match json_body {
                 Some(body) => client.post(url).json(body),
                 None => client.get(url),
@@ -755,7 +801,7 @@ impl AsmrOneProvider {
                             .and_then(|s| s.parse::<u64>().ok())
                             .unwrap_or(2)
                             .min(10);
-                        if attempt < 2 {
+                        if attempt + 1 < attempts {
                             tokio::time::sleep(Duration::from_secs(retry_secs)).await;
                             continue;
                         }
@@ -764,7 +810,7 @@ impl AsmrOneProvider {
                             format!("触发站点请求频率限制 (HTTP 429)，建议 {} 秒后重试", retry_secs),
                         ));
                     }
-                    if status.is_server_error() && attempt < 2 {
+                    if status.is_server_error() && attempt + 1 < attempts {
                         tokio::time::sleep(Duration::from_millis(300 * (1 << attempt))).await;
                         continue;
                     }
@@ -775,7 +821,7 @@ impl AsmrOneProvider {
                 }
                 Err(e) => {
                     last_err = Some(e);
-                    if attempt < 2 {
+                    if attempt + 1 < attempts {
                         tokio::time::sleep(Duration::from_millis(300 * (1 << attempt))).await;
                         continue;
                     }

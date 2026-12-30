@@ -64,7 +64,7 @@ class AutoSyncTest {
     }
 
     @Test fun editsOvertakeProgressAndOnlyUploadedBatchesAreSkipped() {
-        assumeTrue(context.packageName.endsWith(".drivetest"))
+        assumeTrue(context.packageName.endsWith(".drivetest") || context.packageName.endsWith(".uitest"))
         val id = Storage.WEBDAV
         val previous = SyncScheduler.selected(context)
         val original = SyncScheduler.policy(context, id)
@@ -82,8 +82,15 @@ class AutoSyncTest {
             SyncScheduler.save(context, AutoSyncPolicy(periodic = true), id)
             val first = batch()
             repeat(12) { SyncScheduler.changed(context, LocalChange.POSITION) }
-            assertEquals(120_000L, jobs(first, LocalChange.POSITION).single().initialDelayMillis)
+            assertEquals(300_000L, jobs(first, LocalChange.POSITION).single().initialDelayMillis)
+            assertFalse(SyncScheduler.shouldRun(context, id, batch=0L, periodic=true))
+            SyncScheduler.save(context, AutoSyncPolicy(periodic = true, positionIntervalMinutes = 2), id)
+            val changed = jobs(first, LocalChange.POSITION).single { !it.state.isFinished }
+            assertTrue(changed.initialDelayMillis in 1..120_000L)
+            assertEquals(2, SyncScheduler.policy(context,id).positionIntervalMinutes)
             repeat(12) { SyncScheduler.changed(context, LocalChange.EDIT) }
+            assertEquals(600L, jobs(first, LocalChange.EDIT).single().initialDelayMillis)
+            SyncScheduler.save(context, AutoSyncPolicy(periodic = true, positionIntervalMinutes = 15), id)
             assertEquals(600L, jobs(first, LocalChange.EDIT).single().initialDelayMillis)
             assertTrue(eligible(first))
             assertEquals(first, SyncScheduler.attempted(context, id))

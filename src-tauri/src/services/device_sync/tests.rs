@@ -1,5 +1,94 @@
 use super::*;
 use rusqlite::params;
+
+#[test]
+fn daily_protocol_replays_and_reset_match_android() {
+    let fixture = include_str!("../../../../config/daily-sync.json");
+    let old: Document = serde_json::from_str(fixture).unwrap();
+    let mut next: Value = serde_json::from_str(fixture).unwrap();
+    let bucket = format!("{}|20500", "a".repeat(64));
+    next["daily"]["listening"][&bucket] = json!({"phone":[720000,false]});
+    next["daily"]["feedback"]["RJ123456"] = json!({"at":101,"by":"pc","day":0,"kind":"removed"});
+    let new: Document = serde_json::from_value(next.clone()).unwrap();
+    let mut doc = Document::default();
+    assert!(serde_json::to_value(&doc).unwrap().get("daily").is_none());
+    for snapshot in [&old, &new, &old, &new] {
+        doc.merge(snapshot).unwrap();
+    }
+    let wire = serde_json::to_value(&doc).unwrap();
+    assert_eq!(wire["daily"]["listening"][&bucket], json!({"pc":[300000,true],"phone":[720000,false]}));
+    assert_eq!(wire["daily"]["feedback"], next["daily"]["feedback"]);
+    next["daily"]["listening"][&bucket]["phone"][0] = json!(-1);
+    assert!(doc.merge(&serde_json::from_value(next).unwrap()).is_err());
+    let reset = json!({"schema":1,"records":{},"daily":{"reset":123}});
+    doc.merge(&serde_json::from_value(reset.clone()).unwrap()).unwrap();
+    doc.merge(&old).unwrap();
+    assert_eq!(serde_json::to_value(&doc).unwrap(), reset);
+}
+
+#[test]
+fn daily_exchange_preserves_actual_time_restores_feedback_and_keeps_resume() {
+    use crate::services::daily;
+    let (_da, a) = fixture("a");
+    let (_db, b) = fixture("b");
+    a.db.with_conn(|c| {
+        c.execute_batch("INSERT INTO daily_listening VALUES('av',20500,0,600000,0),('av',20499,1,500000,1);
+            INSERT INTO playback_positions(version_id,position_ms,completed,updated_at)
+            VALUES('av',9000,0,'2026-01-01T00:00:00Z');")?;
+        let feedback = json!([{"item":{"key":"local:aw","title":"private","voices":["合成声优"]},
+            "day":20500,"kind":"voice","value":"合成声优","index":0,"replacement":null,
+            "offline":true,"scope":"private"}]);
+        c.execute("INSERT INTO daily_documents VALUES('feedback',?1)", [feedback.to_string()])?;
+        Ok(())
+    }).unwrap();
+    b.db.with_conn(|c| {
+        c.execute("INSERT INTO daily_listening VALUES('bv',20500,0,300000,1)", [])?;
+        Ok(())
+    }).unwrap();
+    let sent = a.exchange_local(None, None).unwrap();
+    let raw = serde_json::to_string(&sent.daily).unwrap();
+    assert!(!raw.contains("private") && !raw.contains("local:") && !raw.contains("20499"));
+    let roundtrip: Document = serde_json::from_str(&serde_json::to_string(&sent).unwrap()).unwrap();
+    let merged = b.exchange_local(Some(&roundtrip), None).unwrap();
+    let replayed = b.exchange_local(Some(&roundtrip), None).unwrap();
+    assert_eq!(merged.daily, replayed.daily);
+    let stats = |s: &SyncService| s.db.with_conn(|c| {
+        let local: i64 = c.query_row("SELECT coalesce(sum(elapsed_ms),0) FROM daily_listening WHERE estimated=0", [], |r| r.get(0))?;
+        let remote: i64 = c.query_row("SELECT coalesce(sum(json_extract(value,'$[0][1]')),0) FROM daily_documents WHERE name GLOB 'remoteTime:*'", [], |r| r.get(0))?;
+        Ok(local + remote)
+    }).unwrap();
+    assert_eq!(stats(&b), 900000);
+    a.exchange_local(Some(&merged), None).unwrap();
+    assert_eq!(stats(&a), 900000);
+    let settings = daily::settings(&b.db, &b.source).unwrap();
+    assert_eq!(settings["feedback"][0]["item"]["key"], "local:bw");
+    assert_eq!(settings["feedback"][0]["value"], "合成声优");
+    daily::act(&b.db, &b.source, "restore", &json!({"key":"local:bw"})).unwrap();
+    let restored = b.exchange_local(None, None).unwrap();
+    let updated = a.exchange_local(Some(&restored), None).unwrap();
+    b.exchange_local(Some(&sent), None).unwrap();
+    assert_eq!(daily::settings(&a.db, &a.source).unwrap()["feedback"], json!([]));
+    assert_eq!(daily::settings(&b.db, &b.source).unwrap()["feedback"], json!([]));
+    a.db.with_conn(|c| {
+        c.execute("UPDATE daily_listening SET elapsed_ms=720000 WHERE estimated=0", [])?;
+        Ok(())
+    }).unwrap();
+    let advanced = a.exchange_local(None, None).unwrap();
+    b.exchange_local(Some(&advanced), None).unwrap();
+    assert_eq!(stats(&b), 1020000);
+    daily::configure(&b.db, &daily::Options::default(), true).unwrap();
+    let reset = b.exchange_local(Some(&updated), None).unwrap();
+    a.exchange_local(Some(&reset), None).unwrap();
+    a.exchange_local(Some(&sent), None).unwrap();
+    assert_eq!(a.db.daily_clock_epoch.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(stats(&a), 0);
+    a.db.with_conn(|c| {
+        let pos: i64 = c.query_row("SELECT position_ms FROM playback_positions WHERE version_id='av'", [], |r| r.get(0))?;
+        assert_eq!(pos, 9000);
+        Ok(())
+    }).unwrap();
+}
+
 #[tokio::test]
 async fn receiver_completes_source_metadata_without_changing_affinity() {
     use wiremock::matchers::{header, headers, method, path};
@@ -261,6 +350,32 @@ fn restoring_or_saving_an_idle_player_does_not_overwrite_remote_progress() {
 }
 
 #[test]
+fn daily_time_alone_restores_online_identity_without_creating_a_resume_offer() {
+    let (_dir, source) = fixture("a");
+    source.db.with_conn(|c| {
+        c.execute_batch("INSERT INTO work_sources(id,work_id,provider,source_work_id,refreshed_at)
+              VALUES('ws','aw','asmr_one','1234','now');
+            INSERT INTO media_sources(id,version_id,source_kind,provider,source_work_id,remote_file_id,remote_relative_path,format,byte_size,created_at,updated_at)
+              VALUES('remote','av','online_provider','asmr_one','1234','stable','disc/track.wav','wav',123,'now','now');
+            INSERT INTO daily_listening VALUES('av',20500,0,54000,1);")?;
+        Ok(())
+    }).unwrap();
+    let doc = source.exchange_local(None, None).unwrap();
+    let (_dir2, target) = fixture("b");
+    target.exchange_local(Some(&doc), None).unwrap();
+    assert!(target.resume_candidate(None, None).unwrap().is_none());
+    assert!(target.db.list_works("all", None).unwrap().is_empty());
+    assert!(target.db.list_works("favorites", None).unwrap().is_empty());
+    target.db.with_conn(|c| {
+        let ms: i64 = c.query_row("SELECT json_extract(d.value,'$[0][1]') FROM daily_documents d
+            JOIN media_sources m ON d.name='remoteTime:'||m.version_id WHERE m.remote_file_id='stable'",
+            [], |r| r.get(0))?;
+        assert_eq!(ms, 54000);
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
 fn history_only_online_track_exports_resolvable_identity() {
     let (_dir, service) = fixture("a");
     service.db.with_conn(|c|{c.execute_batch("INSERT INTO work_sources(id,work_id,provider,source_work_id,refreshed_at) VALUES('ws','aw','asmr_one','1234','now');
@@ -424,6 +539,166 @@ fn online_like_creates_missing_work_once_and_removal_propagates() {
     assert_eq!(count(), 0);
 }
 #[test]
+fn independent_imports_and_reinstalled_device_do_not_create_false_conflicts() {
+    let (_dir, service) = fixture("imports");
+    let values: protocol::Values = (0..1294)
+        .map(|i| (format!("library|{i:064x}|"), json!(true)))
+        .collect();
+    let imported = |id: &str| {
+        let mut j = protocol::Journal { device: id.into(), ..Default::default() };
+        j.capture(&values, &Default::default());
+        j
+    };
+    let mut pc = imported("pc");
+    let phone = imported("phone");
+    let reinstalled = imported("reinstalled");
+    pc.doc.merge(&phone.doc).unwrap();
+    pc.doc.merge(&reinstalled.doc).unwrap();
+    pc.doc.merge(&phone.doc).unwrap();
+    // An existing installation must show the corrected count even before its next sync.
+    service.db.with_conn(|c| catalog::save_journal(c, &pc)).unwrap();
+    let (total, conflicts) = service.journal_summary().unwrap();
+    assert_eq!(total, 1294);
+    assert!(conflicts.is_empty());
+    let mut reopened = service.db.with_conn(|c| catalog::read_journal(c)).unwrap();
+    assert_eq!(reopened.doc.vector(), pc.doc.vector());
+    let key = values.keys().next().unwrap();
+    let chosen = reopened.doc.records[key].last().unwrap();
+    assert!(service.exchange_local(None, Some(Resolution::One(key, &chosen.device, chosen.seq))).is_err());
+    let mut changed = values.clone();
+    changed.insert(key.clone(), json!(false));
+    reopened.capture(&changed, &Default::default());
+    reopened.doc.merge(&phone.doc).unwrap();
+    reopened.doc.merge(&reinstalled.doc).unwrap();
+    assert_eq!(reopened.doc.records[key].len(), 1);
+    assert_eq!(reopened.doc.selected()[key], false);
+}
+
+#[test]
+fn mixed_duplicate_choices_are_resolvable_and_do_not_reappear() {
+    let (_dir, service) = fixture("mixed");
+    let key = format!("track|{}|", catalog::hash(b"synthetic content identity fixture"));
+    let mut merged = Document::default();
+    for (device, value) in [("a", true), ("b", false), ("c", true)] {
+        let mut peer = protocol::Journal { device: device.into(), ..Default::default() };
+        peer.edit(key.clone(), json!(value));
+        merged.merge(&peer.doc).unwrap();
+    }
+    service.exchange_local(Some(&merged), None).unwrap();
+    let (_, conflicts) = service.journal_summary().unwrap();
+    assert_eq!(conflicts.len(), 1);
+    let choices = conflicts[0]["choices"].as_array().unwrap();
+    assert_eq!(choices.len(), 2);
+    assert_eq!(choices[0]["device"], "b");
+    assert_eq!(choices[1]["device"], "c");
+    service.exchange_local(None, Some(Resolution::One(&key, "b", 1))).unwrap();
+    let after = service.exchange_local(Some(&merged), None).unwrap();
+    assert_eq!(after.selected()[&key], false);
+    assert_eq!(after.records[&key].len(), 1);
+    assert!(service.journal_summary().unwrap().1.is_empty());
+}
+
+#[test]
+fn merge_all_processes_every_committed_conflict_and_dominates_old_snapshots() {
+    let (_dir, service) = fixture("all");
+    let kept: protocol::Values = (0..1294)
+        .map(|i| (format!("library|{i:064x}|"), json!(true)))
+        .collect();
+    let removed = kept.keys().map(|key| (key.clone(), json!(false))).collect();
+    let mut pc = protocol::Journal { device: "pc".into(), ..Default::default() };
+    let mut phone = protocol::Journal {
+        device: "phone".into(), baseline: kept.clone(), ..Default::default()
+    };
+    pc.capture(&kept, &Default::default());
+    phone.capture(&removed, &Default::default());
+    pc.doc.merge(&phone.doc).unwrap();
+    service.db.with_conn(|c| catalog::save_journal(c, &pc)).unwrap();
+    assert_eq!(service.journal_summary().unwrap().1.len(), 1294);
+    let provider = service.selected().unwrap();
+    service.finish_incoming(provider, &pc.doc, ConflictMode::Ask).unwrap();
+    let prompt = service.status().unwrap().conflict_prompt.unwrap();
+    let decide = || service.decide_conflicts(Some(provider), ConflictDecision {
+        mode: ConflictMode::Automatic,
+        prompt: Some(prompt.clone()),
+        remember: true,
+    });
+
+    // Roll back the entire batch on a write error, including the status cache.
+    service.db.with_conn(|c| {
+        c.execute_batch("CREATE TEMP TRIGGER reject_merge BEFORE INSERT ON app_settings
+            WHEN NEW.key='device_sync_journal' BEGIN SELECT RAISE(ABORT, 'test rollback'); END;")?;
+        Ok(())
+    }).unwrap();
+    assert!(decide().is_err());
+    assert!(service.status().unwrap().conflict_mode == ConflictMode::Ask);
+    assert_eq!(service.journal_summary().unwrap().1.len(), 1294);
+    service.db.with_conn(|c| {
+        c.execute_batch("DROP TRIGGER reject_merge")?;
+        assert_eq!(catalog::read_journal(c)?.doc.vector(), pc.doc.vector());
+        Ok(())
+    }).unwrap();
+
+    let status = decide().unwrap();
+    assert!(status.conflict_mode == ConflictMode::Automatic);
+    assert!(status.conflict_prompt.is_none());
+    assert!(decide().is_err());
+    assert!(status.conflicts.is_empty());
+    let doc = service.exchange_local(Some(&pc.doc), None).unwrap();
+    assert_eq!(doc.vector()["pc"], 2588);
+    assert!(kept.keys().all(|k| doc.records[k].len() == 1 && doc.records[k][0].value == true));
+    assert!(service.journal_summary().unwrap().1.is_empty());
+}
+
+#[test]
+fn auto_merge_unions_lists_and_preserves_overflow_bookmarks_and_positions() {
+    let mut a = protocol::Journal { device: "a".into(), ..Default::default() };
+    let mut b = protocol::Journal { device: "b".into(), ..Default::default() };
+    let mut c = protocol::Journal { device: "c".into(), ..Default::default() };
+    let track = |i: i32| format!("{i:064x}");
+    let list = format!("playlist|{}|list", catalog::hash(b"list"));
+    let works = format!("worklist|{}|works", catalog::hash(b"works"));
+    let mark = format!("bookmark|{}|mark", track(0));
+    let pos = format!("position|{}|", track(0));
+    let title = "🎧".repeat(80);
+    let tracks: Vec<_> = (0..500).map(track).collect();
+    a.edit(list.clone(), json!({"name":"旧","items":[track(12),track(501),track(500)],"sortOrder":2}));
+    b.edit(list.clone(), json!({"name":title,"items":tracks,"sortOrder":2}));
+    a.edit(works.clone(), json!({"name":"旧","items":[{"id":track(1),"format":"flac"},{"id":track(2)}],"sortOrder":2}));
+    b.edit(works.clone(), json!({"name":"新","items":[{"id":track(1),"format":"wav"}],"sortOrder":2}));
+    for (journal, note, time) in [(&mut a, "旧", 1), (&mut b, "保留", 2)] {
+        journal.edit(mark.clone(), json!({"positionMs":10,"createdMs":1,"note":note}));
+        journal.edit(pos.clone(), json!({"positionMs":time,"updatedMs":time,"completed":false,"durationMs":20}));
+    }
+    let unchanged = format!("work|{}|", track(2));
+    c.edit(unchanged.clone(), json!(false));
+    c.edit(format!("track|{}|", track(2)), json!(false));
+    c.edit(mark.clone(), Value::Null);
+    c.edit(list.clone(), Value::Null);
+    a.doc.merge(&c.doc).unwrap();
+    a.doc.merge(&b.doc).unwrap();
+    let old = a.doc.clone();
+    a.merge_all_conflicts();
+    let vector = a.doc.vector();
+    a.doc.merge(&old).unwrap();
+    a.merge_all_conflicts();
+    assert_eq!(a.doc.vector(), vector);
+    a.doc.validate().unwrap();
+    let selected = a.doc.selected();
+    assert_eq!(selected[&list]["name"], title);
+    assert_eq!(selected[&list]["items"], json!(tracks));
+    let seed = format!("{list}|2|0|{}{}", track(501), track(500));
+    let id = format!("merged-{}", catalog::hash(seed.as_bytes()));
+    let extra = &selected[&format!("playlist|{}|{id}", catalog::hash(id.as_bytes()))];
+    assert_eq!(extra["name"], format!("{}（2）", "🎧".repeat(77)));
+    assert_eq!(extra["items"], json!([track(501),track(500)]));
+    assert_eq!(selected[&works]["items"], json!([{"id":track(1),"format":"wav"},{"id":track(2)}]));
+    assert_eq!(selected[&mark]["note"], "保留");
+    assert_eq!(a.doc.records[&pos], old.records[&pos]);
+    assert_eq!(selected[&unchanged], false);
+    assert!(a.doc.records.iter().all(|(k, r)| protocol::conflict_choices(k, r).is_none()));
+}
+
+#[test]
 fn sync_stale_conflict_choice_cannot_overwrite_a_new_local_edit() {
     let (_dir, service) = fixture("stale");
     service
@@ -448,7 +723,7 @@ fn sync_stale_conflict_choice_cannot_overwrite_a_new_local_edit() {
         })
         .unwrap();
     assert!(service
-        .exchange_local(None, Some((key, &chosen.device, chosen.seq)))
+        .exchange_local(None, Some(Resolution::One(key, &chosen.device, chosen.seq)))
         .is_err());
     let next = service.exchange_local(None, None).unwrap();
     assert_eq!(next.selected()[key], false);
@@ -515,6 +790,37 @@ fn local_listening_invalidates_handoff_and_old_button_cannot_accept_new_offer() 
     assert!(b.resume_candidate(None,Some("outdated-id")).is_err());
     b.db.with_conn(|c|{c.execute("UPDATE playback_positions SET position_ms=2200,updated_at='2026-11-11T01:01:00Z' WHERE version_id='lbv'",[])?;Ok(())}).unwrap();
     assert!(b.resume_candidate(None,Some(candidate["id"].as_str().unwrap())).unwrap().is_none());
+}
+
+#[test]
+fn deleted_bookmark_does_not_need_its_missing_audio_even_after_replay() {
+    let (_dir, service) = fixture("missing_mark");
+    let mut peer = protocol::Journal::default();
+    let mark = format!("bookmark|{}|mark", "b".repeat(64));
+    peer.edit(mark.clone(), json!({"positionMs":10,"createdMs":1,"note":"雨"}));
+    for id in ["b", "c", "d"] {
+        peer.edit(format!("position|{}|", id.repeat(64)), json!({
+            "positionMs":4200,"durationMs":10000,"updatedMs":2000,"completed":false
+        }));
+    }
+    let check_pending = |marks: usize| {
+        let status = service.status().unwrap();
+        assert_eq!(status.pending, 3 + marks);
+        let summary = status.details["summary"].as_array().unwrap();
+        let row = summary.iter().find(|r| r["kind"] == "bookmark").unwrap();
+        assert_eq!(row["pending"], marks);
+        let items = status.details["pendingItems"].as_array().unwrap();
+        assert_eq!(items.len(), 3 + marks);
+        assert_eq!(items.iter().filter(|r| r["key"] == mark).count(), marks);
+    };
+    let old = peer.doc.clone();
+    service.exchange_local(Some(&old), None).unwrap();
+    check_pending(1);
+    peer.edit(mark.clone(), Value::Null);
+    service.exchange_local(Some(&peer.doc), None).unwrap();
+    let doc = service.exchange_local(Some(&old), None).unwrap();
+    check_pending(0);
+    assert_eq!(doc.selected()[&mark], Value::Null);
 }
 
 #[test]

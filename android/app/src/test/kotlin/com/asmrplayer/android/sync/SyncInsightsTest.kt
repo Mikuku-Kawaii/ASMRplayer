@@ -12,6 +12,30 @@ class SyncInsightsTest {
     private fun document()=SyncProtocol.empty().also { doc ->
         doc.getJSONObject("records").put(key,JSONArray().put(JSONObject().put("device","pc").put("seq",1).put("clock",1).put("context",JSONObject()).put("value",value())))
     }
+    @Test fun deletedBookmarkDoesNotNeedItsMissingAudioEvenAfterReplay() {
+        val journal = JSONObject().put("device", "pc").put("doc", SyncProtocol.empty())
+        val doc = journal.getJSONObject("doc")
+        val mark = "bookmark|${"b".repeat(64)}|mark"
+        SyncProtocol.edit(journal, mark, JSONObject().put("positionMs", 10).put("createdMs", 1).put("note", "雨"))
+        for (id in listOf("b", "c", "d")) SyncProtocol.edit(journal, "position|${id.repeat(64)}|", value())
+        val old = JSONObject(doc.toString())
+        fun checkPending(marks: Int) {
+            val selected = SyncProtocol.selected(doc)
+            val details = SyncInsights.describe(doc, JSONObject(), catalog, "phone").first
+            val row = SyncProtocol.rows(details.getJSONArray("summary")).single { it.getString("kind") == "bookmark" }
+            assertEquals(3 + marks, SyncInsights.pendingCount(selected, catalog.targets))
+            assertEquals(marks, row.getInt("pending"))
+            val items = SyncProtocol.rows(details.getJSONArray("pendingItems"))
+            assertEquals(3 + marks, items.size)
+            assertEquals(marks, items.count { it.getString("key") == mark })
+        }
+        checkPending(1)
+        SyncProtocol.edit(journal, mark, JSONObject.NULL)
+        SyncProtocol.merge(doc, old)
+        checkPending(0)
+        assertEquals(JSONObject.NULL, SyncProtocol.selected(doc).get(mark))
+    }
+
     @Test fun onlyNewRemoteProgressCreatesAnOfferAndMetadataDoesNotCountAsAChange() {
         val doc=document()
         val (first,offer)=SyncInsights.describe(doc,JSONObject(),catalog,"android")

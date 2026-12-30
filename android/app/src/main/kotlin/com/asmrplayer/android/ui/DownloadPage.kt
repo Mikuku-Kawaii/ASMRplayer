@@ -24,6 +24,11 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.common.util.UnstableApi
 import com.asmrplayer.android.*
+import com.asmrplayer.android.data.DownloadTask
+
+internal val DownloadTask.activeDownloadProgress: Float?
+    get() = totalBytes?.takeIf { state == "DOWNLOADING" && it > 0 }
+        ?.let { (downloadedBytes.toFloat() / it).coerceIn(0f, 1f) }
 
 @OptIn(ExperimentalLayoutApi::class)
 @UnstableApi
@@ -163,7 +168,9 @@ internal fun DownloadPage(data: OnlineScreenState, state: PlayerScreenState, mod
                         }
                         MoreActions("下载选项 $fileTitle", content = actions)
                     }
-                    if (task.state in setOf("DOWNLOADING", "VERIFYING") || busy) LoadingRing()
+                    if (task.state in setOf("DOWNLOADING", "VERIFYING") || busy) {
+                        LoadingRing(progress = task.activeDownloadProgress)
+                    }
                     task.errorCode?.let { Text(downloadError(it), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error, maxLines = 2, overflow = TextOverflow.Ellipsis) }
                     HorizontalDivider(Modifier.padding(top = 8.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .4f))
                 }

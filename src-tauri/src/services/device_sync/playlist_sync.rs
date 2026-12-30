@@ -7,6 +7,98 @@ use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
+const TRACK_LIMIT: usize = 500;
+
+// Keep every device's relative ordering. A cycle means two edits require
+// incompatible orders. Break ties by the revision order on both platforms.
+pub(super) fn compatible_list(lists: &[&Value]) -> Option<Value> {
+    let first = *lists.first()?;
+    let mut index = BTreeMap::new();
+    let mut members = Vec::new();
+    let mut edges: Vec<Vec<usize>> = Vec::new();
+    let mut incoming = Vec::<usize>::new();
+    for list in lists {
+        if list["name"] != first["name"] || list["sortOrder"] != first["sortOrder"] {
+            return None;
+        }
+        let mut previous: Option<usize> = None;
+        for item in list["items"].as_array()? {
+            let id = item.as_str().or_else(|| item["id"].as_str())?;
+            let n = *index.entry(id).or_insert_with(|| {
+                members.push(item);
+                edges.push(Vec::new());
+                incoming.push(0);
+                members.len() - 1
+            });
+            if members[n] != item { return None; }
+            if let Some(prev) = previous {
+                edges[prev].push(n);
+                incoming[n] += 1;
+            }
+            previous = Some(n);
+        }
+    }
+    let mut ready: BTreeSet<_> = (0..members.len()).filter(|&i| incoming[i] == 0).collect();
+    let mut ordered = Vec::with_capacity(members.len());
+    while let Some(i) = ready.pop_first() {
+        ordered.push(members[i].clone());
+        for &j in &edges[i] {
+            incoming[j] -= 1;
+            if incoming[j] == 0 { ready.insert(j); }
+        }
+    }
+    if ordered.len() != members.len() { return None; }
+    let mut result = first.clone();
+    result["items"] = Value::Array(ordered);
+    Some(result)
+}
+
+/// Append unseen members in priority order. A work's directory and format
+/// belong to its first occurrence. Only track playlists have a size limit.
+pub(super) fn merge_lists<'a>(
+    key: &str,
+    first: &Value,
+    others: impl Iterator<Item = &'a Value>,
+    ids: &mut BTreeSet<String>,
+    changes: &mut Vec<(String, Value)>,
+) {
+    let mut merged = first.clone();
+    let Some(items) = merged["items"].as_array_mut() else { return };
+    let identity = |item: &Value| item.as_str().or_else(|| item["id"].as_str()).unwrap_or_default().to_owned();
+    let mut seen: BTreeSet<_> = items.iter().map(identity).collect();
+    for list in others {
+        for item in list["items"].as_array().into_iter().flatten() {
+            if seen.insert(identity(item)) {
+                items.push(item.clone());
+            }
+        }
+    }
+    if key.starts_with("playlist|") && items.len() > TRACK_LIMIT {
+        let overflow = items.split_off(TRACK_LIMIT);
+        for (i, chunk) in overflow.chunks(TRACK_LIMIT).enumerate() {
+            // Matching offline merges create the same continuation on both
+            // platforms. Never overwrite another list or a tombstone.
+            let part = i + 2;
+            let members = chunk.iter().filter_map(Value::as_str).collect::<String>();
+            let mut salt = 0;
+            let id = loop {
+                let seed = format!("{key}|{part}|{salt}|{members}");
+                let id = format!("merged-{}", hash(seed.as_bytes()));
+                if ids.insert(id.clone()) { break id; }
+                salt += 1;
+            };
+            let suffix = format!("（{part}）");
+            let title = first["name"].as_str().unwrap_or_default().chars()
+                .take(80 - suffix.chars().count()).collect::<String>();
+            let mut extra = first.clone();
+            extra["name"] = json!(format!("{title}{suffix}"));
+            extra["items"] = json!(chunk);
+            changes.push((format!("playlist|{}|{id}", hash(id.as_bytes())), extra));
+        }
+    }
+    changes.push((key.to_owned(), merged));
+}
+
 fn fallback(id: &str) -> String {
     hash(format!("playlist-pc|{id}").as_bytes())
 }
@@ -33,7 +125,7 @@ pub fn valid(identity: &str, id: &str, v: &Value) -> bool {
         && v["sortOrder"]
             .as_u64()
             .is_some_and(|v| v <= 1_000_000_000_000)
-        && items.len() <= 500
+        && items.len() <= TRACK_LIMIT
         && items.iter().all(|v| {
             v.as_str().is_some_and(|s| {
                 s.len() == 64

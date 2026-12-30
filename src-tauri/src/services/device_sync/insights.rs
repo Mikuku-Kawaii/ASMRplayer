@@ -2,6 +2,15 @@ use super::{catalog::Catalog, protocol::{Document, Values}, codec, fail, SyncSer
 use crate::domain::AppResult;
 use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
+
+// A deleted bookmark still propagates through the journal, but no longer needs an audio source.
+pub(super) fn needs_match(key: &str, value: &Value, targets: &BTreeSet<String>) -> bool {
+    !value.is_null()
+        && !key.starts_with("playlist|")
+        && !key.starts_with("worklist|")
+        && !targets.contains(key.split('|').nth(1).unwrap_or(""))
+}
 
 fn normalized(value: &Value) -> Value {
     let mut value = value.clone();
@@ -21,9 +30,9 @@ pub fn describe(doc: &Document, before: &Values, catalog: &Catalog, device: &str
         json!({"kind":kind,"label":label,
             "total":rows.iter().filter(|(_,v)|!v.is_null() && **v != Value::Bool(false)).count(),
             "received":rows.iter().filter(|(k,v)|before.get(*k).map(normalized).unwrap_or(Value::Null)!=normalized(v) && doc.records[*k].last().is_some_and(|r|r.device!=device)).count(),
-            "pending":rows.iter().filter(|(k,_)|!matches!(*kind,"playlist"|"worklist") && !targets.contains(k.split('|').nth(1).unwrap_or(""))).count()})
+            "pending":rows.iter().filter(|(k,v)| needs_match(k, v, &targets)).count()})
     }).collect();
-    let pending: Vec<_> = selected.iter().filter(|(k,_)|!k.starts_with("playlist|") && !k.starts_with("worklist|") && !targets.contains(k.split('|').nth(1).unwrap_or("")))
+    let pending: Vec<_> = selected.iter().filter(|(k,v)| needs_match(k, v, &targets))
         .take(50).map(|(k,_)|{
             let target=k.split('|').nth(1).unwrap_or("");
             let label=catalog.names.get(target).cloned().or_else(||doc.online_works.get(target).map(|w|w.title.clone()))

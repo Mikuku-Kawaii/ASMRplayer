@@ -124,8 +124,7 @@ internal fun DirectoryPage(state: LibraryToolsState, tools: LibraryTools, choose
                                 }
                             }
                             if (running) {
-                                LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 16.dp))
-                                SettingsNote("已读取 ${scan?.documents ?: 0} 个文件", null)
+                                LoadingRing("已读取 ${scan?.documents ?: 0} 个文件")
                                 MotionTextButton({ tools.cancelScan(root.id) }) { Text("取消扫描") }
                             } else if (!available) {
                                 Box(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 16.dp)) {

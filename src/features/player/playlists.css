@@ -88,7 +88,8 @@
 .pl-types button:hover { color: var(--text-primary); }
 .pl-types small { font-size: 12px; }
 .pl-types button[aria-pressed=true] { background: var(--pl-active); color: var(--pl-accent); font-weight: 600; }
-.pl-lists { display: flex; flex-direction: column; flex: 1; gap: 5px; padding: 0 16px 24px; }
+/* Keep reorder measurements relative to the list, even when the page scrolls. */
+.pl-lists { position: relative; display: flex; flex-direction: column; flex: 1; gap: 5px; padding: 0 16px 24px; }
 .pl-entry { position: relative; flex: none; min-width: 0; }
 .pl-entry .pl-open {
   display: flex;
@@ -337,14 +338,6 @@
 .pl-manage[hidden] { display: none; }
 .pl-roster ol { position: relative; }
 
-@keyframes playlistReveal {
-  from { opacity: .3; translate: 0 7px; }
-  to { opacity: 1; translate: 0 0; }
-}
-@keyframes playlistArt {
-  from { opacity: .55; scale: .95; }
-  to { opacity: 1; scale: 1; }
-}
 @keyframes playlistLevel {
   0%, 100% { scale: 1 .55; }
   43% { scale: 1 1; }
@@ -352,7 +345,8 @@
 }
 @media (prefers-reduced-motion: no-preference) {
   .pl-types { position: relative; isolation: isolate; }
-  .pl-types::before {
+  /* With no saved preference, mount the indicator only once the initial type is known. */
+  .pl-types:has(button[aria-pressed=true])::before {
     content: "";
     position: absolute;
     inset: 4px auto 4px 4px;
@@ -375,12 +369,7 @@
   .playlists-page :is(.pl-action, .pl-icon, .pl-direct, .pl-manage button):active:not(:disabled) { scale: .95; }
   .pl-entry .pl-direct { scale: .94; }
   .pl-entry:is(:hover, :focus-within) .pl-direct:not(:disabled) { scale: 1; }
-  .pl-hero .pl-stack, .pl-placeholder > .pl-stack { animation: playlistArt 260ms var(--md-sys-motion-easing-standard); }
-  .pl-info, .pl-actions, .pl-lists, .pl-roster, .pl-placeholder {
-    animation: playlistReveal 210ms var(--md-sys-motion-easing-decelerate) backwards;
-  }
-  .pl-roster { animation-delay: 35ms; }
-  .pl-actions .pl-icon[aria-pressed] > svg { animation: m3IconSpringPop 230ms var(--md-sys-motion-easing-standard); }
+  .pl-actions .pl-icon[aria-pressed]:focus > svg { animation: m3IconSpringPop 230ms var(--md-sys-motion-easing-standard); }
   .pl-row[data-drop=true] { background: var(--pl-active); }
   .pl-roster.is-editing .pl-number { color: var(--pl-accent); }
   .playlist-track-picker label, .playlist-picker-group { transition: background-color 150ms ease; }

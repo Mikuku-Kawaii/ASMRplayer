@@ -1,10 +1,10 @@
-import { useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { useLayoutEffect, useRef, useState, type MutableRefObject, type RefObject } from "react";
 
 // Animate the change in place. Keeping the same nodes preserves focus, drafts and scroll.
-function play(element: HTMLElement, frames: Keyframe[], duration: number) {
+function play(element: HTMLElement, frames: Keyframe[], duration: number, easing = "cubic-bezier(.2,0,0,1)") {
   const preference = window.matchMedia?.("(prefers-reduced-motion: reduce)");
   if (preference?.matches || !element.animate) return;
-  const animation = element.animate(frames, { duration, easing: "cubic-bezier(.2,0,0,1)" });
+  const animation = element.animate(frames, { duration, easing });
   const cancel = () => animation.cancel();
   const release = () => preference?.removeEventListener?.("change", cancel);
   preference?.addEventListener?.("change", cancel);
@@ -13,10 +13,22 @@ function play(element: HTMLElement, frames: Keyframe[], duration: number) {
 }
 
 export function usePanelMotion(ref: RefObject<HTMLElement>, section: string) {
+  const previous = useRef(section);
   useLayoutEffect(() => {
-    if (ref.current) return play(ref.current, [
-      { opacity: .38, translate: "0 7px" }, { opacity: 1, translate: "0 0" },
-    ], 210);
+    // The outer page already owns the entrance, including during async loading.
+    if (previous.current === section) return;
+    previous.current = section;
+    const panel = ref.current;
+    if (!panel) return;
+    const page = panel.closest("[data-page-content]");
+    if (page?.getAnimations?.().some(a => "animationName" in a && a.animationName === "m3NavEnter")) return;
+    const style = getComputedStyle(panel);
+    const offset = style.getPropertyValue("--page-enter-offset").trim();
+    const duration = Number(style.getPropertyValue("--page-enter-ms"));
+    const easing = style.getPropertyValue("--md-sys-motion-easing-decelerate").trim();
+    if (offset && duration && easing) return play(panel, [
+      { transform: `translateY(${offset})` }, { transform: "none" },
+    ], duration, easing);
   }, [ref, section]);
 }
 
@@ -53,7 +65,10 @@ export function useDisclosureMotion() {
 }
 
 /** The moving part is a decoration. Labels and click targets never move with it. */
-export function useSelectionMotion(value: string | number | undefined) {
+export function useSelectionMotion(
+  value: string | number | undefined,
+  requested?: MutableRefObject<string | number | undefined>,
+) {
   const marker = useRef<HTMLElement>(null);
   const previous = useRef<HTMLElement | null>(null);
   useLayoutEffect(() => {
@@ -61,6 +76,12 @@ export function useSelectionMotion(value: string | number | undefined) {
     const before = previous.current;
     const after = current?.parentElement ?? null;
     previous.current = after;
+    // A background refresh moves the baseline without replaying a user gesture.
+    if (requested) {
+      const target = requested.current;
+      requested.current = undefined;
+      if (target !== value) return;
+    }
     if (!current || !before?.isConnected || !after || before === after) return;
     const from = before.getBoundingClientRect();
     const to = after.getBoundingClientRect();
@@ -73,14 +94,14 @@ export function useSelectionMotion(value: string | number | undefined) {
       { transform: `translate(${dx}px, ${dy}px) scaleX(${from.width / to.width})` },
       { transform: "none" },
     ], 230);
-  }, [value]);
+  }, [value, requested]);
   return marker;
 }
 
 /** Animate only committed order changes, never player progress or scroll events. */
-export function useListMotion(ref: RefObject<HTMLElement>, items: readonly unknown[], layout: boolean) {
+export function useListMotion(ref: RefObject<HTMLElement>, items: readonly unknown[], layout: boolean | string) {
   type Positions = Map<HTMLElement, { x: number; y: number }>;
-  const previous = useRef<{ width: number; layout: boolean; positions: Positions }>();
+  const previous = useRef<{ width: number; layout: typeof layout; positions: Positions }>();
   useLayoutEffect(() => {
     const list = ref.current;
     if (!list || !list.clientWidth || !list.animate || window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
@@ -95,6 +116,9 @@ export function useListMotion(ref: RefObject<HTMLElement>, items: readonly unkno
     }
     previous.current = { width, layout, positions: last };
     if (!first) return;
+    // A background refresh may update geometry without reordering any rows.
+    // Keep the new baseline, but only animate structural changes.
+    if (first.size === last.size && Array.from(first.keys()).every((node, i) => node === list.children[i])) return;
     // Batch geometry reads before starting any animation, including large removals.
     const changes: [HTMLElement, Keyframe][] = [];
     const viewport = list.getBoundingClientRect();

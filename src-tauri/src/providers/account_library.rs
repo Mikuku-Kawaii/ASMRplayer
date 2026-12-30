@@ -190,6 +190,23 @@ fn existing_work(conn: &Connection, work: &ProviderWork) -> AppResult<Option<(St
 }
 
 impl AsmrOneProvider {
+    pub(crate) fn cache_daily_card(&self, pick: crate::services::daily::Pick) -> AppResult<String> {
+        let card = ProviderWork {
+            source_work_id: pick.source_id.ok_or_else(changed)?,
+            rj_code: (!pick.key.contains(':')).then_some(pick.key),
+            title: pick.title, circle_name: pick.circle, voice_actors: pick.voices, tags: pick.tags,
+            cover_url: pick.cover, rate_average_2dp: pick.score, nsfw: pick.adult, has_subtitle: false,
+            duration_sec: None, release_date: None, dl_count: None, review_count: None,
+            price: None, raw_json: String::new(),
+        };
+        self.db.with_conn(|c| {
+            let tx = c.transaction()?;
+            let id = cache_card(&tx, &card, &Utc::now().to_rfc3339())?;
+            tx.commit()?;
+            Ok(id)
+        })
+    }
+
     pub async fn collection_work_id(&self, raw: &str) -> AppResult<String> {
         let revision = self.account.read().revision;
         let lookup = self.resolve_work_input(raw).await?;

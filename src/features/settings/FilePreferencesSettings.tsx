@@ -41,7 +41,7 @@ export function FilePreferencesSettings() {
       <div className="settings-row">
         <SettingLabel htmlFor="include-bonus" title="包含特典" hint="仅在按偏好持续播放时生效。" keywords="附赠 额外内容" />
         <input id="include-bonus" type="checkbox" role="switch" className="toggle-switch"
-          checked={!!value?.includeBonus} disabled={disabled || value?.continuation !== "preferred"}
+          data-ready={!!value} checked={!!value?.includeBonus} disabled={disabled || value?.continuation !== "preferred"}
           onChange={event => value && void change({ ...value, includeBonus: event.target.checked })} />
       </div>
     </PreferenceGroup>

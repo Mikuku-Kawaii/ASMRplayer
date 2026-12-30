@@ -11,6 +11,7 @@ import "./features/player/playlists.css";
 import { TextContextMenu } from "./components/TextContextMenu";
 import { initializeTheme, ThemeProvider } from "./app/ThemeProvider";
 import { initializeTypography, TypographyProvider } from "./app/TypographyProvider";
+import { DailyOptionsProvider } from "./features/settings/DailySettings";
 
 initializeTheme();
 initializeTypography();
@@ -29,8 +30,10 @@ ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
     <ThemeProvider>
       <TypographyProvider>
-      <TextContextMenu />
-      {isLyricsMenu ? <DesktopLyricsMenu /> : isLyrics ? <DesktopLyrics /> : isIsland ? <DesktopIsland /> : <App />}
+        <TextContextMenu />
+        {isLyricsMenu ? <DesktopLyricsMenu /> : isLyrics ? <DesktopLyrics /> : isIsland ? <DesktopIsland /> : (
+          <DailyOptionsProvider><App /></DailyOptionsProvider>
+        )}
       </TypographyProvider>
     </ThemeProvider>
   </React.StrictMode>
